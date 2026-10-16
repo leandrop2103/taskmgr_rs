@@ -274,6 +274,7 @@ pub struct ProcState {
     pub tree_collapsed: HashSet<u32>,
     pub suspended_pids: HashSet<u32>,
     pub show_modules_pane: bool,
+    pub modules_pane_h: f32,
     pub selected_proc_modules: Vec<native::ProcessModule>,
     pub last_module_fetch_pid: Option<u32>,
     pub find_handle_dialog_open: bool,
@@ -335,6 +336,7 @@ impl Default for ProcState {
             tree_collapsed: HashSet::new(),
             suspended_pids: HashSet::new(),
             show_modules_pane: false,
+            modules_pane_h: 220.0,
             selected_proc_modules: Vec::new(),
             last_module_fetch_pid: None,
             find_handle_dialog_open: false,
@@ -1280,13 +1282,18 @@ impl ProcState {
         let total_mem = self.total_mem as f32;
         let font_normal = FontId::proportional(12.5);
 
-        let avail_h = ui.available_height();
-        let modules_pane_h: f32 = if self.show_modules_pane { 220.0 } else { 0.0 };
-        let table_h = (avail_h - modules_pane_h).max(80.0);
+        let total_avail_h = ui.available_height();
+        let modules_pane_h = if self.show_modules_pane {
+            self.modules_pane_h.clamp(100.0, (total_avail_h - 140.0).max(100.0))
+        } else {
+            0.0
+        };
+        let table_h = (total_avail_h - modules_pane_h - (if self.show_modules_pane { 10.0 } else { 0.0 })).max(60.0);
 
         let mut clicked_pid: Option<u32> = None;
 
         egui::ScrollArea::vertical()
+            .id_salt("procs_table_scroll")
             .max_height(table_h)
             .auto_shrink([false, false])
             .show_rows(ui, 35.0, flat.len(), |ui, range| {
@@ -1992,6 +1999,30 @@ impl ProcState {
         }
     });
 
+        // Splitter / Resize Bar (draggable separator)
+        if self.show_modules_pane {
+            let (splitter_rect, splitter_resp) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), 6.0),
+                Sense::click_and_drag(),
+            );
+            if splitter_resp.hovered() || splitter_resp.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                ui.painter().rect_filled(splitter_rect, 1.0, theme::ACCENT);
+            } else {
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(splitter_rect.left(), splitter_rect.center().y),
+                        Pos2::new(splitter_rect.right(), splitter_rect.center().y),
+                    ],
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 25)),
+                );
+            }
+            if splitter_resp.dragged() {
+                let delta = splitter_resp.drag_delta().y;
+                self.modules_pane_h = (self.modules_pane_h - delta).clamp(100.0, (total_avail_h - 140.0).max(100.0));
+            }
+        }
+
         // Lower Pane: Process Modules (DLLs)
         if self.show_modules_pane {
             if let Some(c_pid) = clicked_pid {
@@ -2010,7 +2041,9 @@ impl ProcState {
                 self.last_module_fetch_pid = None;
             }
 
-            ui.add_space(4.0);
+            let left_pad = 14.0f32;
+
+            // Top title bar of modules pane
             let (hdr_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::hover());
             let p_mhdr = ui.painter_at(hdr_rect);
             p_mhdr.rect_filled(hdr_rect, 4.0, Color32::from_rgba_unmultiplied(255, 255, 255, 12));
@@ -2023,7 +2056,7 @@ impl ProcState {
                 None => "Módulos (DLLs) carregados — Selecione um processo acima para inspecionar os módulos".to_string(),
             };
             p_mhdr.text(
-                Pos2::new(hdr_rect.left() + 10.0, hdr_rect.center().y),
+                Pos2::new(hdr_rect.left() + left_pad, hdr_rect.center().y),
                 Align2::LEFT_CENTER,
                 title,
                 FontId::proportional(12.5),
@@ -2062,34 +2095,171 @@ impl ProcState {
                     ui.label(egui::RichText::new("Nenhum módulo acessível para este processo (pode requerer privilégios de administrador ou ser um processo protegido do sistema).").size(12.0).color(theme::TEXT_DIM));
                 });
             } else {
-                egui::ScrollArea::vertical()
-                    .max_height(180.0)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        egui::Grid::new("modules_table_grid")
-                            .striped(true)
-                            .min_col_width(70.0)
-                            .show(ui, |ui| {
-                                ui.label(egui::RichText::new("Nome do Módulo").strong().size(11.5));
-                                ui.label(egui::RichText::new("Endereço Base").strong().size(11.5));
-                                ui.label(egui::RichText::new("Tamanho").strong().size(11.5));
-                                ui.label(egui::RichText::new("Caminho Completo").strong().size(11.5));
-                                ui.end_row();
+                let col_w_name = 220.0f32;
+                let col_w_base = 170.0f32;
+                let col_w_size = 100.0f32;
 
-                                for m in &self.selected_proc_modules {
-                                    ui.label(egui::RichText::new(&m.name).size(11.5));
-                                    ui.label(egui::RichText::new(format!("0x{:016X}", m.base_addr)).size(11.5).color(theme::TEXT_DIM));
-                                    let kb = m.size_bytes as f32 / 1024.0;
-                                    let size_str = if kb >= 1024.0 {
-                                        format!("{:.1} MB", kb / 1024.0)
-                                    } else {
-                                        format!("{:.0} KB", kb)
-                                    };
-                                    ui.label(egui::RichText::new(size_str).size(11.5));
-                                    ui.label(egui::RichText::new(&m.path).size(11.5).color(theme::TEXT_DIM));
-                                    ui.end_row();
+                // Fixed Header Row for Modules Table (does not scroll with the rows!)
+                let (cols_hdr_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::hover());
+                let p_chdr = ui.painter_at(cols_hdr_rect);
+                p_chdr.rect_filled(cols_hdr_rect, 0.0, Color32::from_rgba_unmultiplied(255, 255, 255, 6));
+                p_chdr.line_segment(
+                    [
+                        Pos2::new(cols_hdr_rect.left(), cols_hdr_rect.bottom()),
+                        Pos2::new(cols_hdr_rect.right(), cols_hdr_rect.bottom()),
+                    ],
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+                );
+
+                let mut cx = cols_hdr_rect.left() + left_pad;
+                // Col 1: Nome do Módulo
+                p_chdr.text(
+                    Pos2::new(cx, cols_hdr_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    "Nome do Módulo",
+                    FontId::proportional(11.5),
+                    theme::TEXT_DIM,
+                );
+                cx += col_w_name;
+                p_chdr.line_segment(
+                    [Pos2::new(cx - 8.0, cols_hdr_rect.top() + 4.0), Pos2::new(cx - 8.0, cols_hdr_rect.bottom() - 4.0)],
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15)),
+                );
+
+                // Col 2: Endereço Base
+                p_chdr.text(
+                    Pos2::new(cx, cols_hdr_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    "Endereço Base",
+                    FontId::proportional(11.5),
+                    theme::TEXT_DIM,
+                );
+                cx += col_w_base;
+                p_chdr.line_segment(
+                    [Pos2::new(cx - 8.0, cols_hdr_rect.top() + 4.0), Pos2::new(cx - 8.0, cols_hdr_rect.bottom() - 4.0)],
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15)),
+                );
+
+                // Col 3: Tamanho
+                p_chdr.text(
+                    Pos2::new(cx, cols_hdr_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    "Tamanho",
+                    FontId::proportional(11.5),
+                    theme::TEXT_DIM,
+                );
+                cx += col_w_size;
+                p_chdr.line_segment(
+                    [Pos2::new(cx - 8.0, cols_hdr_rect.top() + 4.0), Pos2::new(cx - 8.0, cols_hdr_rect.bottom() - 4.0)],
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15)),
+                );
+
+                // Col 4: Caminho Completo
+                p_chdr.text(
+                    Pos2::new(cx, cols_hdr_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    "Caminho Completo",
+                    FontId::proportional(11.5),
+                    theme::TEXT_DIM,
+                );
+
+                // ScrollArea for the module rows only!
+                let modules_scroll_h = (modules_pane_h - 28.0 - 26.0 - 10.0).max(60.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("modules_table_scroll")
+                    .max_height(modules_scroll_h)
+                    .auto_shrink([false, false])
+                    .show_rows(ui, 24.0, self.selected_proc_modules.len(), |ui, range| {
+                        for idx in range {
+                            let m = &self.selected_proc_modules[idx];
+                            let (row_rect, row_resp) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 24.0),
+                                Sense::click(),
+                            );
+                            let p_row = ui.painter_at(row_rect);
+
+                            if row_resp.hovered() {
+                                p_row.rect_filled(row_rect, 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15));
+                            } else if idx % 2 == 1 {
+                                p_row.rect_filled(row_rect, 0.0, Color32::from_rgba_unmultiplied(255, 255, 255, 4));
+                            }
+
+                            let mut rx = row_rect.left() + left_pad;
+                            let font = FontId::proportional(11.5);
+
+                            // Col 1: Nome do Módulo
+                            let clip1 = Rect::from_min_max(
+                                Pos2::new(rx, row_rect.top()),
+                                Pos2::new(rx + col_w_name - 12.0, row_rect.bottom()),
+                            );
+                            ui.painter().with_clip_rect(clip1).text(
+                                Pos2::new(rx, row_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                &m.name,
+                                font.clone(),
+                                theme::TEXT,
+                            );
+                            rx += col_w_name;
+
+                            // Col 2: Endereço Base
+                            let base_str = format!("0x{:016X}", m.base_addr);
+                            let clip2 = Rect::from_min_max(
+                                Pos2::new(rx, row_rect.top()),
+                                Pos2::new(rx + col_w_base - 12.0, row_rect.bottom()),
+                            );
+                            ui.painter().with_clip_rect(clip2).text(
+                                Pos2::new(rx, row_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                base_str,
+                                font.clone(),
+                                theme::TEXT_DIM,
+                            );
+                            rx += col_w_base;
+
+                            // Col 3: Tamanho
+                            let kb = m.size_bytes as f32 / 1024.0;
+                            let size_str = if kb >= 1024.0 {
+                                format!("{:.1} MB", kb / 1024.0)
+                            } else {
+                                format!("{:.0} KB", kb)
+                            };
+                            let clip3 = Rect::from_min_max(
+                                Pos2::new(rx, row_rect.top()),
+                                Pos2::new(rx + col_w_size - 12.0, row_rect.bottom()),
+                            );
+                            ui.painter().with_clip_rect(clip3).text(
+                                Pos2::new(rx, row_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                size_str,
+                                font.clone(),
+                                theme::TEXT,
+                            );
+                            rx += col_w_size;
+
+                            // Col 4: Caminho Completo
+                            let clip4 = Rect::from_min_max(
+                                Pos2::new(rx, row_rect.top()),
+                                Pos2::new(row_rect.right() - 8.0, row_rect.bottom()),
+                            );
+                            ui.painter().with_clip_rect(clip4).text(
+                                Pos2::new(rx, row_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                &m.path,
+                                font.clone(),
+                                theme::TEXT_DIM,
+                            );
+
+                            row_resp.context_menu(|ui| {
+                                if ui.button("📋  Copiar caminho").clicked() {
+                                    ui.ctx().copy_text(m.path.clone());
+                                    ui.close();
+                                }
+                                if ui.button("\u{E8DA}  Abrir local do arquivo").clicked() {
+                                    let _ = std::process::Command::new("explorer").arg(format!("/select,{}", m.path)).spawn();
+                                    ui.close();
                                 }
                             });
+                        }
                     });
             }
         }
