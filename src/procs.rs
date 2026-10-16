@@ -156,6 +156,16 @@ pub struct ProcState {
     icons: HashMap<String, Option<egui::TextureHandle>>,
     generic_icon: Option<egui::TextureHandle>,
     pub col_widths: [f32; 10],
+    pub w_name: f32,
+    pub w_exe: f32,
+    pub w_pid: f32,
+    pub w_cmd: f32,
+    pub w_vt: f32,
+    pub w_cpu: f32,
+    pub w_mem: f32,
+    pub w_disk: f32,
+    pub w_net: f32,
+    pub w_gpu: f32,
     pub mem_display: MetricDisplay,
     pub disk_display: MetricDisplay,
     pub net_display: MetricDisplay,
@@ -188,9 +198,18 @@ impl Default for ProcState {
             efficient: HashSet::new(),
             icons: HashMap::new(),
             generic_icon: None,
-            // Value columns placed on the right side, docked flush to the right edge:
-            // [0: Nome, 1: Nome do processo, 2: PID, 3: Linha de comando, 4: CPU, 5: Memória, 6: Disco, 7: Rede, 8: GPU, 9: VirusTotal]
-            col_widths: [220.0, 115.0, 56.0, 240.0, 76.0, 86.0, 78.0, 76.0, 76.0, 112.0],
+            w_name: 220.0,
+            w_exe: 115.0,
+            w_pid: 56.0,
+            w_cmd: 240.0,
+            w_vt: 112.0,
+            w_cpu: 76.0,
+            w_mem: 86.0,
+            w_disk: 78.0,
+            w_net: 76.0,
+            w_gpu: 76.0,
+            // Column widths: [0: Nome, 1: Exe, 2: PID, 3: Cmd, 4: VirusTotal (when on) or CPU, ...]
+            col_widths: [220.0, 115.0, 56.0, 240.0, 112.0, 76.0, 86.0, 78.0, 76.0, 76.0],
             mem_display: MetricDisplay::Percentage,
             disk_display: MetricDisplay::Percentage,
             net_display: MetricDisplay::Percentage,
@@ -411,20 +430,29 @@ impl ProcState {
 
         let ncols = if vt.enabled { 10 } else { 9 };
 
-        // Enforce safe minimum column widths so metric headers and values never collide
+        // Synchronize col_widths array from named column widths
+        if vt.enabled {
+            self.col_widths = [
+                self.w_name, self.w_exe, self.w_pid, self.w_cmd,
+                self.w_vt,
+                self.w_cpu, self.w_mem, self.w_disk, self.w_net, self.w_gpu,
+            ];
+        } else {
+            self.col_widths[0..9].copy_from_slice(&[
+                self.w_name, self.w_exe, self.w_pid, self.w_cmd,
+                self.w_cpu, self.w_mem, self.w_disk, self.w_net, self.w_gpu,
+            ]);
+        }
+
+        // Enforce safe minimum column widths so headers and values never collide
         for i in 0..ncols {
             let min_w = match i {
                 0 => 160.0, // Nome
                 1 => 75.0,  // Nome do processo (Exe)
                 2 => 50.0,  // PID
                 3 => 85.0,  // Linha de comando (Cmd)
-                4 => 70.0,  // CPU
-                5 => 80.0,  // Memória
-                6 => 74.0,  // Disco
-                7 => 70.0,  // Rede
-                8 => 70.0,  // GPU
-                9 => 90.0,  // VirusTotal
-                _ => 70.0,
+                4 if vt.enabled => 90.0, // VirusTotal (before resource values)
+                _ => 70.0,  // Metrics (CPU, Memória, Disco, Rede, GPU)
             };
             if self.col_widths[i] < min_w {
                 self.col_widths[i] = min_w;
@@ -435,10 +463,9 @@ impl ProcState {
         let total_cols_w: f32 = (0..ncols).map(|i| self.col_widths[i]).sum();
 
         // Column 3 (Linha de comando) is the most expanded column, absorbing extra horizontal space
-        // so resource values (CPU, Memória, Disco, Rede, GPU, VirusTotal) stay docked flush to the right edge
-        // while process info (Nome, Nome do processo, PID) remains anchored on the left side.
-        // During manual column divider dragging, last_avail_w == avail_w, so col_widths[3] is not overwritten,
-        // ensuring dragging dividers cleanly widens columns without inversion.
+        // so resource values (CPU, Memória, Disco, Rede, GPU) stay docked flush to the right edge
+        // while process info (Nome, Nome do processo, PID) remains on the left side,
+        // and VirusTotal sits right before the values.
         if (self.last_avail_w - avail_w).abs() > 1.0 || self.last_ncols != ncols {
             if avail_w > total_cols_w {
                 self.col_widths[3] += avail_w - total_cols_w;
@@ -450,6 +477,7 @@ impl ProcState {
             }
             self.last_avail_w = avail_w;
             self.last_ncols = ncols;
+            self.w_cmd = self.col_widths[3];
         }
 
         let mut xs = [0.0f32; 11];
@@ -465,13 +493,22 @@ impl ProcState {
         let p_hdr = ui.painter_at(hrect);
         p_hdr.rect_filled(hrect, 0.0, theme::CONTENT_BG);
 
-        // Column order:
-        // 0: Nome, 1: Nome do processo, 2: PID, 3: Linha de comando, 4: CPU, 5: Memória, 6: Disco, 7: Rede, 8: GPU, 9: VirusTotal
-        let keys = [
-            Key::Name, Key::Exe, Key::Pid, Key::Cmd,
-            Key::Cpu, Key::Mem, Key::Disk, Key::Net, Key::Gpu,
-            Key::Vt,
-        ];
+        // Column keys:
+        // When vt.enabled: 0: Nome, 1: Exe, 2: PID, 3: Cmd, 4: VirusTotal, 5: CPU, 6: Mem, 7: Disk, 8: Net, 9: GPU
+        // When !vt.enabled: 0: Nome, 1: Exe, 2: PID, 3: Cmd, 4: CPU, 5: Mem, 6: Disk, 7: Net, 8: GPU
+        let keys: [Key; 10] = if vt.enabled {
+            [
+                Key::Name, Key::Exe, Key::Pid, Key::Cmd,
+                Key::Vt,
+                Key::Cpu, Key::Mem, Key::Disk, Key::Net, Key::Gpu,
+            ]
+        } else {
+            [
+                Key::Name, Key::Exe, Key::Pid, Key::Cmd,
+                Key::Cpu, Key::Mem, Key::Disk, Key::Net, Key::Gpu,
+                Key::Vt,
+            ]
+        };
 
         let mem_hdr_val = match mem_display {
             MetricDisplay::Percentage => format!("{:.0}%", self.total_mem_pct),
@@ -525,13 +562,15 @@ impl ProcState {
         let font_hdr_lbl = FontId::proportional(11.5);
 
         // Render header cells
+        let metric_base = if vt.enabled { 5 } else { 4 };
         for i in 0..ncols {
             let r = Rect::from_min_max(
                 Pos2::new(hrect.left() + xs[i], hrect.top()),
                 Pos2::new(hrect.left() + xs[i + 1], hrect.bottom()),
             );
-            let is_metric = (4..=8).contains(&i);
-            let sortable = i != 7; // Rede (col 7) is not sortable
+            let is_metric = i >= metric_base && i < metric_base + 5;
+            let m_idx = if is_metric { i - metric_base } else { 999 };
+            let sortable = !is_metric || m_idx != 3; // Rede is not sortable
             let is_sorted = sortable && self.sort == keys[i];
 
             let click_r = Rect::from_min_max(
@@ -572,32 +611,44 @@ impl ProcState {
             }
 
             // Right-click context menu on column header for "Valores do recurso"
-            resp.context_menu(|ui| match i {
-                5 => {
-                    ui.label(egui::RichText::new("Valores do recurso - Memória").strong());
-                    ui.separator();
-                    ui.radio_value(&mut mem_display, MetricDisplay::Percentage, "Porcentagem");
-                    ui.radio_value(&mut mem_display, MetricDisplay::Value, "Valores");
-                }
-                6 => {
-                    ui.label(egui::RichText::new("Valores do recurso - Disco").strong());
-                    ui.separator();
-                    ui.radio_value(&mut disk_display, MetricDisplay::Percentage, "Porcentagem");
-                    ui.radio_value(&mut disk_display, MetricDisplay::Value, "Valores");
-                }
-                7 => {
-                    ui.label(egui::RichText::new("Valores do recurso - Rede").strong());
-                    ui.separator();
-                    ui.radio_value(&mut net_display, MetricDisplay::Percentage, "Porcentagem");
-                    ui.radio_value(&mut net_display, MetricDisplay::Value, "Valores");
-                }
-                8 => {
-                    ui.label(egui::RichText::new("Valores do recurso - GPU").strong());
-                    ui.separator();
-                    ui.radio_value(&mut gpu_display, MetricDisplay::Percentage, "Porcentagem");
-                    ui.radio_value(&mut gpu_display, MetricDisplay::Value, "Valores");
-                }
-                _ => {
+            resp.context_menu(|ui| {
+                if is_metric {
+                    match m_idx {
+                        1 => {
+                            ui.label(egui::RichText::new("Valores do recurso - Memória").strong());
+                            ui.separator();
+                            ui.radio_value(&mut mem_display, MetricDisplay::Percentage, "Porcentagem");
+                            ui.radio_value(&mut mem_display, MetricDisplay::Value, "Valores");
+                        }
+                        2 => {
+                            ui.label(egui::RichText::new("Valores do recurso - Disco").strong());
+                            ui.separator();
+                            ui.radio_value(&mut disk_display, MetricDisplay::Percentage, "Porcentagem");
+                            ui.radio_value(&mut disk_display, MetricDisplay::Value, "Valores");
+                        }
+                        3 => {
+                            ui.label(egui::RichText::new("Valores do recurso - Rede").strong());
+                            ui.separator();
+                            ui.radio_value(&mut net_display, MetricDisplay::Percentage, "Porcentagem");
+                            ui.radio_value(&mut net_display, MetricDisplay::Value, "Valores");
+                        }
+                        4 => {
+                            ui.label(egui::RichText::new("Valores do recurso - GPU").strong());
+                            ui.separator();
+                            ui.radio_value(&mut gpu_display, MetricDisplay::Percentage, "Porcentagem");
+                            ui.radio_value(&mut gpu_display, MetricDisplay::Value, "Valores");
+                        }
+                        _ => {
+                            resource_values_menu(
+                                ui,
+                                &mut mem_display,
+                                &mut disk_display,
+                                &mut net_display,
+                                &mut gpu_display,
+                            );
+                        }
+                    }
+                } else {
                     resource_values_menu(
                         ui,
                         &mut mem_display,
@@ -619,7 +670,7 @@ impl ProcState {
             let max_cell_w = (r.width() - 14.0).max(12.0);
 
             if is_metric {
-                let (v, l) = &metrics[i - 4];
+                let (v, l) = &metrics[m_idx];
                 let cx = r.right() - 8.0;
                 let v_trunc = ellipsize(ui, v, &font_hdr_val, max_cell_w);
                 let raw_lbl = format!("{arrow}{l}");
@@ -647,7 +698,7 @@ impl ProcState {
                     1 => "Nome do processo",
                     2 => "PID",
                     3 => "Linha de comando",
-                    9 => "VirusTotal",
+                    4 if vt.enabled => "VirusTotal",
                     _ => "",
                 };
                 let raw_text = format!("{}{}", arrow, title_str);
@@ -697,15 +748,28 @@ impl ProcState {
                     1 => 75.0,
                     2 => 50.0,
                     3 => 85.0,
-                    4 => 70.0,
-                    5 => 80.0,
-                    6 => 74.0,
-                    7 => 70.0,
-                    8 => 70.0,
-                    9 => 90.0,
+                    4 if vt.enabled => 90.0,
                     _ => 70.0,
                 };
                 self.col_widths[i] = (self.col_widths[i] + handle_resp.drag_delta().x).max(min_w);
+                match i {
+                    0 => self.w_name = self.col_widths[0],
+                    1 => self.w_exe = self.col_widths[1],
+                    2 => self.w_pid = self.col_widths[2],
+                    3 => self.w_cmd = self.col_widths[3],
+                    4 if vt.enabled => self.w_vt = self.col_widths[4],
+                    _ => {
+                        let m_idx = if vt.enabled { i.saturating_sub(5) } else { i.saturating_sub(4) };
+                        match m_idx {
+                            0 => self.w_cpu = self.col_widths[i],
+                            1 => self.w_mem = self.col_widths[i],
+                            2 => self.w_disk = self.col_widths[i],
+                            3 => self.w_net = self.col_widths[i],
+                            4 => self.w_gpu = self.col_widths[i],
+                            _ => {}
+                        }
+                    }
+                }
             }
 
             if handle_resp.double_clicked() {
@@ -717,14 +781,37 @@ impl ProcState {
                         let other: f32 = (0..ncols).filter(|&k| k != 3).map(|k| self.col_widths[k]).sum();
                         (avail_w - other).max(85.0)
                     }
-                    4 => 76.0,
-                    5 => 86.0,
-                    6 => 78.0,
-                    7 => 76.0,
-                    8 => 76.0,
-                    9 => 112.0,
-                    _ => 80.0,
+                    4 if vt.enabled => 112.0,
+                    _ => {
+                        let m_idx = if vt.enabled { i.saturating_sub(5) } else { i.saturating_sub(4) };
+                        match m_idx {
+                            0 => 76.0,
+                            1 => 86.0,
+                            2 => 78.0,
+                            3 => 76.0,
+                            4 => 76.0,
+                            _ => 76.0,
+                        }
+                    }
                 };
+                match i {
+                    0 => self.w_name = self.col_widths[0],
+                    1 => self.w_exe = self.col_widths[1],
+                    2 => self.w_pid = self.col_widths[2],
+                    3 => self.w_cmd = self.col_widths[3],
+                    4 if vt.enabled => self.w_vt = self.col_widths[4],
+                    _ => {
+                        let m_idx = if vt.enabled { i.saturating_sub(5) } else { i.saturating_sub(4) };
+                        match m_idx {
+                            0 => self.w_cpu = self.col_widths[i],
+                            1 => self.w_mem = self.col_widths[i],
+                            2 => self.w_disk = self.col_widths[i],
+                            3 => self.w_net = self.col_widths[i],
+                            4 => self.w_gpu = self.col_widths[i],
+                            _ => {}
+                        }
+                    }
+                }
             }
         }
 
@@ -1053,7 +1140,61 @@ impl ProcState {
                         }
                     }
 
-                    // Columns 4..=8: CPU, Memória, Disco, Rede, GPU (docked on the right side)
+                    // Column 4 (Optional): VirusTotal scanner result (placed BEFORE resource values)
+                    if vt.enabled {
+                        let col_idx = 4;
+                        let cell_rect = Rect::from_min_max(
+                            Pos2::new(x0 + xs[col_idx], rect.top()),
+                            Pos2::new(x0 + xs[col_idx + 1], rect.bottom()),
+                        );
+                        let (vt_text, vt_color) = match vt.get_result(&path) {
+                            None | Some(crate::virustotal::VtScanResult::Queued) => {
+                                ("Aguardando...".to_string(), theme::TEXT_DIM)
+                            }
+                            Some(crate::virustotal::VtScanResult::Scanning) => {
+                                ("Analisando...".to_string(), Color32::from_rgb(0xfc, 0xc4, 0x19))
+                            }
+                            Some(crate::virustotal::VtScanResult::Clean { positives, total, .. }) => (
+                                format!("{positives}/{total} Limpo"),
+                                Color32::from_rgb(0x58, 0xd6, 0x8d),
+                            ),
+                            Some(crate::virustotal::VtScanResult::Detected {
+                                positives,
+                                total,
+                                ..
+                            }) => {
+                                (format!("{positives}/{total} Ameaça"), Color32::from_rgb(0xff, 0x6b, 0x6b))
+                            }
+                            Some(crate::virustotal::VtScanResult::NotFound { .. }) => {
+                                ("Não listado".to_string(), theme::TEXT_DIM)
+                            }
+                            Some(crate::virustotal::VtScanResult::RateLimited) => {
+                                ("Aguardando cota...".to_string(), Color32::from_rgb(0xfc, 0xc4, 0x19))
+                            }
+                            Some(crate::virustotal::VtScanResult::Error(_)) => {
+                                ("Erro API".to_string(), Color32::from_rgb(0xff, 0x6b, 0x6b))
+                            }
+                        };
+                        let max_text_w = (self.col_widths[col_idx] - 18.0).max(10.0);
+                        let truncated = ellipsize(ui, &vt_text, &font_normal, max_text_w);
+                        let p_cell = ui.painter().with_clip_rect(cell_rect);
+                        p_cell.text(
+                            Pos2::new(x0 + xs[col_idx] + 10.0, y),
+                            Align2::LEFT_CENTER,
+                            truncated,
+                            font_normal.clone(),
+                            vt_color,
+                        );
+                        p.line_segment(
+                            [
+                                Pos2::new(cell_rect.right(), rect.top()),
+                                Pos2::new(cell_rect.right(), rect.bottom()),
+                            ],
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+                        );
+                    }
+
+                    // Resource values: CPU, Memória, Disco, Rede, GPU (docked on the right side)
                     let mem_pct = mem as f32 / total_mem * 100.0;
                     let mem_text = match mem_display {
                         MetricDisplay::Percentage => fmt_pct(mem_pct, "%"),
@@ -1107,8 +1248,9 @@ impl ProcState {
                         (net_text, 0.0),
                         (gpu_text, gpu / 50.0),
                     ];
+                    let metric_base_col = if vt.enabled { 5 } else { 4 };
                     for (m, (text, heat)) in vals.iter().enumerate() {
-                        let col_idx = 4 + m;
+                        let col_idx = metric_base_col + m;
                         let cell = Rect::from_min_max(
                             Pos2::new(x0 + xs[col_idx], rect.top()),
                             Pos2::new(x0 + xs[col_idx + 1], rect.bottom()),
@@ -1134,60 +1276,6 @@ impl ProcState {
                         );
                         p.line_segment(
                             [Pos2::new(cell.right(), rect.top()), Pos2::new(cell.right(), rect.bottom())],
-                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
-                        );
-                    }
-
-                    // Column 9 (Optional): VirusTotal scanner result
-                    if vt.enabled {
-                        let col_idx = 9;
-                        let cell_rect = Rect::from_min_max(
-                            Pos2::new(x0 + xs[col_idx], rect.top()),
-                            Pos2::new(x0 + xs[col_idx + 1], rect.bottom()),
-                        );
-                        let (vt_text, vt_color) = match vt.get_result(&path) {
-                            None | Some(crate::virustotal::VtScanResult::Queued) => {
-                                ("Aguardando...".to_string(), theme::TEXT_DIM)
-                            }
-                            Some(crate::virustotal::VtScanResult::Scanning) => {
-                                ("Analisando...".to_string(), Color32::from_rgb(0xfc, 0xc4, 0x19))
-                            }
-                            Some(crate::virustotal::VtScanResult::Clean { positives, total, .. }) => (
-                                format!("{positives}/{total} Limpo"),
-                                Color32::from_rgb(0x58, 0xd6, 0x8d),
-                            ),
-                            Some(crate::virustotal::VtScanResult::Detected {
-                                positives,
-                                total,
-                                ..
-                            }) => {
-                                (format!("{positives}/{total} Ameaça"), Color32::from_rgb(0xff, 0x6b, 0x6b))
-                            }
-                            Some(crate::virustotal::VtScanResult::NotFound { .. }) => {
-                                ("Não listado".to_string(), theme::TEXT_DIM)
-                            }
-                            Some(crate::virustotal::VtScanResult::RateLimited) => {
-                                ("Aguardando cota...".to_string(), Color32::from_rgb(0xfc, 0xc4, 0x19))
-                            }
-                            Some(crate::virustotal::VtScanResult::Error(_)) => {
-                                ("Erro API".to_string(), Color32::from_rgb(0xff, 0x6b, 0x6b))
-                            }
-                        };
-                        let max_text_w = (self.col_widths[col_idx] - 18.0).max(10.0);
-                        let truncated = ellipsize(ui, &vt_text, &font_normal, max_text_w);
-                        let p_cell = ui.painter().with_clip_rect(cell_rect);
-                        p_cell.text(
-                            Pos2::new(x0 + xs[col_idx] + 10.0, y),
-                            Align2::LEFT_CENTER,
-                            truncated,
-                            font_normal.clone(),
-                            vt_color,
-                        );
-                        p.line_segment(
-                            [
-                                Pos2::new(cell_rect.right(), rect.top()),
-                                Pos2::new(cell_rect.right(), rect.bottom()),
-                            ],
                             Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
                         );
                     }

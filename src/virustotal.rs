@@ -91,7 +91,13 @@ pub struct VtScanner {
 
 impl Default for VtScanner {
     fn default() -> Self {
-        let saved_key = load_saved_api_key();
+        let cfg = load_vt_config();
+        let key_valid = cfg.validated && !cfg.api_key.trim().is_empty();
+        let key_status = Arc::new(Mutex::new(if key_valid {
+            VtKeyStatus::Valid
+        } else {
+            VtKeyStatus::Untested
+        }));
         let results: Arc<Mutex<HashMap<String, VtScanResult>>> = Arc::new(Mutex::new(HashMap::new()));
         let results_bg = Arc::clone(&results);
 
@@ -150,11 +156,10 @@ impl Default for VtScanner {
         });
 
         Self {
-            // Disabled by default on startup as requested by the user
-            enabled: false,
-            api_key: saved_key,
+            enabled: cfg.enabled,
+            api_key: cfg.api_key,
             show_key: false,
-            key_status: Arc::new(Mutex::new(VtKeyStatus::Untested)),
+            key_status,
             results,
             submitted: HashSet::new(),
             tx,
@@ -184,10 +189,13 @@ impl VtScanner {
 
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
+        let is_val = matches!(self.current_key_status(), VtKeyStatus::Valid);
+        save_vt_config(&self.api_key, self.enabled, is_val);
     }
 
     pub fn set_api_key(&mut self, key: String) {
         self.api_key = key;
+        save_vt_config(&self.api_key, self.enabled, false);
     }
 
     pub fn validate_api_key(&mut self) {
@@ -202,23 +210,26 @@ impl VtScanner {
             *st = VtKeyStatus::Validating;
         }
         let status_arc = Arc::clone(&self.key_status);
+        let enabled = self.enabled;
+        let key_for_thread = key.clone();
         std::thread::spawn(move || {
             let url = format!("https://www.virustotal.com/api/v3/files/{EICAR_SHA256}");
-            match wininet_get_vt(&url, &key) {
+            match wininet_get_vt(&url, &key_for_thread) {
                 Ok((200, body)) if body.contains("\"last_analysis_stats\"") || body.contains("\"data\"") => {
-                    save_api_key(&key);
+                    save_vt_config(&key_for_thread, enabled, true);
                     if let Ok(mut st) = status_arc.lock() {
                         *st = VtKeyStatus::Valid;
                     }
                 }
                 Ok((401 | 403, _)) => {
+                    save_vt_config(&key_for_thread, enabled, false);
                     if let Ok(mut st) = status_arc.lock() {
                         *st = VtKeyStatus::Invalid("Chave de API recusada pelo VirusTotal (HTTP 401/403).".into());
                     }
                 }
                 Ok((429, _)) => {
                     // Key is valid, just rate-limited at this moment
-                    save_api_key(&key);
+                    save_vt_config(&key_for_thread, enabled, true);
                     if let Ok(mut st) = status_arc.lock() {
                         *st = VtKeyStatus::Valid;
                     }
@@ -269,16 +280,81 @@ impl VtScanner {
     }
 }
 
-fn load_saved_api_key() -> String {
-    RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey(REG_SUBKEY)
-        .and_then(|k| k.get_value::<String, _>("VtApiKey"))
-        .unwrap_or_default()
+fn get_config_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(|p| std::path::PathBuf::from(p).join("AppData").join("Roaming"))
+        })
+        .map(|p| p.join("TaskMgrRs"))
 }
 
-fn save_api_key(key: &str) {
+#[derive(Default)]
+struct SavedVtConfig {
+    api_key: String,
+    enabled: bool,
+    validated: bool,
+}
+
+fn load_vt_config() -> SavedVtConfig {
+    let mut cfg = SavedVtConfig::default();
+
+    // 1. Try config file first (%APPDATA%\TaskMgrRs\vt_config.txt)
+    if let Some(dir) = get_config_dir() {
+        let file = dir.join("vt_config.txt");
+        if let Ok(content) = std::fs::read_to_string(file) {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if let Some(v) = trimmed.strip_prefix("api_key=") {
+                    cfg.api_key = v.trim().to_string();
+                } else if let Some(v) = trimmed.strip_prefix("enabled=") {
+                    cfg.enabled = v.trim().eq_ignore_ascii_case("true") || v.trim() == "1";
+                } else if let Some(v) = trimmed.strip_prefix("validated=") {
+                    cfg.validated = v.trim().eq_ignore_ascii_case("true") || v.trim() == "1";
+                }
+            }
+        }
+    }
+
+    // 2. Also check Windows Registry HKCU (Software\TaskMgrRs)
+    if let Ok(k) = RegKey::predef(HKEY_CURRENT_USER).open_subkey(REG_SUBKEY) {
+        let reg_key: String = k.get_value("VtApiKey").unwrap_or_default();
+        let reg_enabled: u32 = k.get_value("VtEnabled").unwrap_or(0);
+        let reg_val: u32 = k.get_value("VtValidated").unwrap_or(0);
+
+        if cfg.api_key.is_empty() && !reg_key.is_empty() {
+            cfg.api_key = reg_key;
+        }
+        if !cfg.enabled && reg_enabled != 0 {
+            cfg.enabled = true;
+        }
+        if !cfg.validated && reg_val != 0 {
+            cfg.validated = true;
+        }
+    }
+
+    cfg
+}
+
+pub fn save_vt_config(key: &str, enabled: bool, validated: bool) {
+    let key = key.trim();
+
+    // 1. Save to config file
+    if let Some(dir) = get_config_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        let content = format!(
+            "api_key={}\nenabled={}\nvalidated={}\n",
+            key, enabled, validated
+        );
+        let _ = std::fs::write(dir.join("vt_config.txt"), content);
+    }
+
+    // 2. Save to Windows Registry
     if let Ok((k, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(REG_SUBKEY) {
         let _ = k.set_value("VtApiKey", &key);
+        let _ = k.set_value("VtEnabled", &(if enabled { 1u32 } else { 0u32 }));
+        let _ = k.set_value("VtValidated", &(if validated { 1u32 } else { 0u32 }));
     }
 }
 
