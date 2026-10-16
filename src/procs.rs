@@ -160,16 +160,17 @@ pub fn classify_group_section(
 
 #[derive(Clone, Default)]
 pub struct Proc {
-    pid: u32,
-    exe: String,
-    cmd: String,
-    path: String,
-    cpu: f32,
-    mem: u64,
-    disk: f32, // MB/s
-    net: f32,  // Mbps
-    gpu: f32,
-    gpu_mem: u64,
+    pub pid: u32,
+    pub ppid: u32,
+    pub exe: String,
+    pub cmd: String,
+    pub path: String,
+    pub cpu: f32,
+    pub mem: u64,
+    pub disk: f32, // MB/s
+    pub net: f32,  // Mbps
+    pub gpu: f32,
+    pub gpu_mem: u64,
 }
 
 #[derive(Clone, Default)]
@@ -208,7 +209,13 @@ enum Key {
 enum Action {
     Select(Sel),
     Toggle(String),
+    ToggleTree(u32),
     Kill(Vec<u32>),
+    KillTree(u32),
+    Suspend(u32),
+    Resume(u32),
+    Dump(u32, String),
+    ExportCsv,
     Eco(Vec<u32>),
     Open(String),
     Props(u32),
@@ -261,6 +268,18 @@ pub struct ProcState {
     pub section_win_expanded: bool,
     last_avail_w: f32,
     last_ncols: usize,
+
+    // Professional Process Manager additions:
+    pub tree_mode: bool,
+    pub tree_collapsed: HashSet<u32>,
+    pub suspended_pids: HashSet<u32>,
+    pub show_modules_pane: bool,
+    pub selected_proc_modules: Vec<native::ProcessModule>,
+    pub last_module_fetch_pid: Option<u32>,
+    pub find_handle_dialog_open: bool,
+    pub find_handle_query: String,
+    pub find_handle_results: Vec<native::ModuleSearchResult>,
+    pub all_raw_procs: Vec<Proc>,
 }
 
 impl Default for ProcState {
@@ -311,6 +330,17 @@ impl Default for ProcState {
             section_win_expanded: true,
             last_avail_w: 0.0,
             last_ncols: 0,
+
+            tree_mode: false,
+            tree_collapsed: HashSet::new(),
+            suspended_pids: HashSet::new(),
+            show_modules_pane: false,
+            selected_proc_modules: Vec::new(),
+            last_module_fetch_pid: None,
+            find_handle_dialog_open: false,
+            find_handle_query: String::new(),
+            find_handle_results: Vec::new(),
+            all_raw_procs: Vec::new(),
         }
     }
 }
@@ -338,9 +368,11 @@ impl ProcState {
         let ncpu = sys.cpus().len().max(1) as f32;
         let mut map: HashMap<String, Group> = HashMap::new();
         let mut new_prev_io = HashMap::with_capacity(sys.processes().len());
+        let mut raw_procs = Vec::with_capacity(sys.processes().len());
 
         for (pid, p) in sys.processes() {
             let pid_u32 = pid.as_u32();
+            let ppid_u32 = p.parent().map(|pp| pp.as_u32()).unwrap_or(0);
             let exe = p.name().to_string_lossy().to_string();
             let d = p.disk_usage();
             let proc_gpu = gpu.per_pid.get(&pid_u32).copied().unwrap_or(0.0);
@@ -357,6 +389,7 @@ impl ProcState {
 
             let proc = Proc {
                 pid: pid_u32,
+                ppid: ppid_u32,
                 exe: exe.clone(),
                 cmd: p.cmd().iter().map(|s| s.to_string_lossy()).collect::<Vec<_>>().join(" "),
                 path: p.exe().map(|e| e.to_string_lossy().to_string()).unwrap_or_default(),
@@ -367,6 +400,8 @@ impl ProcState {
                 gpu: proc_gpu,
                 gpu_mem: proc_gpu_mem,
             };
+            raw_procs.push(proc.clone());
+
             let g = map.entry(exe.clone()).or_insert_with(|| Group {
                 name: exe.trim_end_matches(".exe").to_string(),
                 exe,
@@ -381,6 +416,7 @@ impl ProcState {
             g.procs.push(proc);
         }
         self.prev_other_io = new_prev_io;
+        self.all_raw_procs = raw_procs;
 
         let mut groups: Vec<Group> = map.into_values().collect();
         for g in &mut groups {
@@ -428,6 +464,21 @@ impl ProcState {
             };
             if desc { o.reverse() } else { o }
         });
+        self.all_raw_procs.sort_by(|a, b| {
+            let o = match k {
+                Key::Name => a.exe.to_lowercase().cmp(&b.exe.to_lowercase()),
+                Key::Exe => a.exe.to_lowercase().cmp(&b.exe.to_lowercase()),
+                Key::Pid => a.pid.cmp(&b.pid),
+                Key::Cmd => a.cmd.cmp(&b.cmd),
+                Key::Cpu => a.cpu.partial_cmp(&b.cpu).unwrap_or(std::cmp::Ordering::Equal),
+                Key::Mem => a.mem.cmp(&b.mem),
+                Key::Disk => a.disk.partial_cmp(&b.disk).unwrap_or(std::cmp::Ordering::Equal),
+                Key::Net => a.net.partial_cmp(&b.net).unwrap_or(std::cmp::Ordering::Equal),
+                Key::Gpu => a.gpu.partial_cmp(&b.gpu).unwrap_or(std::cmp::Ordering::Equal),
+                Key::Vt => a.exe.to_lowercase().cmp(&b.exe.to_lowercase()),
+            };
+            if desc { o.reverse() } else { o }
+        });
     }
 
     pub fn sel_pids(&self) -> Vec<u32> {
@@ -460,6 +511,11 @@ impl ProcState {
         // Keyboard shortcut: Delete kills selected process(es)
         if has_sel && ui.input(|i| i.key_pressed(egui::Key::Delete)) {
             actions.push(Action::Kill(sel_pids.clone()));
+        }
+
+        // Keyboard shortcut: Ctrl + F opens Find DLL / Module dialog
+        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
+            self.find_handle_dialog_open = true;
         }
 
         let mut mem_display = self.mem_display;
@@ -503,6 +559,60 @@ impl ProcState {
                 resource_values_menu(ui, &mut mem_display, &mut disk_display, &mut net_display, &mut gpu_display);
             });
             ui.add_space(4.0);
+            let tree_label = if self.tree_mode { "Modo Lista" } else { "Modo Árvore" };
+            if theme::fluent_button_ex(
+                ui,
+                if self.tree_mode { "\u{E81E}" } else { "\u{F158}" },
+                if self.tree_mode { Some(theme::ACCENT) } else { None },
+                tree_label,
+                true,
+                if self.tree_mode { BtnKind::Primary } else { BtnKind::Normal },
+            )
+            .clicked()
+            {
+                self.tree_mode = !self.tree_mode;
+            }
+
+            let mod_label = if self.show_modules_pane { "Ocultar DLLs" } else { "Módulos (DLLs)" };
+            if theme::fluent_button_ex(
+                ui,
+                "\u{E7C4}",
+                if self.show_modules_pane { Some(theme::ACCENT) } else { None },
+                mod_label,
+                true,
+                if self.show_modules_pane { BtnKind::Primary } else { BtnKind::Normal },
+            )
+            .clicked()
+            {
+                self.show_modules_pane = !self.show_modules_pane;
+            }
+
+            if theme::fluent_button_ex(
+                ui,
+                "\u{E721}",
+                None,
+                "Localizar DLL",
+                true,
+                BtnKind::Normal,
+            )
+            .clicked()
+            {
+                self.find_handle_dialog_open = true;
+            }
+
+            if theme::fluent_button_ex(
+                ui,
+                "\u{EDE1}",
+                None,
+                "Exportar CSV",
+                true,
+                BtnKind::Normal,
+            )
+            .clicked()
+            {
+                actions.push(Action::ExportCsv);
+            }
+
             if theme::fluent_button_ex(
                 ui,
                 "\u{EC42}",
@@ -945,81 +1055,164 @@ impl ProcState {
                 gi: usize,
                 pi: Option<usize>,
             },
-        }
-
-        // Categorize groups into the 3 sections: Apps, Background, Windows
-        let mut apps_indices = Vec::new();
-        let mut bg_indices = Vec::new();
-        let mut win_indices = Vec::new();
-
-        for (gi, g) in self.groups.iter().enumerate() {
-            if g.procs.is_empty() {
-                continue;
-            }
-            match classify_group_section(g, &self.visible_pids, &self.service_pids) {
-                ProcessSection::Apps => apps_indices.push(gi),
-                ProcessSection::Background => bg_indices.push(gi),
-                ProcessSection::Windows => win_indices.push(gi),
-            }
+            TreeItem {
+                raw_idx: usize,
+                depth: usize,
+                has_children: bool,
+                is_expanded: bool,
+            },
         }
 
         let mut flat: Vec<FlatRow> = Vec::new();
-        let sections = [
-            (ProcessSection::Apps, &apps_indices, self.section_apps_expanded),
-            (ProcessSection::Background, &bg_indices, self.section_bg_expanded),
-            (ProcessSection::Windows, &win_indices, self.section_win_expanded),
-        ];
-
         let q = search.to_lowercase();
-        for (sec, indices, is_expanded) in sections {
-            let mut matching_indices = Vec::new();
-            let mut sec_cpu = 0.0f32;
-            let mut sec_mem = 0u64;
-            let mut sec_disk = 0.0f32;
-            let mut sec_net = 0.0f32;
-            let mut sec_gpu = 0.0f32;
-            let mut sec_gpu_mem = 0u64;
 
-            for &gi in indices.iter() {
-                let g = &self.groups[gi];
-                sec_cpu += g.cpu;
-                sec_mem += g.mem;
-                sec_disk += g.disk;
-                sec_net += g.net;
-                sec_gpu += g.gpu;
-                sec_gpu_mem += g.gpu_mem;
+        if self.tree_mode {
+            // Build Process Tree (Parent -> Children)
+            let mut pid_to_idx: HashMap<u32, usize> = HashMap::with_capacity(self.all_raw_procs.len());
+            for (idx, p) in self.all_raw_procs.iter().enumerate() {
+                pid_to_idx.insert(p.pid, idx);
+            }
 
-                let hit = q.is_empty()
-                    || g.name.to_lowercase().contains(&q)
-                    || g.procs.iter().any(|p| p.pid.to_string().contains(&q));
-                if hit {
-                    matching_indices.push(gi);
+            let mut children_map: HashMap<u32, Vec<usize>> = HashMap::new();
+            let mut root_indices: Vec<usize> = Vec::new();
+
+            for (idx, p) in self.all_raw_procs.iter().enumerate() {
+                if p.ppid > 0 && pid_to_idx.contains_key(&p.ppid) && p.ppid != p.pid {
+                    children_map.entry(p.ppid).or_default().push(idx);
+                } else {
+                    root_indices.push(idx);
                 }
             }
 
-            if matching_indices.is_empty() && !q.is_empty() {
-                continue;
+            fn build_tree_flat(
+                idx: usize,
+                depth: usize,
+                procs: &[Proc],
+                children_map: &HashMap<u32, Vec<usize>>,
+                collapsed: &HashSet<u32>,
+                q: &str,
+                out: &mut Vec<FlatRow>,
+            ) -> bool {
+                let p = &procs[idx];
+                let self_match = q.is_empty()
+                    || p.exe.to_lowercase().contains(q)
+                    || p.pid.to_string().contains(q)
+                    || p.cmd.to_lowercase().contains(q);
+
+                let mut child_matches = false;
+                let children = children_map.get(&p.pid);
+                let has_children = children.map(|c| !c.is_empty()).unwrap_or(false);
+                let is_expanded = !collapsed.contains(&p.pid) || !q.is_empty();
+
+                let mut sub_rows = Vec::new();
+                if let Some(ch_list) = children {
+                    for &ch_idx in ch_list {
+                        if build_tree_flat(ch_idx, depth + 1, procs, children_map, collapsed, q, &mut sub_rows) {
+                            child_matches = true;
+                        }
+                    }
+                }
+
+                if self_match || child_matches {
+                    out.push(FlatRow::TreeItem {
+                        raw_idx: idx,
+                        depth,
+                        has_children,
+                        is_expanded,
+                    });
+                    if is_expanded || !q.is_empty() {
+                        out.extend(sub_rows);
+                    }
+                    true
+                } else {
+                    false
+                }
             }
 
-            flat.push(FlatRow::SectionHeader {
-                section: sec,
-                count: matching_indices.len(),
-                expanded: is_expanded,
-                cpu: sec_cpu,
-                mem: sec_mem,
-                disk: sec_disk,
-                net: sec_net,
-                gpu: sec_gpu,
-                gpu_mem: sec_gpu_mem,
-            });
+            for root_idx in root_indices {
+                build_tree_flat(
+                    root_idx,
+                    0,
+                    &self.all_raw_procs,
+                    &children_map,
+                    &self.tree_collapsed,
+                    &q,
+                    &mut flat,
+                );
+            }
+        } else {
+            // Categorize groups into the 3 sections: Apps, Background, Windows
+            let mut apps_indices = Vec::new();
+            let mut bg_indices = Vec::new();
+            let mut win_indices = Vec::new();
 
-            if is_expanded || !q.is_empty() {
-                for gi in matching_indices {
+            for (gi, g) in self.groups.iter().enumerate() {
+                if g.procs.is_empty() {
+                    continue;
+                }
+                match classify_group_section(g, &self.visible_pids, &self.service_pids) {
+                    ProcessSection::Apps => apps_indices.push(gi),
+                    ProcessSection::Background => bg_indices.push(gi),
+                    ProcessSection::Windows => win_indices.push(gi),
+                }
+            }
+
+            let sections = [
+                (ProcessSection::Apps, &apps_indices, self.section_apps_expanded),
+                (ProcessSection::Background, &bg_indices, self.section_bg_expanded),
+                (ProcessSection::Windows, &win_indices, self.section_win_expanded),
+            ];
+
+            for (sec, indices, is_expanded) in sections {
+                let mut matching_indices = Vec::new();
+                let mut sec_cpu = 0.0f32;
+                let mut sec_mem = 0u64;
+                let mut sec_disk = 0.0f32;
+                let mut sec_net = 0.0f32;
+                let mut sec_gpu = 0.0f32;
+                let mut sec_gpu_mem = 0u64;
+
+                for &gi in indices.iter() {
                     let g = &self.groups[gi];
-                    flat.push(FlatRow::Item { gi, pi: None });
-                    if g.procs.len() > 1 && self.expanded.contains(&g.exe) {
-                        for pi in 0..g.procs.len() {
-                            flat.push(FlatRow::Item { gi, pi: Some(pi) });
+                    sec_cpu += g.cpu;
+                    sec_mem += g.mem;
+                    sec_disk += g.disk;
+                    sec_net += g.net;
+                    sec_gpu += g.gpu;
+                    sec_gpu_mem += g.gpu_mem;
+
+                    let hit = q.is_empty()
+                        || g.name.to_lowercase().contains(&q)
+                        || g.procs.iter().any(|p| p.pid.to_string().contains(&q));
+                    if hit {
+                        matching_indices.push(gi);
+                    }
+                }
+
+                if matching_indices.is_empty() && !q.is_empty() {
+                    continue;
+                }
+
+                flat.push(FlatRow::SectionHeader {
+                    section: sec,
+                    count: matching_indices.len(),
+                    expanded: is_expanded,
+                    cpu: sec_cpu,
+                    mem: sec_mem,
+                    disk: sec_disk,
+                    net: sec_net,
+                    gpu: sec_gpu,
+                    gpu_mem: sec_gpu_mem,
+                });
+
+                if is_expanded || !q.is_empty() {
+                    for gi in matching_indices {
+                        let g = &self.groups[gi];
+                        flat.push(FlatRow::Item { gi, pi: None });
+                        if g.procs.len() > 1 && self.expanded.contains(&g.exe) {
+                            for pi in 0..g.procs.len() {
+                                flat.push(FlatRow::Item { gi, pi: Some(pi) });
+                            }
                         }
                     }
                 }
@@ -1040,26 +1233,47 @@ impl ProcState {
 
         // Cache icons for visible processes & enqueue VirusTotal scans if enabled
         for row in &flat {
-            if let FlatRow::Item { gi, .. } = row {
-                let g = &self.groups[*gi];
-                let Some(first_proc) = g.procs.first() else {
-                    continue;
-                };
-                let path = &first_proc.path;
-                if vt.enabled && !path.is_empty() {
-                    vt.enqueue_path(path);
-                }
-                if !self.icons.contains_key(&g.exe) {
-                    let handle = if !path.is_empty() {
-                        native::extract_icon_rgba(path).map(|(w, h, rgba)| {
-                            let color_img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
-                            ui.ctx().load_texture(&g.exe, color_img, egui::TextureOptions::LINEAR)
-                        })
-                    } else {
-                        None
+            match row {
+                FlatRow::Item { gi, .. } => {
+                    let g = &self.groups[*gi];
+                    let Some(first_proc) = g.procs.first() else {
+                        continue;
                     };
-                    self.icons.insert(g.exe.clone(), handle);
+                    let path = &first_proc.path;
+                    if vt.enabled && !path.is_empty() {
+                        vt.enqueue_path(path);
+                    }
+                    if !self.icons.contains_key(&g.exe) {
+                        let handle = if !path.is_empty() {
+                            native::extract_icon_rgba(path).map(|(w, h, rgba)| {
+                                let color_img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                                ui.ctx().load_texture(&g.exe, color_img, egui::TextureOptions::LINEAR)
+                            })
+                        } else {
+                            None
+                        };
+                        self.icons.insert(g.exe.clone(), handle);
+                    }
                 }
+                FlatRow::TreeItem { raw_idx, .. } => {
+                    let p = &self.all_raw_procs[*raw_idx];
+                    let path = &p.path;
+                    if vt.enabled && !path.is_empty() {
+                        vt.enqueue_path(path);
+                    }
+                    if !self.icons.contains_key(&p.exe) {
+                        let handle = if !path.is_empty() {
+                            native::extract_icon_rgba(path).map(|(w, h, rgba)| {
+                                let color_img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                                ui.ctx().load_texture(&p.exe, color_img, egui::TextureOptions::LINEAR)
+                            })
+                        } else {
+                            None
+                        };
+                        self.icons.insert(p.exe.clone(), handle);
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -1219,85 +1433,112 @@ impl ProcState {
                                 );
                             }
                         }
-                        FlatRow::Item { gi, pi } => {
-                            let (label, exe, pid, cmd, cpu, mem, disk, net, gpu, gpu_mem, indent, sel_key, path, g_exe, all_pids) = {
-                                let g = &self.groups[gi];
-                                let all_pids: Vec<u32> = g.procs.iter().map(|p| p.pid).collect();
-                                let g_exe = g.exe.clone();
-                                let first_path = g.procs.first().map(|p| p.path.clone()).unwrap_or_default();
-                                let (label, exe, pid, cmd, cpu, mem, disk, net, gpu, gpu_mem, indent, sel_key, path) = match pi {
-                                    None if g.procs.len() > 1 => (
-                                        format!("{} ({})", g.name, g.procs.len()),
-                                        String::new(),
-                                        String::new(),
-                                        String::new(),
-                                        g.cpu,
-                                        g.mem,
-                                        g.disk,
-                                        g.net,
-                                        g.gpu,
-                                        g.gpu_mem,
-                                        30.0,
-                                        Sel::Group(g.exe.clone()),
-                                        first_path,
-                                    ),
-                                    None => {
-                                        let x = &g.procs[0];
-                                        (
-                                            g.name.clone(),
-                                            x.exe.clone(),
-                                            x.pid.to_string(),
-                                            x.cmd.clone(),
-                                            x.cpu,
-                                            x.mem,
-                                            x.disk,
-                                            x.net,
-                                            x.gpu,
-                                            x.gpu_mem,
+                        FlatRow::Item { .. } | FlatRow::TreeItem { .. } => {
+                            let (label, exe, pid, cmd, cpu, mem, disk, net, gpu, gpu_mem, indent, sel_key, path, g_exe, all_pids, target_pid, expandable, is_tree_expanded, tree_pid) = match flat[i] {
+                                FlatRow::SectionHeader { .. } => unreachable!(),
+                                FlatRow::Item { gi, pi } => {
+                                    let g = &self.groups[gi];
+                                    let all_pids: Vec<u32> = g.procs.iter().map(|p| p.pid).collect();
+                                    let g_exe = g.exe.clone();
+                                    let first_path = g.procs.first().map(|p| p.path.clone()).unwrap_or_default();
+                                    let (label, exe, pid, cmd, cpu, mem, disk, net, gpu, gpu_mem, indent, sel_key, path) = match pi {
+                                        None if g.procs.len() > 1 => (
+                                            format!("{} ({})", g.name, g.procs.len()),
+                                            String::new(),
+                                            String::new(),
+                                            String::new(),
+                                            g.cpu,
+                                            g.mem,
+                                            g.disk,
+                                            g.net,
+                                            g.gpu,
+                                            g.gpu_mem,
                                             30.0,
-                                            Sel::Pid(x.pid),
-                                            x.path.clone(),
-                                        )
-                                    }
-                                    Some(k) => {
-                                        let x = &g.procs[k];
-                                        (
-                                            g.name.clone(),
-                                            x.exe.clone(),
-                                            x.pid.to_string(),
-                                            x.cmd.clone(),
-                                            x.cpu,
-                                            x.mem,
-                                            x.disk,
-                                            x.net,
-                                            x.gpu,
-                                            x.gpu_mem,
-                                            48.0,
-                                            Sel::Pid(x.pid),
-                                            x.path.clone(),
-                                        )
-                                    }
-                                };
-                                (
-                                    label, exe, pid, cmd, cpu, mem, disk, net, gpu, gpu_mem, indent, sel_key, path,
-                                    g_exe, all_pids,
-                                )
+                                            Sel::Group(g.exe.clone()),
+                                            first_path,
+                                        ),
+                                        None => {
+                                            let x = &g.procs[0];
+                                            (
+                                                g.name.clone(),
+                                                x.exe.clone(),
+                                                x.pid.to_string(),
+                                                x.cmd.clone(),
+                                                x.cpu,
+                                                x.mem,
+                                                x.disk,
+                                                x.net,
+                                                x.gpu,
+                                                x.gpu_mem,
+                                                30.0,
+                                                Sel::Pid(x.pid),
+                                                x.path.clone(),
+                                            )
+                                        }
+                                        Some(k) => {
+                                            let x = &g.procs[k];
+                                            (
+                                                g.name.clone(),
+                                                x.exe.clone(),
+                                                x.pid.to_string(),
+                                                x.cmd.clone(),
+                                                x.cpu,
+                                                x.mem,
+                                                x.disk,
+                                                x.net,
+                                                x.gpu,
+                                                x.gpu_mem,
+                                                48.0,
+                                                Sel::Pid(x.pid),
+                                                x.path.clone(),
+                                            )
+                                        }
+                                    };
+                                    let is_exp = self.expanded.contains(&g_exe);
+                                    let exp = pi.is_none() && all_pids.len() > 1;
+                                    let target_pid = if let Some(k) = pi {
+                                        all_pids.get(k).copied().unwrap_or(0)
+                                    } else {
+                                        all_pids.first().copied().unwrap_or(0)
+                                    };
+                                    (
+                                        label, exe, pid, cmd, cpu, mem, disk, net, gpu, gpu_mem, indent, sel_key, path,
+                                        g_exe, all_pids, target_pid, exp, is_exp, None,
+                                    )
+                                }
+                                FlatRow::TreeItem { raw_idx, depth, has_children, is_expanded } => {
+                                    let x = &self.all_raw_procs[raw_idx];
+                                    let indent = (depth as f32) * 18.0 + 30.0;
+                                    let label = x.exe.trim_end_matches(".exe").to_string();
+                                    (
+                                        label,
+                                        x.exe.clone(),
+                                        x.pid.to_string(),
+                                        x.cmd.clone(),
+                                        x.cpu,
+                                        x.mem,
+                                        x.disk,
+                                        x.net,
+                                        x.gpu,
+                                        x.gpu_mem,
+                                        indent,
+                                        Sel::Pid(x.pid),
+                                        x.path.clone(),
+                                        x.exe.clone(),
+                                        vec![x.pid],
+                                        x.pid,
+                                        has_children,
+                                        is_expanded,
+                                        Some(x.pid),
+                                    )
+                                }
                             };
 
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(table_w, 35.0), Sense::click());
                     let p = ui.painter_at(rect);
 
-                    let target_pid = if let Some(k) = pi {
-                        all_pids.get(k).copied().unwrap_or(0)
-                    } else {
-                        all_pids.first().copied().unwrap_or(0)
-                    };
                     let eco = self.efficient.contains(&target_pid);
-                    let is_svc = if pi.is_some() {
-                        self.service_pids.contains(&target_pid)
-                    } else {
-                        all_pids.iter().any(|p| self.service_pids.contains(p))
-                    };
+                    let is_svc = self.service_pids.contains(&target_pid) || all_pids.iter().any(|p| self.service_pids.contains(p));
                     let cat = classify_proc(&g_exe, &path, target_pid, is_svc);
 
                     let (cat_bg, cat_bar) = if self.procexp_colors {
@@ -1379,18 +1620,20 @@ impl ProcState {
                     );
                     let y = rect.center().y;
                     let x0 = rect.left();
-                    let expandable = pi.is_none() && all_pids.len() > 1;
                     if expandable {
-                        let arrow = if self.expanded.contains(&g_exe) { "▾" } else { "▸" };
+                        let arrow = if is_tree_expanded { "▾" } else { "▸" };
                         p.text(
-                            Pos2::new(x0 + 14.0, y),
+                            Pos2::new(x0 + indent - 16.0, y),
                             Align2::LEFT_CENTER,
                             arrow,
                             FontId::proportional(11.0),
                             theme::TEXT_DIM,
                         );
                     }
-                    let shown = if eco {
+                    let is_suspended = target_pid > 0 && self.suspended_pids.contains(&target_pid);
+                    let shown = if is_suspended {
+                        format!("{label}  ⏸ (Suspenso)")
+                    } else if eco {
                         format!("{label}  \u{EC42}")
                     } else {
                         label.clone()
@@ -1643,14 +1886,22 @@ impl ProcState {
                         actions.push(Action::Select(sel_key.clone()));
                         if expandable {
                             if let Some(pos) = resp.interact_pointer_pos() {
-                                if pos.x < x0 + 30.0 {
-                                    actions.push(Action::Toggle(g_exe.clone()));
+                                if pos.x < x0 + indent + 10.0 {
+                                    if let Some(t_pid) = tree_pid {
+                                        actions.push(Action::ToggleTree(t_pid));
+                                    } else {
+                                        actions.push(Action::Toggle(g_exe.clone()));
+                                    }
                                 }
                             }
                         }
                     }
                     if resp.double_clicked() && expandable {
-                        actions.push(Action::Toggle(g_exe.clone()));
+                        if let Some(t_pid) = tree_pid {
+                            actions.push(Action::ToggleTree(t_pid));
+                        } else {
+                            actions.push(Action::Toggle(g_exe.clone()));
+                        }
                     }
                     let pids: Vec<u32> = match &sel_key {
                         Sel::Pid(p) => vec![*p],
@@ -1659,11 +1910,36 @@ impl ProcState {
                     resp.context_menu(|ui| {
                         actions.push(Action::Select(sel_key.clone()));
                         if expandable && ui.button("Expandir / recolher").clicked() {
-                            actions.push(Action::Toggle(g_exe.clone()));
+                            if let Some(t_pid) = tree_pid {
+                                actions.push(Action::ToggleTree(t_pid));
+                            } else {
+                                actions.push(Action::Toggle(g_exe.clone()));
+                            }
                             ui.close();
                         }
                         if ui.button("\u{E711}  Finalizar tarefa").clicked() {
                             actions.push(Action::Kill(pids.clone()));
+                            ui.close();
+                        }
+                        if target_pid > 0 && ui.button("❌  Finalizar árvore de processos").clicked() {
+                            actions.push(Action::KillTree(target_pid));
+                            ui.close();
+                        }
+                        if target_pid > 0 {
+                            if self.suspended_pids.contains(&target_pid) {
+                                if ui.button("▶  Retomar processo").clicked() {
+                                    actions.push(Action::Resume(target_pid));
+                                    ui.close();
+                                }
+                            } else {
+                                if ui.button("⏸  Suspender processo").clicked() {
+                                    actions.push(Action::Suspend(target_pid));
+                                    ui.close();
+                                }
+                            }
+                        }
+                        if target_pid > 0 && ui.button("💾  Criar arquivo de despejo (Dump)").clicked() {
+                            actions.push(Action::Dump(target_pid, g_exe.clone()));
                             ui.close();
                         }
                         if ui.button("\u{EC42}  Modo de eficiência").clicked() {
@@ -1688,6 +1964,8 @@ impl ProcState {
                             ui.close();
                         }
                         ui.separator();
+                        ui.label(egui::RichText::new(format!("Integridade: {}", native::get_process_integrity_level(target_pid))).color(theme::TEXT_DIM).size(11.0));
+                        ui.separator();
                         resource_values_menu(
                             ui,
                             &mut mem_display,
@@ -1700,6 +1978,115 @@ impl ProcState {
             }
         }
     });
+
+        // Lower Pane: Process Modules (DLLs)
+        if self.show_modules_pane {
+            let sel_pid = sel_pids.first().copied();
+            if let Some(spid) = sel_pid {
+                if self.last_module_fetch_pid != Some(spid) {
+                    self.selected_proc_modules = native::get_process_modules(spid);
+                    self.last_module_fetch_pid = Some(spid);
+                }
+            } else if self.last_module_fetch_pid.is_some() {
+                self.selected_proc_modules.clear();
+                self.last_module_fetch_pid = None;
+            }
+
+            ui.add_space(4.0);
+            let (hdr_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::hover());
+            let p_mhdr = ui.painter_at(hdr_rect);
+            p_mhdr.rect_filled(hdr_rect, 4.0, Color32::from_rgba_unmultiplied(255, 255, 255, 10));
+
+            let title = match sel_pid {
+                Some(pid) => format!("Módulos (DLLs) carregados — PID {pid} ({} módulos)", self.selected_proc_modules.len()),
+                None => "Módulos (DLLs) carregados — Selecione um processo acima para inspecionar os módulos".to_string(),
+            };
+            p_mhdr.text(
+                Pos2::new(hdr_rect.left() + 10.0, hdr_rect.center().y),
+                Align2::LEFT_CENTER,
+                title,
+                FontId::proportional(12.0),
+                theme::TEXT,
+            );
+
+            egui::ScrollArea::vertical()
+                .max_height(160.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    egui::Grid::new("modules_table_grid")
+                        .striped(true)
+                        .min_col_width(70.0)
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new("Nome do Módulo").strong().size(11.5));
+                            ui.label(egui::RichText::new("Endereço Base").strong().size(11.5));
+                            ui.label(egui::RichText::new("Tamanho").strong().size(11.5));
+                            ui.label(egui::RichText::new("Caminho Completo").strong().size(11.5));
+                            ui.end_row();
+
+                            for m in &self.selected_proc_modules {
+                                ui.label(egui::RichText::new(&m.name).size(11.5));
+                                ui.label(egui::RichText::new(format!("0x{:016X}", m.base_addr)).size(11.5).color(theme::TEXT_DIM));
+                                let kb = m.size_bytes as f32 / 1024.0;
+                                let size_str = if kb >= 1024.0 {
+                                    format!("{:.1} MB", kb / 1024.0)
+                                } else {
+                                    format!("{:.0} KB", kb)
+                                };
+                                ui.label(egui::RichText::new(size_str).size(11.5));
+                                ui.label(egui::RichText::new(&m.path).size(11.5).color(theme::TEXT_DIM));
+                                ui.end_row();
+                            }
+                        });
+                });
+        }
+
+        // Modal Window: Localizar DLL ou Módulo (Ctrl + F)
+        if self.find_handle_dialog_open {
+            let mut open = self.find_handle_dialog_open;
+            egui::Window::new("Localizar DLL ou Módulo (Ctrl + F)")
+                .open(&mut open)
+                .default_size([720.0, 420.0])
+                .resizable(true)
+                .show(ui.ctx(), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("DLL ou Substring:");
+                        let re = ui.text_edit_singleline(&mut self.find_handle_query);
+                        if (re.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                            || ui.button("🔍 Pesquisar").clicked()
+                        {
+                            if !self.find_handle_query.trim().is_empty() {
+                                let sys_pids: Vec<(u32, String)> = self.all_raw_procs.iter().map(|p| (p.pid, p.exe.clone())).collect();
+                                self.find_handle_results = native::search_modules_across_processes(&self.find_handle_query.trim(), &sys_pids);
+                            }
+                        }
+                        if ui.button("Limpar").clicked() {
+                            self.find_handle_query.clear();
+                            self.find_handle_results.clear();
+                        }
+                    });
+                    ui.separator();
+                    ui.label(format!("Resultados encontrados: {}", self.find_handle_results.len()));
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        egui::Grid::new("find_dll_grid").striped(true).show(ui, |ui| {
+                            ui.label(egui::RichText::new("Processo").strong());
+                            ui.label(egui::RichText::new("PID").strong());
+                            ui.label(egui::RichText::new("Módulo").strong());
+                            ui.label(egui::RichText::new("Caminho").strong());
+                            ui.end_row();
+                            for r in &self.find_handle_results {
+                                if ui.selectable_label(false, &r.proc_name).clicked() {
+                                    actions.push(Action::Select(Sel::Pid(r.pid)));
+                                }
+                                ui.label(r.pid.to_string());
+                                ui.label(&r.module_name);
+                                ui.label(&r.path);
+                                ui.end_row();
+                            }
+                        });
+                    });
+                });
+            self.find_handle_dialog_open = open;
+        }
 
         self.mem_display = mem_display;
         self.disk_display = disk_display;
@@ -1714,6 +2101,11 @@ impl ProcState {
                         self.expanded.insert(e);
                     }
                 }
+                Action::ToggleTree(pid) => {
+                    if !self.tree_collapsed.remove(&pid) {
+                        self.tree_collapsed.insert(pid);
+                    }
+                }
                 Action::Kill(pids) => {
                     let (mut ok, mut err) = (0, None);
                     for p in &pids {
@@ -1726,6 +2118,68 @@ impl ProcState {
                         None => format!("{ok} processo(s) finalizado(s)."),
                         Some(e) => format!("{ok} finalizado(s); falha: {e}"),
                     });
+                }
+                Action::KillTree(root_pid) => {
+                    *toast = Some(match native::kill_process_tree(root_pid) {
+                        Ok(count) => format!("Árvore finalizada: {count} processo(s) encerrado(s)."),
+                        Err(e) => format!("Falha ao finalizar árvore: {e}"),
+                    });
+                }
+                Action::Suspend(pid) => {
+                    *toast = Some(match native::suspend_process(pid) {
+                        Ok(()) => {
+                            self.suspended_pids.insert(pid);
+                            format!("Processo {pid} suspenso com sucesso.")
+                        }
+                        Err(e) => format!("Falha ao suspender {pid}: {e}"),
+                    });
+                }
+                Action::Resume(pid) => {
+                    *toast = Some(match native::resume_process(pid) {
+                        Ok(()) => {
+                            self.suspended_pids.remove(&pid);
+                            format!("Processo {pid} retomado com sucesso.")
+                        }
+                        Err(e) => format!("Falha ao retomar {pid}: {e}"),
+                    });
+                }
+                Action::Dump(pid, exe) => {
+                    *toast = Some(match native::create_process_dump(pid, &exe) {
+                        Ok(p) => format!("Arquivo de despejo criado: {p}"),
+                        Err(e) => format!("Falha ao criar dump: {e}"),
+                    });
+                }
+                Action::ExportCsv => {
+                    let desktop = std::env::var("USERPROFILE")
+                        .map(|p| std::path::PathBuf::from(format!(r"{}\Desktop", p)))
+                        .unwrap_or_else(|_| std::path::PathBuf::from("."));
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let file_name = format!("processos_{ts}.csv");
+                    let target_path = desktop.join(&file_name);
+                    let mut content = String::from("PID;Processo;Linha de Comando;CPU (%);Memória (MB);Disco (MB/s);Rede (Mbps);GPU (%);Nível de Integridade;Caminho\n");
+                    for p in &self.all_raw_procs {
+                        let integrity = native::get_process_integrity_level(p.pid);
+                        content.push_str(&format!(
+                            "{};\"{}\";\"{}\";{:.1};{:.1};{:.2};{:.2};{:.1};\"{}\";\"{}\"\n",
+                            p.pid,
+                            p.exe.replace('"', "\"\""),
+                            p.cmd.replace('"', "\"\""),
+                            p.cpu,
+                            p.mem as f32 / 1_048_576.0,
+                            p.disk,
+                            p.net,
+                            p.gpu,
+                            integrity,
+                            p.path.replace('"', "\"\""),
+                        ));
+                    }
+                    match std::fs::write(&target_path, content.as_bytes()) {
+                        Ok(_) => *toast = Some(format!("Lista exportada: {}", target_path.display())),
+                        Err(e) => *toast = Some(format!("Erro ao exportar CSV: {e}")),
+                    }
                 }
                 Action::Eco(pids) => {
                     let on = !pids.iter().all(|p| self.efficient.contains(p));

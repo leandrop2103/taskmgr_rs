@@ -1273,6 +1273,10 @@ impl DetailsState {
         let mut prio_change: Option<(u32, windows::Win32::System::Threading::PROCESS_CREATION_FLAGS, &'static str)> = None;
         let mut eco_change: Option<u32> = None;
         let mut props_pid: Option<u32> = None;
+        let mut kill_tree_pid: Option<u32> = None;
+        let mut dump_proc: Option<(u32, String)> = None;
+        let mut suspend_pid: Option<u32> = None;
+        let mut resume_pid: Option<u32> = None;
 
         self.table.show_with_menu(
             ui,
@@ -1292,6 +1296,22 @@ impl DetailsState {
                     ui.separator();
                     if ui.button("\u{E711}  Finalizar tarefa").clicked() {
                         kill_pid = Some(*pid);
+                        ui.close();
+                    }
+                    if ui.button("❌  Finalizar árvore de processos").clicked() {
+                        kill_tree_pid = Some(*pid);
+                        ui.close();
+                    }
+                    if ui.button("⏸  Suspender processo").clicked() {
+                        suspend_pid = Some(*pid);
+                        ui.close();
+                    }
+                    if ui.button("▶  Retomar processo").clicked() {
+                        resume_pid = Some(*pid);
+                        ui.close();
+                    }
+                    if ui.button("💾  Criar arquivo de despejo (Dump)").clicked() {
+                        dump_proc = Some((*pid, name.clone()));
                         ui.close();
                     }
                     if ui.button("\u{EC42}  Modo de eficiência").clicked() {
@@ -1338,6 +1358,30 @@ impl DetailsState {
             *toast = Some(match native::kill(pid) {
                 Ok(()) => format!("Processo {pid} finalizado."),
                 Err(e) => format!("Não foi possível finalizar {pid}: {e}"),
+            });
+        }
+        if let Some(pid) = kill_tree_pid {
+            *toast = Some(match native::kill_process_tree(pid) {
+                Ok(c) => format!("Árvore finalizada: {c} processo(s) encerrado(s)."),
+                Err(e) => format!("Falha ao finalizar árvore: {e}"),
+            });
+        }
+        if let Some(pid) = suspend_pid {
+            *toast = Some(match native::suspend_process(pid) {
+                Ok(()) => format!("Processo {pid} suspenso com sucesso."),
+                Err(e) => format!("Falha ao suspender {pid}: {e}"),
+            });
+        }
+        if let Some(pid) = resume_pid {
+            *toast = Some(match native::resume_process(pid) {
+                Ok(()) => format!("Processo {pid} retomado com sucesso."),
+                Err(e) => format!("Falha ao retomar {pid}: {e}"),
+            });
+        }
+        if let Some((pid, exe)) = dump_proc {
+            *toast = Some(match native::create_process_dump(pid, &exe) {
+                Ok(p) => format!("Arquivo de despejo criado: {p}"),
+                Err(e) => format!("Falha ao criar dump: {e}"),
             });
         }
         if let Some((pid, flag, lbl)) = prio_change {
@@ -1761,6 +1805,7 @@ pub struct Settings {
     pub interval_ms: u64,
     pub always_on_top: bool,
     pub paused: bool,
+    pub taskmgr_replaced: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -1768,6 +1813,7 @@ impl Default for Settings {
             interval_ms: 1000,
             always_on_top: false,
             paused: false,
+            taskmgr_replaced: native::is_taskmgr_replaced(),
         }
     }
 }
@@ -1812,7 +1858,7 @@ pub fn settings_ui(
 
                 ui.add_space(12.0);
 
-                // Card 2: Gerenciamento de janelas
+                // Card 2: Gerenciamento de janelas e Sistema
                 egui::Frame::new()
                     .fill(theme::PANEL_BG)
                     .corner_radius(8.0)
@@ -1820,9 +1866,30 @@ pub fn settings_ui(
                     .inner_margin(egui::Margin::symmetric(16, 14))
                     .show(ui, |ui| {
                         ui.set_min_width(card_w);
-                        ui.label(egui::RichText::new("Gerenciamento de janelas").size(14.5).strong());
+                        ui.label(egui::RichText::new("Gerenciamento de janelas e Sistema").size(14.5).strong());
                         ui.add_space(6.0);
                         ui.checkbox(&mut s.always_on_top, "Sempre visível (Manter sobre outras janelas)");
+                        ui.add_space(8.0);
+
+                        let mut replaced = s.taskmgr_replaced;
+                        if ui.checkbox(&mut replaced, "Substituir o Gerenciador de Tarefas padrão do Windows (Ctrl + Shift + Esc)").changed() {
+                            match native::set_taskmgr_replaced(replaced) {
+                                Ok(()) => {
+                                    s.taskmgr_replaced = replaced;
+                                }
+                                Err(e) => {
+                                    s.taskmgr_replaced = native::is_taskmgr_replaced();
+                                    eprintln!("Erro ao alterar IFEO: {e}");
+                                }
+                            }
+                        }
+                        if s.taskmgr_replaced {
+                            ui.label(
+                                egui::RichText::new("✓ TaskMgr Rs está configurado como o Gerenciador de Tarefas padrão.")
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(0x58, 0xd6, 0x8d)),
+                            );
+                        }
                     });
 
                 ui.add_space(12.0);

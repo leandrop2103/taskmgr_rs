@@ -48,6 +48,318 @@ pub fn set_priority(pid: u32, class: PROCESS_CREATION_FLAGS) -> Result<(), Strin
     }
 }
 
+pub fn suspend_process(pid: u32) -> Result<(), String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid).map_err(|e| e.to_string())?;
+        type NtSuspendProcessFn = unsafe extern "system" fn(windows::Win32::Foundation::HANDLE) -> i32;
+        let ntdll = windows::Win32::System::LibraryLoader::GetModuleHandleA(windows::core::s!("ntdll.dll"))
+            .map_err(|e| e.to_string())?;
+        let proc = windows::Win32::System::LibraryLoader::GetProcAddress(ntdll, windows::core::s!("NtSuspendProcess"));
+        let res = if let Some(p) = proc {
+            let func: NtSuspendProcessFn = std::mem::transmute(p);
+            let status = func(h);
+            if status >= 0 {
+                Ok(())
+            } else {
+                Err(format!("NtSuspendProcess falhou com status: 0x{:08X}", status as u32))
+            }
+        } else {
+            Err("NtSuspendProcess não encontrado em ntdll.dll".into())
+        };
+        let _ = CloseHandle(h);
+        res
+    }
+}
+
+pub fn resume_process(pid: u32) -> Result<(), String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid).map_err(|e| e.to_string())?;
+        type NtResumeProcessFn = unsafe extern "system" fn(windows::Win32::Foundation::HANDLE) -> i32;
+        let ntdll = windows::Win32::System::LibraryLoader::GetModuleHandleA(windows::core::s!("ntdll.dll"))
+            .map_err(|e| e.to_string())?;
+        let proc = windows::Win32::System::LibraryLoader::GetProcAddress(ntdll, windows::core::s!("NtResumeProcess"));
+        let res = if let Some(p) = proc {
+            let func: NtResumeProcessFn = std::mem::transmute(p);
+            let status = func(h);
+            if status >= 0 {
+                Ok(())
+            } else {
+                Err(format!("NtResumeProcess falhou com status: 0x{:08X}", status as u32))
+            }
+        } else {
+            Err("NtResumeProcess não encontrado em ntdll.dll".into())
+        };
+        let _ = CloseHandle(h);
+        res
+    }
+}
+
+pub fn kill_process_tree(root_pid: u32) -> Result<usize, String> {
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).map_err(|e| e.to_string())?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut children_map: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                children_map.entry(entry.th32ParentProcessID).or_default().push(entry.th32ProcessID);
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+
+        let mut to_kill = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(root_pid);
+        while let Some(pid) = queue.pop_front() {
+            to_kill.push(pid);
+            if let Some(children) = children_map.get(&pid) {
+                for &child in children {
+                    queue.push_back(child);
+                }
+            }
+        }
+
+        let mut killed = 0;
+        for &pid in to_kill.iter().rev() {
+            if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                if TerminateProcess(h, 1).is_ok() {
+                    killed += 1;
+                }
+                let _ = CloseHandle(h);
+            }
+        }
+        Ok(killed)
+    }
+}
+
+pub fn create_process_dump(pid: u32, exe_name: &str) -> Result<String, String> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_GENERIC_WRITE, FILE_SHARE_READ, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL};
+
+    let desktop_dir = std::env::var("USERPROFILE")
+        .map(|p| format!("{}\\Desktop", p))
+        .unwrap_or_else(|_| "C:\\".to_string());
+    let filename = format!("{}_{}_{}.dmp", exe_name.trim_end_matches(".exe"), pid, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+    let full_path = format!("{}\\{}", desktop_dir, filename);
+
+    unsafe {
+        let h_proc = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid)
+            .map_err(|e| format!("Não foi possível abrir processo para leitura de dump: {e}"))?;
+
+        let wide_path: Vec<u16> = full_path.encode_utf16().chain(std::iter::once(0)).collect();
+        let h_file = CreateFileW(
+            windows::core::PCWSTR(wide_path.as_ptr()),
+            FILE_GENERIC_WRITE.0,
+            FILE_SHARE_READ,
+            None,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        ).map_err(|e| {
+            let _ = CloseHandle(h_proc);
+            format!("Não foi possível criar arquivo de dump: {e}")
+        })?;
+
+        let dbghelp = windows::Win32::System::LibraryLoader::LoadLibraryA(windows::core::s!("dbghelp.dll"))
+            .map_err(|e| {
+                let _ = CloseHandle(h_file);
+                let _ = CloseHandle(h_proc);
+                format!("dbghelp.dll não encontrado: {e}")
+            })?;
+
+        type MiniDumpWriteDumpFn = unsafe extern "system" fn(
+            HANDLE,
+            u32,
+            HANDLE,
+            u32,
+            *const c_void,
+            *const c_void,
+            *const c_void,
+        ) -> windows::core::BOOL;
+
+        let proc_addr = windows::Win32::System::LibraryLoader::GetProcAddress(dbghelp, windows::core::s!("MiniDumpWriteDump"));
+        let res = if let Some(f) = proc_addr {
+            let func: MiniDumpWriteDumpFn = std::mem::transmute(f);
+            let ok = func(h_proc, pid, h_file, 0x00000000, std::ptr::null(), std::ptr::null(), std::ptr::null());
+            if ok.as_bool() {
+                Ok(full_path.clone())
+            } else {
+                Err("Falha na chamada MiniDumpWriteDump".into())
+            }
+        } else {
+            Err("Função MiniDumpWriteDump não encontrada em dbghelp.dll".into())
+        };
+
+        let _ = CloseHandle(h_file);
+        let _ = CloseHandle(h_proc);
+        res
+    }
+}
+
+pub fn is_taskmgr_replaced() -> bool {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe")
+        .and_then(|k| k.get_value::<String, _>("Debugger"))
+        .is_ok()
+}
+
+pub fn set_taskmgr_replaced(enable: bool) -> Result<(), String> {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    let ifeo = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options",
+            winreg::enums::KEY_ALL_ACCESS,
+        )
+        .map_err(|e| format!("Requer privilégios de Administrador para alterar o Registro: {e}"))?;
+
+    if enable {
+        let (key, _) = ifeo.create_subkey("taskmgr.exe")
+            .map_err(|e| format!("Erro ao criar chave taskmgr.exe: {e}"))?;
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Erro ao obter caminho do executável: {e}"))?;
+        let val = format!("\"{}\"", exe.to_string_lossy());
+        key.set_value("Debugger", &val)
+            .map_err(|e| format!("Erro ao gravar Debugger: {e}"))?;
+    } else {
+        let _ = ifeo.delete_subkey_all("taskmgr.exe");
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProcessModule {
+    pub name: String,
+    pub path: String,
+    pub base_addr: usize,
+    pub size_bytes: u32,
+}
+
+pub fn get_process_modules(pid: u32) -> Vec<ProcessModule> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32,
+    };
+    let mut modules = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) else {
+            return modules;
+        };
+        let mut me = MODULEENTRY32W {
+            dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Module32FirstW(snap, &mut me).is_ok() {
+            loop {
+                let name = String::from_utf16_lossy(&me.szModule);
+                let name = name.trim_matches(char::from(0)).to_string();
+                let path = String::from_utf16_lossy(&me.szExePath);
+                let path = path.trim_matches(char::from(0)).to_string();
+                modules.push(ProcessModule {
+                    name,
+                    path,
+                    base_addr: me.modBaseAddr as usize,
+                    size_bytes: me.modBaseSize,
+                });
+                if Module32NextW(snap, &mut me).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    modules
+}
+
+#[derive(Clone, Debug)]
+pub struct ModuleSearchResult {
+    pub pid: u32,
+    pub proc_name: String,
+    pub module_name: String,
+    pub path: String,
+}
+
+pub fn search_modules_across_processes(query: &str, sys_pids: &[(u32, String)]) -> Vec<ModuleSearchResult> {
+    let q = query.to_lowercase();
+    let mut results = Vec::new();
+    for &(pid, ref proc_name) in sys_pids {
+        if pid <= 4 {
+            continue;
+        }
+        let mods = get_process_modules(pid);
+        for m in mods {
+            if m.name.to_lowercase().contains(&q) || m.path.to_lowercase().contains(&q) {
+                results.push(ModuleSearchResult {
+                    pid,
+                    proc_name: proc_name.clone(),
+                    module_name: m.name,
+                    path: m.path,
+                });
+            }
+        }
+    }
+    results
+}
+
+pub fn get_process_integrity_level(pid: u32) -> String {
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenIntegrityLevel, TOKEN_MANDATORY_LABEL};
+    use windows::Win32::Foundation::HANDLE;
+    unsafe {
+        let Ok(h_proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return "Médio".into();
+        };
+        let mut token = HANDLE::default();
+        let Ok(_) = windows::Win32::System::Threading::OpenProcessToken(h_proc, TOKEN_QUERY, &mut token) else {
+            let _ = CloseHandle(h_proc);
+            return "Médio".into();
+        };
+
+        let mut len = 0u32;
+        let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut len);
+        let res = if len > 0 {
+            let mut buf = vec![0u8; len as usize];
+            if GetTokenInformation(token, TokenIntegrityLevel, Some(buf.as_mut_ptr() as *mut c_void), len, &mut len).is_ok() {
+                let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+                let count_ptr = windows::Win32::Security::GetSidSubAuthorityCount(label.Label.Sid);
+                if !count_ptr.is_null() && *count_ptr > 0 {
+                    let sub_auth = windows::Win32::Security::GetSidSubAuthority(label.Label.Sid, (*count_ptr as u32) - 1);
+                    if !sub_auth.is_null() {
+                        let rid = *sub_auth;
+                        if rid < 0x2000 {
+                            "Untrusted".to_string()
+                        } else if rid < 0x3000 {
+                            "Baixo (Sandbox)".to_string()
+                        } else if rid < 0x4000 {
+                            "Médio".to_string()
+                        } else if rid < 0x5000 {
+                            "Alto (Admin)".to_string()
+                        } else {
+                            "Sistema".to_string()
+                        }
+                    } else {
+                        "Médio".to_string()
+                    }
+                } else {
+                    "Médio".to_string()
+                }
+            } else {
+                "Médio".to_string()
+            }
+        } else {
+            "Médio".to_string()
+        };
+        let _ = CloseHandle(token);
+        let _ = CloseHandle(h_proc);
+        res
+    }
+}
+
 pub fn total_threads() -> u32 {
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
