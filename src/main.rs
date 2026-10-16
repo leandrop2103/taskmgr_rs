@@ -96,6 +96,9 @@ impl App {
         sys.refresh_all();
         let mut startup = tabs::StartupState::default();
         startup.reload();
+        let gpu = gpu::Gpu::new();
+        let logon = autoruns::LogonState::default();
+        let scheduled_tasks = autoruns::ScheduledTasksState::default();
         let mut app = Self {
             tab: Tab::Processes,
             sidebar_open: false,
@@ -104,7 +107,7 @@ impl App {
             users: sysinfo::Users::new_with_refreshed_list(),
             disks: sysinfo::Disks::new_with_refreshed_list(),
             nets: sysinfo::Networks::new_with_refreshed_list(),
-            gpu: gpu::Gpu::new(),
+            gpu,
             last_refresh: Instant::now(),
             last_dt: 1.0,
             procs: procs::ProcState::default(),
@@ -114,8 +117,8 @@ impl App {
             users_tab: tabs::UsersState::default(),
             details: tabs::DetailsState::default(),
             services: tabs::ServicesState::default(),
-            logon: autoruns::LogonState::default(),
-            scheduled_tasks: autoruns::ScheduledTasksState::default(),
+            logon,
+            scheduled_tasks,
             settings: tabs::Settings::default(),
             updater: Updater::default(),
             vt: VtScanner::default(),
