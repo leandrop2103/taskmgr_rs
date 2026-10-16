@@ -223,9 +223,38 @@ pub fn set_taskmgr_replaced(enable: bool) -> Result<(), String> {
     if enable {
         let (key, _) = ifeo.create_subkey("taskmgr.exe")
             .map_err(|e| format!("Erro ao criar chave taskmgr.exe: {e}"))?;
-        let exe = std::env::current_exe()
+        let current_exe = std::env::current_exe()
             .map_err(|e| format!("Erro ao obter caminho do executável: {e}"))?;
-        let val = format!("\"{}\"", exe.to_string_lossy());
+
+        // CRITICAL: In Windows Image File Execution Options (IFEO), the debugger executable
+        // CANNOT be named "taskmgr.exe" (case-insensitive). If the debugger is named "taskmgr.exe",
+        // Windows intercepts the debugger itself in an infinite recursion loop, failing with:
+        // "A área de dados transferida para uma chamada do sistema é muito pequena." (ERROR_INSUFFICIENT_BUFFER).
+        let file_name = current_exe
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+
+        let target_exe = if file_name.eq_ignore_ascii_case("taskmgr.exe") {
+            let parent = current_exe.parent().unwrap_or(std::path::Path::new("."));
+            let companion = parent.join("taskmgr_rs.exe");
+            if std::fs::copy(&current_exe, &companion).is_ok() {
+                companion
+            } else {
+                let local_app_data = std::env::var("LOCALAPPDATA")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|_| std::env::temp_dir());
+                let app_dir = local_app_data.join("TaskmgrRs");
+                let _ = std::fs::create_dir_all(&app_dir);
+                let fallback = app_dir.join("taskmgr_rs.exe");
+                let _ = std::fs::copy(&current_exe, &fallback);
+                fallback
+            }
+        } else {
+            current_exe
+        };
+
+        let val = format!("\"{}\"", target_exe.to_string_lossy());
         key.set_value("Debugger", &val)
             .map_err(|e| format!("Erro ao gravar Debugger: {e}"))?;
     } else {
