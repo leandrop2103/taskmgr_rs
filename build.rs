@@ -83,5 +83,14 @@ fn main() {
         );
 
         let _ = res.compile();
+        if let Ok(out_dir) = std::env::var("OUT_DIR") {
+            let obj = Path::new(&out_dir).join("resource.o");
+            if obj.exists() {
+                println!(
+                    "cargo:rustc-link-arg-bins={}",
+                    obj.to_string_lossy().replace('\\', "/")
+                );
+            }
+        }
     }
 }

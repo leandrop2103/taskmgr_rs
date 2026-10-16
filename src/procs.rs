@@ -116,14 +116,14 @@ enum Sel {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Key {
     Name,
+    Exe,
+    Pid,
+    Cmd,
     Cpu,
     Mem,
     Disk,
     Net,
     Gpu,
-    Pid,
-    Exe,
-    Cmd,
     Vt,
 }
 
@@ -186,9 +186,9 @@ impl Default for ProcState {
             efficient: HashSet::new(),
             icons: HashMap::new(),
             generic_icon: None,
-            // Value columns placed on the left right after Nome:
-            // [0: Nome, 1: CPU, 2: Memória, 3: Disco, 4: Rede, 5: GPU, 6: PID, 7: Nome do processo, 8: Linha de comando, 9: VirusTotal]
-            col_widths: [220.0, 76.0, 86.0, 78.0, 76.0, 76.0, 56.0, 115.0, 140.0, 112.0],
+            // Value columns placed on the right side, docked flush to the right edge:
+            // [0: Nome, 1: Nome do processo, 2: PID, 3: Linha de comando, 4: CPU, 5: Memória, 6: Disco, 7: Rede, 8: GPU, 9: VirusTotal]
+            col_widths: [260.0, 115.0, 56.0, 140.0, 76.0, 86.0, 78.0, 76.0, 76.0, 112.0],
             mem_display: MetricDisplay::Percentage,
             disk_display: MetricDisplay::Percentage,
             net_display: MetricDisplay::Percentage,
@@ -272,22 +272,22 @@ impl ProcState {
         self.groups.sort_by(|a, b| {
             let o = match k {
                 Key::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                Key::Cpu => a.cpu.partial_cmp(&b.cpu).unwrap_or(std::cmp::Ordering::Equal),
-                Key::Mem => a.mem.cmp(&b.mem),
-                Key::Disk => a.disk.partial_cmp(&b.disk).unwrap_or(std::cmp::Ordering::Equal),
-                Key::Net => std::cmp::Ordering::Equal,
-                Key::Gpu => a.gpu.partial_cmp(&b.gpu).unwrap_or(std::cmp::Ordering::Equal),
+                Key::Exe => a.exe.to_lowercase().cmp(&b.exe.to_lowercase()),
                 Key::Pid => a
                     .procs
                     .first()
                     .map(|p| p.pid)
                     .cmp(&b.procs.first().map(|p| p.pid)),
-                Key::Exe => a.exe.to_lowercase().cmp(&b.exe.to_lowercase()),
                 Key::Cmd => a
                     .procs
                     .first()
                     .map(|p| p.cmd.as_str())
                     .cmp(&b.procs.first().map(|p| p.cmd.as_str())),
+                Key::Cpu => a.cpu.partial_cmp(&b.cpu).unwrap_or(std::cmp::Ordering::Equal),
+                Key::Mem => a.mem.cmp(&b.mem),
+                Key::Disk => a.disk.partial_cmp(&b.disk).unwrap_or(std::cmp::Ordering::Equal),
+                Key::Net => std::cmp::Ordering::Equal,
+                Key::Gpu => a.gpu.partial_cmp(&b.gpu).unwrap_or(std::cmp::Ordering::Equal),
                 Key::Vt => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
             };
             if desc { o.reverse() } else { o }
@@ -410,15 +410,15 @@ impl ProcState {
         // Enforce safe minimum column widths so metric headers and values never collide
         for i in 0..ncols {
             let min_w = match i {
-                0 => 130.0, // Nome
-                1 => 70.0,  // CPU
-                2 => 80.0,  // Memória
-                3 => 74.0,  // Disco
-                4 => 70.0,  // Rede
-                5 => 70.0,  // GPU
-                6 => 52.0,  // PID
-                7 => 75.0,  // Nome do processo
-                8 => 85.0,  // Linha de comando
+                0 => 160.0, // Nome
+                1 => 75.0,  // Nome do processo (Exe)
+                2 => 50.0,  // PID
+                3 => 85.0,  // Linha de comando (Cmd)
+                4 => 70.0,  // CPU
+                5 => 80.0,  // Memória
+                6 => 74.0,  // Disco
+                7 => 70.0,  // Rede
+                8 => 70.0,  // GPU
                 9 => 90.0,  // VirusTotal
                 _ => 70.0,
             };
@@ -427,13 +427,22 @@ impl ProcState {
             }
         }
 
+        // Stick the resource value columns to the right edge ("colar do lado direito"):
+        // Column 0 (Nome) expands dynamically to absorb any remaining horizontal width so that
+        // the rightmost column reaches exactly the right margin of the available window.
+        let other_cols_w: f32 = (1..ncols).map(|i| self.col_widths[i]).sum();
+        let avail_w = ui.available_width();
+        if avail_w > other_cols_w + 160.0 {
+            self.col_widths[0] = avail_w - other_cols_w;
+        }
+
         let mut xs = [0.0f32; 11];
         xs[0] = 0.0;
         for i in 0..ncols {
             xs[i + 1] = xs[i] + self.col_widths[i];
         }
 
-        let table_w = xs[ncols].max(ui.available_width());
+        let table_w = xs[ncols].max(avail_w);
 
         // Header container (60px height gives generous separation between top value and bottom column label)
         let (hrect, _) = ui.allocate_exact_size(egui::vec2(table_w, 60.0), Sense::hover());
@@ -441,10 +450,11 @@ impl ProcState {
         p_hdr.rect_filled(hrect, 0.0, theme::CONTENT_BG);
 
         // Column order:
-        // 0: Nome, 1: CPU, 2: Memória, 3: Disco, 4: Rede, 5: GPU, 6: PID, 7: Nome do processo, 8: Linha de comando, 9: VirusTotal
+        // 0: Nome, 1: Nome do processo, 2: PID, 3: Linha de comando, 4: CPU, 5: Memória, 6: Disco, 7: Rede, 8: GPU, 9: VirusTotal
         let keys = [
-            Key::Name, Key::Cpu, Key::Mem, Key::Disk, Key::Net, Key::Gpu,
-            Key::Pid, Key::Exe, Key::Cmd, Key::Vt,
+            Key::Name, Key::Exe, Key::Pid, Key::Cmd,
+            Key::Cpu, Key::Mem, Key::Disk, Key::Net, Key::Gpu,
+            Key::Vt,
         ];
 
         let mem_hdr_val = match mem_display {
@@ -504,8 +514,8 @@ impl ProcState {
                 Pos2::new(hrect.left() + xs[i], hrect.top()),
                 Pos2::new(hrect.left() + xs[i + 1], hrect.bottom()),
             );
-            let is_metric = (1..=5).contains(&i);
-            let sortable = i != 4; // Rede (col 4) is not sortable
+            let is_metric = (4..=8).contains(&i);
+            let sortable = i != 7; // Rede (col 7) is not sortable
             let is_sorted = sortable && self.sort == keys[i];
 
             let click_r = Rect::from_min_max(
@@ -547,25 +557,25 @@ impl ProcState {
 
             // Right-click context menu on column header for "Valores do recurso"
             resp.context_menu(|ui| match i {
-                2 => {
+                5 => {
                     ui.label(egui::RichText::new("Valores do recurso - Memória").strong());
                     ui.separator();
                     ui.radio_value(&mut mem_display, MetricDisplay::Percentage, "Porcentagem");
                     ui.radio_value(&mut mem_display, MetricDisplay::Value, "Valores");
                 }
-                3 => {
+                6 => {
                     ui.label(egui::RichText::new("Valores do recurso - Disco").strong());
                     ui.separator();
                     ui.radio_value(&mut disk_display, MetricDisplay::Percentage, "Porcentagem");
                     ui.radio_value(&mut disk_display, MetricDisplay::Value, "Valores");
                 }
-                4 => {
+                7 => {
                     ui.label(egui::RichText::new("Valores do recurso - Rede").strong());
                     ui.separator();
                     ui.radio_value(&mut net_display, MetricDisplay::Percentage, "Porcentagem");
                     ui.radio_value(&mut net_display, MetricDisplay::Value, "Valores");
                 }
-                5 => {
+                8 => {
                     ui.label(egui::RichText::new("Valores do recurso - GPU").strong());
                     ui.separator();
                     ui.radio_value(&mut gpu_display, MetricDisplay::Percentage, "Porcentagem");
@@ -593,7 +603,7 @@ impl ProcState {
             let max_cell_w = (r.width() - 14.0).max(12.0);
 
             if is_metric {
-                let (v, l) = &metrics[i - 1];
+                let (v, l) = &metrics[i - 4];
                 let cx = r.right() - 8.0;
                 let v_trunc = ellipsize(ui, v, &font_hdr_val, max_cell_w);
                 let raw_lbl = format!("{arrow}{l}");
@@ -618,9 +628,9 @@ impl ProcState {
             } else {
                 let title_str = match i {
                     0 => "Nome",
-                    6 => "PID",
-                    7 => "Nome do processo",
-                    8 => "Linha de comando",
+                    1 => "Nome do processo",
+                    2 => "PID",
+                    3 => "Linha de comando",
                     9 => "VirusTotal",
                     _ => "",
                 };
@@ -667,15 +677,15 @@ impl ProcState {
 
             if handle_resp.dragged() {
                 let min_w = match i {
-                    0 => 130.0,
-                    1 => 70.0,
-                    2 => 80.0,
-                    3 => 74.0,
+                    0 => 160.0,
+                    1 => 75.0,
+                    2 => 50.0,
+                    3 => 85.0,
                     4 => 70.0,
-                    5 => 70.0,
-                    6 => 52.0,
-                    7 => 75.0,
-                    8 => 85.0,
+                    5 => 80.0,
+                    6 => 74.0,
+                    7 => 70.0,
+                    8 => 70.0,
                     9 => 90.0,
                     _ => 70.0,
                 };
@@ -684,15 +694,15 @@ impl ProcState {
 
             if handle_resp.double_clicked() {
                 self.col_widths[i] = match i {
-                    0 => 220.0,
-                    1 => 76.0,
-                    2 => 86.0,
-                    3 => 78.0,
+                    0 => 260.0,
+                    1 => 115.0,
+                    2 => 56.0,
+                    3 => 140.0,
                     4 => 76.0,
-                    5 => 76.0,
-                    6 => 56.0,
-                    7 => 115.0,
-                    8 => 140.0,
+                    5 => 86.0,
+                    6 => 78.0,
+                    7 => 76.0,
+                    8 => 76.0,
                     9 => 112.0,
                     _ => 80.0,
                 };
@@ -981,7 +991,38 @@ impl ProcState {
                         );
                     }
 
-                    // Columns 1..=5: CPU, Memória, Disco, Rede, GPU (on the left right after Nome)
+                    // Columns 1, 2, 3: Nome do processo, PID, Linha de comando
+                    let info_cols: [(usize, &str, Color32); 3] = [
+                        (1, &exe, theme::TEXT),
+                        (2, &pid, theme::TEXT_DIM),
+                        (3, &cmd, theme::TEXT_DIM),
+                    ];
+                    for &(col_idx, t, color) in &info_cols {
+                        let col_w = self.col_widths[col_idx];
+                        let max_text_w = (col_w - 18.0).max(10.0);
+                        let cell_rect = Rect::from_min_max(
+                            Pos2::new(x0 + xs[col_idx], rect.top()),
+                            Pos2::new(x0 + xs[col_idx + 1], rect.bottom()),
+                        );
+                        let truncated = ellipsize(ui, t, &font_normal, max_text_w);
+                        let p_cell = ui.painter().with_clip_rect(cell_rect);
+                        p_cell.text(
+                            Pos2::new(x0 + xs[col_idx] + 10.0, y),
+                            Align2::LEFT_CENTER,
+                            truncated,
+                            font_normal.clone(),
+                            color,
+                        );
+                        p.line_segment(
+                            [
+                                Pos2::new(cell_rect.right(), rect.top()),
+                                Pos2::new(cell_rect.right(), rect.bottom()),
+                            ],
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+                        );
+                    }
+
+                    // Columns 4..=8: CPU, Memória, Disco, Rede, GPU (docked on the right side)
                     let mem_pct = mem as f32 / total_mem * 100.0;
                     let mem_text = match mem_display {
                         MetricDisplay::Percentage => fmt_pct(mem_pct, "%"),
@@ -1036,7 +1077,7 @@ impl ProcState {
                         (gpu_text, gpu / 50.0),
                     ];
                     for (m, (text, heat)) in vals.iter().enumerate() {
-                        let col_idx = 1 + m;
+                        let col_idx = 4 + m;
                         let cell = Rect::from_min_max(
                             Pos2::new(x0 + xs[col_idx], rect.top()),
                             Pos2::new(x0 + xs[col_idx + 1], rect.bottom()),
@@ -1062,37 +1103,6 @@ impl ProcState {
                         );
                         p.line_segment(
                             [Pos2::new(cell.right(), rect.top()), Pos2::new(cell.right(), rect.bottom())],
-                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
-                        );
-                    }
-
-                    // Columns 6, 7, 8: PID, Nome do processo, Linha de comando
-                    let right_texts: [(usize, &str, Color32); 3] = [
-                        (6, &pid, theme::TEXT_DIM),
-                        (7, &exe, theme::TEXT),
-                        (8, &cmd, theme::TEXT_DIM),
-                    ];
-                    for &(col_idx, t, color) in &right_texts {
-                        let col_w = self.col_widths[col_idx];
-                        let max_text_w = (col_w - 18.0).max(10.0);
-                        let cell_rect = Rect::from_min_max(
-                            Pos2::new(x0 + xs[col_idx], rect.top()),
-                            Pos2::new(x0 + xs[col_idx + 1], rect.bottom()),
-                        );
-                        let truncated = ellipsize(ui, t, &font_normal, max_text_w);
-                        let p_cell = ui.painter().with_clip_rect(cell_rect);
-                        p_cell.text(
-                            Pos2::new(x0 + xs[col_idx] + 10.0, y),
-                            Align2::LEFT_CENTER,
-                            truncated,
-                            font_normal.clone(),
-                            color,
-                        );
-                        p.line_segment(
-                            [
-                                Pos2::new(cell_rect.right(), rect.top()),
-                                Pos2::new(cell_rect.right(), rect.bottom()),
-                            ],
                             Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
                         );
                     }
