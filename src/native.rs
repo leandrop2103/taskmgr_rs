@@ -267,6 +267,78 @@ pub struct WinPerfInfo {
     pub thread_count: u32,
 }
 
+#[derive(Default, Clone, Copy, Debug)]
+pub struct WinGlobalMemory {
+    pub total_phys: u64,
+    pub avail_phys: u64,
+    pub in_use_phys: u64,
+    #[allow(dead_code)]
+    pub memory_load: u32,
+}
+
+pub fn get_global_memory_status() -> WinGlobalMemory {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    unsafe {
+        let mut ms = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        if GlobalMemoryStatusEx(&mut ms).is_ok() {
+            WinGlobalMemory {
+                total_phys: ms.ullTotalPhys,
+                avail_phys: ms.ullAvailPhys,
+                in_use_phys: ms.ullTotalPhys.saturating_sub(ms.ullAvailPhys),
+                memory_load: ms.dwMemoryLoad,
+            }
+        } else {
+            WinGlobalMemory::default()
+        }
+    }
+}
+
+pub fn get_process_other_io(pid: u32) -> Option<u64> {
+    use windows::Win32::System::Threading::{OpenProcess, GetProcessIoCounters, PROCESS_QUERY_LIMITED_INFORMATION, IO_COUNTERS};
+    use windows::Win32::Foundation::CloseHandle;
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut io = IO_COUNTERS::default();
+        let ok = GetProcessIoCounters(handle, &mut io).is_ok();
+        let _ = CloseHandle(handle);
+        if ok {
+            Some(io.OtherTransferCount)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn get_visible_window_pids() -> std::collections::HashSet<u32> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
+    };
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::core::BOOL;
+    let mut pids = std::collections::HashSet::new();
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            if IsWindowVisible(hwnd).as_bool() && GetWindowTextLengthW(hwnd) > 0 {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid > 0 {
+                    let set = &mut *(lparam.0 as *mut std::collections::HashSet<u32>);
+                    set.insert(pid);
+                }
+            }
+            BOOL(1)
+        }
+    }
+    unsafe {
+        let ptr = &mut pids as *mut std::collections::HashSet<u32>;
+        let _ = EnumWindows(Some(enum_proc), LPARAM(ptr as isize));
+    }
+    pids
+}
+
 pub fn get_performance_info() -> WinPerfInfo {
     use windows::Win32::System::ProcessStatus::*;
     unsafe {

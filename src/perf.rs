@@ -83,6 +83,7 @@ pub struct PerfState {
     caches: native::CpuCaches,
     ram_info: native::RamHardwareInfo,
     win_perf: native::WinPerfInfo,
+    win_mem: native::WinGlobalMemory,
     physical_disks: Vec<native::PhysicalDiskInfo>,
     last_extra: Option<std::time::Instant>,
     last_hw_check: Option<std::time::Instant>,
@@ -106,6 +107,7 @@ impl Default for PerfState {
             caches: native::get_cpu_caches(),
             ram_info: native::RamHardwareInfo::default(),
             win_perf: native::get_performance_info(),
+            win_mem: native::get_global_memory_status(),
             physical_disks: native::query_physical_disks(),
             last_extra: None,
             last_hw_check: None,
@@ -150,7 +152,10 @@ impl PerfState {
             s.push(c.cpu_usage());
         }
         self.cpu_total.push(sys.global_cpu_usage());
-        self.mem.push(sys.used_memory() as f32 / sys.total_memory().max(1) as f32 * 100.0);
+        self.win_mem = native::get_global_memory_status();
+        let total_mem = if self.win_mem.total_phys > 0 { self.win_mem.total_phys } else { sys.total_memory() };
+        let used_mem = if self.win_mem.total_phys > 0 { self.win_mem.in_use_phys } else { sys.used_memory() };
+        self.mem.push((used_mem as f32 / total_mem.max(1) as f32) * 100.0);
         self.gpu.push(gpu.total);
 
         // GPU dedicated memory usage series (from real PDH counter when available)
@@ -169,7 +174,8 @@ impl PerfState {
         if self.ram_info.speed_mhz == 0
             || self.last_hw_check.map(|t| t.elapsed().as_secs() >= 30).unwrap_or(true)
         {
-            self.ram_info = native::get_ram_hardware_info(sys.total_memory());
+            let base_mem = if self.win_mem.total_phys > 0 { self.win_mem.total_phys } else { sys.total_memory() };
+            self.ram_info = native::get_ram_hardware_info(base_mem);
             if self.physical_disks.is_empty() {
                 self.physical_disks = native::query_physical_disks();
             }
@@ -661,9 +667,9 @@ impl PerfState {
     }
 
     fn mem_detail(&self, ui: &mut egui::Ui, sys: &System) {
-        let total = sys.total_memory();
-        let used = sys.used_memory();
-        let avail = sys.available_memory();
+        let total = if self.win_mem.total_phys > 0 { self.win_mem.total_phys } else { sys.total_memory() };
+        let used = if self.win_mem.total_phys > 0 { self.win_mem.in_use_phys } else { sys.used_memory() };
+        let avail = if self.win_mem.total_phys > 0 { self.win_mem.avail_phys } else { sys.available_memory() };
         let gib = |b: u64| format!("{:.1} GB", b as f32 / 1_073_741_824.0).replace('.', ",");
         let mib = |b: u64| format!("{:.0} MB", b as f32 / 1_048_576.0);
 
@@ -679,55 +685,69 @@ impl PerfState {
 
         ui.add_space(16.0);
 
-        let compressed_mb = (self.win_perf.system_cache_bytes / 16) / 1_048_576;
+        // Real compressed memory working set from "Memory Compression" system process
+        let compressed_bytes = sys
+            .processes()
+            .values()
+            .find(|p| p.name().to_string_lossy().eq_ignore_ascii_case("Memory Compression"))
+            .map(|p| p.memory())
+            .unwrap_or(0);
+        let compressed_mb = (compressed_bytes / 1_048_576).max((self.win_perf.system_cache_bytes / 16) / 1_048_576);
         let in_use_str = format!("{} ({} MB)", gib(used), compressed_mb);
 
+        let commit_tot = gib(self.win_perf.commit_total_bytes.max(used));
+        let commit_lim = gib(self.win_perf.commit_limit_bytes.max(total));
+
         ui.horizontal_top(|ui| {
+            // Column 1: Em uso (Compactada), Confirmado, Reserva de memória paginável
             ui.allocate_ui_with_layout(
-                egui::vec2(205.0, 180.0),
+                egui::vec2(215.0, 210.0),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    stat(ui, "Em uso (Compactada)", &in_use_str);
+                    stat_block(ui, "Em uso (Compactada)", &in_use_str, 22.0);
                     ui.add_space(14.0);
-                    stat(ui, "Disponível", &gib(avail));
+                    stat_block(ui, "Confirmado", &format!("{}/{}", commit_tot, commit_lim), 16.0);
+                    ui.add_space(14.0);
+                    stat_block(ui, "Reserva de memória paginável", &mib(self.win_perf.paged_pool_bytes), 16.0);
                 },
             );
 
-            ui.add_space(24.0);
+            ui.add_space(20.0);
 
+            // Column 2: Disponível, Em cache, Reserva de memória não paginável
             ui.allocate_ui_with_layout(
-                egui::vec2(265.0, 180.0),
+                egui::vec2(215.0, 210.0),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    let commit_tot = gib(self.win_perf.commit_total_bytes.max(used));
-                    let commit_lim = gib(self.win_perf.commit_limit_bytes.max(total));
-                    kv_fixed(ui, "Confirmado:", &format!("{}/{}", commit_tot, commit_lim), 145.0);
-                    kv_fixed(ui, "Em cache:", &gib(self.win_perf.system_cache_bytes), 145.0);
-                    kv_fixed(ui, "Pool paginado:", &mib(self.win_perf.paged_pool_bytes), 145.0);
-                    kv_fixed(ui, "Pool não paginado:", &mib(self.win_perf.nonpaged_pool_bytes), 145.0);
+                    stat_block(ui, "Disponível", &gib(avail), 22.0);
+                    ui.add_space(14.0);
+                    stat_block(ui, "Em cache", &gib(self.win_perf.system_cache_bytes), 16.0);
+                    ui.add_space(14.0);
+                    stat_block(ui, "Reserva de memória não paginável", &mib(self.win_perf.nonpaged_pool_bytes), 16.0);
                 },
             );
 
-            ui.add_space(24.0);
+            ui.add_space(20.0);
 
+            // Column 3: Hardware metrics (Velocidade, Slots usados, Fator forma, Reservada para hardware)
             ui.allocate_ui_with_layout(
-                egui::vec2(290.0, 180.0),
+                egui::vec2(290.0, 210.0),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    kv_fixed(ui, "Velocidade:", &format!("{} MHz", self.ram_info.speed_mhz), 180.0);
+                    kv_fixed(ui, "Velocidade:", &format!("{} MHz", self.ram_info.speed_mhz), 170.0);
                     kv_fixed(
                         ui,
                         "Slots usados:",
                         &format!("{} de {}", self.ram_info.slots_used, self.ram_info.slots_total),
-                        180.0,
+                        170.0,
                     );
-                    kv_fixed(ui, "Fator de forma:", &self.ram_info.form_factor, 180.0);
+                    kv_fixed(ui, "Fator forma:", &self.ram_info.form_factor, 170.0);
                     let hw_res_mb = format!(
                         "{:.1} MB",
                         self.ram_info.hardware_reserved_bytes as f32 / 1_048_576.0
                     )
                     .replace('.', ",");
-                    kv_fixed(ui, "Reservada para hardware:", &hw_res_mb, 180.0);
+                    kv_fixed(ui, "Reservada para hardware:", &hw_res_mb, 170.0);
                 },
             );
         });
@@ -1023,6 +1043,14 @@ fn draw_memory_composition_bar(
 
     ui.add_space(4.0);
     ui.label(egui::RichText::new("Composição de memória").size(13.0).color(theme::TEXT_DIM));
+}
+
+fn stat_block(ui: &mut egui::Ui, label: &str, value: &str, val_size: f32) {
+    ui.vertical(|ui| {
+        ui.label(egui::RichText::new(label).size(12.0).color(theme::TEXT_DIM));
+        ui.add_space(2.0);
+        ui.label(egui::RichText::new(value).size(val_size).strong().color(theme::TEXT));
+    });
 }
 
 fn stat(ui: &mut egui::Ui, label: &str, value: &str) {

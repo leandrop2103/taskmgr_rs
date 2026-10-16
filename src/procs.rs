@@ -82,8 +82,84 @@ pub fn classify_proc(exe: &str, path: &str, pid: u32, is_service: bool) -> ProcC
     ProcCategory::Normal
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProcessSection {
+    Apps,       // Aplicativos
+    Background, // Processos em segundo plano
+    Windows,    // Processos do Windows
+}
+
+pub fn classify_group_section(
+    g: &Group,
+    visible_pids: &HashSet<u32>,
+    service_pids: &HashSet<u32>,
+) -> ProcessSection {
+    let has_visible_window = g.procs.iter().any(|p| visible_pids.contains(&p.pid));
+    let exe_lower = g.exe.to_lowercase();
+    let first_path_lower = g.procs.first().map(|p| p.path.to_lowercase()).unwrap_or_default();
+    let is_service = g.procs.iter().any(|p| service_pids.contains(&p.pid));
+
+    // Known interactive user desktop applications even if minimized to tray
+    let is_known_app = exe_lower == "brave.exe"
+        || exe_lower == "chrome.exe"
+        || exe_lower == "msedge.exe"
+        || exe_lower == "firefox.exe"
+        || exe_lower == "code.exe"
+        || exe_lower == "antigravity.exe"
+        || exe_lower == "taskmgr_rs.exe"
+        || exe_lower == "taskmgr.exe"
+        || exe_lower == "windowsterminal.exe"
+        || exe_lower == "discord.exe"
+        || exe_lower == "spotify.exe"
+        || exe_lower == "steam.exe"
+        || exe_lower == "whatsapp.exe"
+        || exe_lower == "telegram.exe"
+        || exe_lower == "slack.exe"
+        || exe_lower == "teams.exe"
+        || exe_lower == "notepad.exe"
+        || exe_lower == "calc.exe";
+
+    if has_visible_window || (is_known_app && !is_service) {
+        return ProcessSection::Apps;
+    }
+
+    // Windows Core System Processes and System Services
+    let is_windows_core = exe_lower == "system"
+        || exe_lower == "registry"
+        || exe_lower == "smss.exe"
+        || exe_lower == "csrss.exe"
+        || exe_lower == "wininit.exe"
+        || exe_lower == "services.exe"
+        || exe_lower == "lsass.exe"
+        || exe_lower == "winlogon.exe"
+        || exe_lower == "dwm.exe"
+        || exe_lower == "fontdrvhost.exe"
+        || exe_lower == "sihost.exe"
+        || exe_lower == "taskhostw.exe"
+        || exe_lower == "audiodg.exe"
+        || exe_lower == "spoolsv.exe"
+        || exe_lower == "explorer.exe"
+        || exe_lower == "ctfmon.exe"
+        || exe_lower == "conhost.exe"
+        || exe_lower == "securityhealthservice.exe"
+        || exe_lower == "runtimebroker.exe"
+        || exe_lower == "shellexperiencehost.exe"
+        || exe_lower == "startmenuexperiencehost.exe"
+        || exe_lower == "searchhost.exe"
+        || g.procs.iter().any(|p| p.pid <= 4);
+
+    let is_windows_service = (is_service || exe_lower == "svchost.exe")
+        && (first_path_lower.contains(r"\windows\system32") || first_path_lower.contains(r"\windows\"));
+
+    if is_windows_core || is_windows_service {
+        return ProcessSection::Windows;
+    }
+
+    ProcessSection::Background
+}
+
 #[derive(Clone, Default)]
-struct Proc {
+pub struct Proc {
     pid: u32,
     exe: String,
     cmd: String,
@@ -91,18 +167,20 @@ struct Proc {
     cpu: f32,
     mem: u64,
     disk: f32, // MB/s
+    net: f32,  // Mbps
     gpu: f32,
     gpu_mem: u64,
 }
 
 #[derive(Clone, Default)]
-struct Group {
+pub struct Group {
     exe: String,
     name: String,
     procs: Vec<Proc>,
     cpu: f32,
     mem: u64,
     disk: f32,
+    net: f32,  // Mbps
     gpu: f32,
     gpu_mem: u64,
 }
@@ -175,6 +253,12 @@ pub struct ProcState {
     pub open_props_pid: Option<u32>,
     service_pids: HashSet<u32>,
     last_svc_refresh: Option<std::time::Instant>,
+    visible_pids: HashSet<u32>,
+    last_visible_refresh: Option<std::time::Instant>,
+    prev_other_io: HashMap<u32, u64>,
+    pub section_apps_expanded: bool,
+    pub section_bg_expanded: bool,
+    pub section_win_expanded: bool,
     last_avail_w: f32,
     last_ncols: usize,
 }
@@ -219,6 +303,12 @@ impl Default for ProcState {
             open_props_pid: None,
             service_pids: HashSet::new(),
             last_svc_refresh: None,
+            visible_pids: HashSet::new(),
+            last_visible_refresh: None,
+            prev_other_io: HashMap::new(),
+            section_apps_expanded: true,
+            section_bg_expanded: true,
+            section_win_expanded: true,
             last_avail_w: 0.0,
             last_ncols: 0,
         }
@@ -238,14 +328,33 @@ impl ProcState {
             self.last_svc_refresh = Some(std::time::Instant::now());
         }
 
+        if self.visible_pids.is_empty()
+            || self.last_visible_refresh.map(|t| t.elapsed().as_secs() >= 3).unwrap_or(true)
+        {
+            self.visible_pids = native::get_visible_window_pids();
+            self.last_visible_refresh = Some(std::time::Instant::now());
+        }
+
         let ncpu = sys.cpus().len().max(1) as f32;
         let mut map: HashMap<String, Group> = HashMap::new();
+        let mut new_prev_io = HashMap::with_capacity(sys.processes().len());
+
         for (pid, p) in sys.processes() {
             let pid_u32 = pid.as_u32();
             let exe = p.name().to_string_lossy().to_string();
             let d = p.disk_usage();
             let proc_gpu = gpu.per_pid.get(&pid_u32).copied().unwrap_or(0.0);
             let proc_gpu_mem = gpu.per_pid_mem.get(&pid_u32).copied().unwrap_or(0);
+
+            let other_io = native::get_process_other_io(pid_u32).unwrap_or(0);
+            let proc_net = if let Some(&prev) = self.prev_other_io.get(&pid_u32) {
+                let delta_bytes = other_io.saturating_sub(prev);
+                (delta_bytes as f32 * 8.0) / 1_000_000.0 / dt.max(0.1)
+            } else {
+                0.0
+            };
+            new_prev_io.insert(pid_u32, other_io);
+
             let proc = Proc {
                 pid: pid_u32,
                 exe: exe.clone(),
@@ -254,6 +363,7 @@ impl ProcState {
                 cpu: p.cpu_usage() / ncpu,
                 mem: p.memory(),
                 disk: (d.read_bytes + d.written_bytes) as f32 / 1_048_576.0 / dt.max(0.1),
+                net: proc_net,
                 gpu: proc_gpu,
                 gpu_mem: proc_gpu_mem,
             };
@@ -265,10 +375,13 @@ impl ProcState {
             g.cpu += proc.cpu;
             g.mem += proc.mem;
             g.disk += proc.disk;
+            g.net += proc.net;
             g.gpu += proc.gpu;
             g.gpu_mem += proc.gpu_mem;
             g.procs.push(proc);
         }
+        self.prev_other_io = new_prev_io;
+
         let mut groups: Vec<Group> = map.into_values().collect();
         for g in &mut groups {
             g.procs.sort_by(|a, b| b.mem.cmp(&a.mem));
@@ -309,7 +422,7 @@ impl ProcState {
                 Key::Cpu => a.cpu.partial_cmp(&b.cpu).unwrap_or(std::cmp::Ordering::Equal),
                 Key::Mem => a.mem.cmp(&b.mem),
                 Key::Disk => a.disk.partial_cmp(&b.disk).unwrap_or(std::cmp::Ordering::Equal),
-                Key::Net => std::cmp::Ordering::Equal,
+                Key::Net => a.net.partial_cmp(&b.net).unwrap_or(std::cmp::Ordering::Equal),
                 Key::Gpu => a.gpu.partial_cmp(&b.gpu).unwrap_or(std::cmp::Ordering::Equal),
                 Key::Vt => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
             };
@@ -570,8 +683,8 @@ impl ProcState {
             );
             let is_metric = i >= metric_base && i < metric_base + 5;
             let m_idx = if is_metric { i - metric_base } else { 999 };
-            let sortable = !is_metric || m_idx != 3; // Rede is not sortable
-            let is_sorted = sortable && self.sort == keys[i];
+            let sortable = true; // All columns, including Rede, are fully sortable
+            let is_sorted = self.sort == keys[i];
 
             let click_r = Rect::from_min_max(
                 Pos2::new(r.left() + (if i > 0 { 4.0 } else { 0.0 }), r.top()),
@@ -815,23 +928,100 @@ impl ProcState {
             }
         }
 
-        // ---- flatten rows
-        let q = search.to_lowercase();
-        let mut flat: Vec<(usize, Option<usize>)> = vec![];
+        #[derive(Clone, Copy, Debug)]
+        enum FlatRow {
+            SectionHeader {
+                section: ProcessSection,
+                count: usize,
+                expanded: bool,
+                cpu: f32,
+                mem: u64,
+                disk: f32,
+                net: f32,
+                gpu: f32,
+                gpu_mem: u64,
+            },
+            Item {
+                gi: usize,
+                pi: Option<usize>,
+            },
+        }
+
+        // Categorize groups into the 3 sections: Apps, Background, Windows
+        let mut apps_indices = Vec::new();
+        let mut bg_indices = Vec::new();
+        let mut win_indices = Vec::new();
+
         for (gi, g) in self.groups.iter().enumerate() {
             if g.procs.is_empty() {
                 continue;
             }
-            let hit = q.is_empty()
-                || g.name.to_lowercase().contains(&q)
-                || g.procs.iter().any(|p| p.pid.to_string().contains(&q));
-            if !hit {
+            match classify_group_section(g, &self.visible_pids, &self.service_pids) {
+                ProcessSection::Apps => apps_indices.push(gi),
+                ProcessSection::Background => bg_indices.push(gi),
+                ProcessSection::Windows => win_indices.push(gi),
+            }
+        }
+
+        let mut flat: Vec<FlatRow> = Vec::new();
+        let sections = [
+            (ProcessSection::Apps, &apps_indices, self.section_apps_expanded),
+            (ProcessSection::Background, &bg_indices, self.section_bg_expanded),
+            (ProcessSection::Windows, &win_indices, self.section_win_expanded),
+        ];
+
+        let q = search.to_lowercase();
+        for (sec, indices, is_expanded) in sections {
+            let mut matching_indices = Vec::new();
+            let mut sec_cpu = 0.0f32;
+            let mut sec_mem = 0u64;
+            let mut sec_disk = 0.0f32;
+            let mut sec_net = 0.0f32;
+            let mut sec_gpu = 0.0f32;
+            let mut sec_gpu_mem = 0u64;
+
+            for &gi in indices.iter() {
+                let g = &self.groups[gi];
+                sec_cpu += g.cpu;
+                sec_mem += g.mem;
+                sec_disk += g.disk;
+                sec_net += g.net;
+                sec_gpu += g.gpu;
+                sec_gpu_mem += g.gpu_mem;
+
+                let hit = q.is_empty()
+                    || g.name.to_lowercase().contains(&q)
+                    || g.procs.iter().any(|p| p.pid.to_string().contains(&q));
+                if hit {
+                    matching_indices.push(gi);
+                }
+            }
+
+            if matching_indices.is_empty() && !q.is_empty() {
                 continue;
             }
-            flat.push((gi, None));
-            if g.procs.len() > 1 && self.expanded.contains(&g.exe) {
-                for pi in 0..g.procs.len() {
-                    flat.push((gi, Some(pi)));
+
+            flat.push(FlatRow::SectionHeader {
+                section: sec,
+                count: matching_indices.len(),
+                expanded: is_expanded,
+                cpu: sec_cpu,
+                mem: sec_mem,
+                disk: sec_disk,
+                net: sec_net,
+                gpu: sec_gpu,
+                gpu_mem: sec_gpu_mem,
+            });
+
+            if is_expanded || !q.is_empty() {
+                for gi in matching_indices {
+                    let g = &self.groups[gi];
+                    flat.push(FlatRow::Item { gi, pi: None });
+                    if g.procs.len() > 1 && self.expanded.contains(&g.exe) {
+                        for pi in 0..g.procs.len() {
+                            flat.push(FlatRow::Item { gi, pi: Some(pi) });
+                        }
+                    }
                 }
             }
         }
@@ -849,25 +1039,27 @@ impl ProcState {
         }
 
         // Cache icons for visible processes & enqueue VirusTotal scans if enabled
-        for (gi, _) in &flat {
-            let g = &self.groups[*gi];
-            let Some(first_proc) = g.procs.first() else {
-                continue;
-            };
-            let path = &first_proc.path;
-            if vt.enabled && !path.is_empty() {
-                vt.enqueue_path(path);
-            }
-            if !self.icons.contains_key(&g.exe) {
-                let handle = if !path.is_empty() {
-                    native::extract_icon_rgba(path).map(|(w, h, rgba)| {
-                        let color_img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
-                        ui.ctx().load_texture(&g.exe, color_img, egui::TextureOptions::LINEAR)
-                    })
-                } else {
-                    None
+        for row in &flat {
+            if let FlatRow::Item { gi, .. } = row {
+                let g = &self.groups[*gi];
+                let Some(first_proc) = g.procs.first() else {
+                    continue;
                 };
-                self.icons.insert(g.exe.clone(), handle);
+                let path = &first_proc.path;
+                if vt.enabled && !path.is_empty() {
+                    vt.enqueue_path(path);
+                }
+                if !self.icons.contains_key(&g.exe) {
+                    let handle = if !path.is_empty() {
+                        native::extract_icon_rgba(path).map(|(w, h, rgba)| {
+                            let color_img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                            ui.ctx().load_texture(&g.exe, color_img, egui::TextureOptions::LINEAR)
+                        })
+                    } else {
+                        None
+                    };
+                    self.icons.insert(g.exe.clone(), handle);
+                }
             }
         }
 
@@ -878,67 +1070,219 @@ impl ProcState {
             .auto_shrink([false, false])
             .show_rows(ui, 35.0, flat.len(), |ui, range| {
                 for i in range {
-                    let (gi, pi) = flat[i];
-                    let (label, exe, pid, cmd, cpu, mem, disk, gpu, gpu_mem, indent, sel_key, path, g_exe, all_pids) = {
-                        let g = &self.groups[gi];
-                        let all_pids: Vec<u32> = g.procs.iter().map(|p| p.pid).collect();
-                        let g_exe = g.exe.clone();
-                        let first_path = g.procs.first().map(|p| p.path.clone()).unwrap_or_default();
-                        let (label, exe, pid, cmd, cpu, mem, disk, gpu, gpu_mem, indent, sel_key, path) = match pi {
-                            None if g.procs.len() > 1 => (
-                                format!("{} ({})", g.name, g.procs.len()),
-                                String::new(),
-                                String::new(),
-                                String::new(),
-                                g.cpu,
-                                g.mem,
-                                g.disk,
-                                g.gpu,
-                                g.gpu_mem,
-                                30.0,
-                                Sel::Group(g.exe.clone()),
-                                first_path,
-                            ),
-                            None => {
-                                let x = &g.procs[0];
-                                (
-                                    g.name.clone(),
-                                    x.exe.clone(),
-                                    x.pid.to_string(),
-                                    x.cmd.clone(),
-                                    x.cpu,
-                                    x.mem,
-                                    x.disk,
-                                    x.gpu,
-                                    x.gpu_mem,
-                                    30.0,
-                                    Sel::Pid(x.pid),
-                                    x.path.clone(),
-                                )
+                    match flat[i] {
+                        FlatRow::SectionHeader {
+                            section,
+                            count,
+                            expanded,
+                            cpu,
+                            mem,
+                            disk,
+                            net,
+                            gpu,
+                            gpu_mem,
+                        } => {
+                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(table_w, 35.0), Sense::click());
+                            let p = ui.painter_at(rect);
+
+                            if resp.clicked() {
+                                match section {
+                                    ProcessSection::Apps => self.section_apps_expanded = !self.section_apps_expanded,
+                                    ProcessSection::Background => self.section_bg_expanded = !self.section_bg_expanded,
+                                    ProcessSection::Windows => self.section_win_expanded = !self.section_win_expanded,
+                                }
                             }
-                            Some(k) => {
-                                let x = &g.procs[k];
-                                (
-                                    g.name.clone(),
-                                    x.exe.clone(),
-                                    x.pid.to_string(),
-                                    x.cmd.clone(),
-                                    x.cpu,
-                                    x.mem,
-                                    x.disk,
-                                    x.gpu,
-                                    x.gpu_mem,
-                                    48.0,
-                                    Sel::Pid(x.pid),
-                                    x.path.clone(),
-                                )
+
+                            let row_rect = rect.shrink2(egui::vec2(2.0, 1.0));
+                            let bg = if resp.hovered() {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 6)
+                            };
+                            p.rect_filled(row_rect, 4.0, bg);
+
+                            // Divider line
+                            p.line_segment(
+                                [Pos2::new(rect.left(), rect.bottom()), Pos2::new(rect.left() + table_w, rect.bottom())],
+                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+                            );
+
+                            let y = rect.center().y;
+                            let x0 = rect.left();
+
+                            // Chevron
+                            let arrow = if expanded { "▾" } else { "▸" };
+                            p.text(
+                                Pos2::new(x0 + 12.0, y),
+                                Align2::LEFT_CENTER,
+                                arrow,
+                                FontId::proportional(13.0),
+                                theme::TEXT_DIM,
+                            );
+
+                            // Title
+                            let sec_title = match section {
+                                ProcessSection::Apps => "Aplicativos",
+                                ProcessSection::Background => "Processos em segundo plano",
+                                ProcessSection::Windows => "Processos do Windows",
+                            };
+                            p.text(
+                                Pos2::new(x0 + 30.0, y),
+                                Align2::LEFT_CENTER,
+                                format!("{sec_title} ({count})"),
+                                FontId::proportional(12.5),
+                                theme::TEXT,
+                            );
+
+                            // Display section aggregated values in right metric columns
+                            let mem_pct = mem as f32 / total_mem * 100.0;
+                            let mem_str = match mem_display {
+                                MetricDisplay::Percentage => fmt_pct(mem_pct, "%"),
+                                MetricDisplay::Value => {
+                                    let mb = mem as f32 / 1_048_576.0;
+                                    if mb >= 1024.0 {
+                                        format!("{:.1} GB", mb / 1024.0).replace('.', ",")
+                                    } else {
+                                        format!("{:.0} MB", mb)
+                                    }
+                                }
+                            };
+
+                            let disk_str = match disk_display {
+                                MetricDisplay::Percentage => {
+                                    let pct = (disk / 20.0 * 100.0).clamp(0.0, 100.0);
+                                    fmt_pct(pct, "%")
+                                }
+                                MetricDisplay::Value => {
+                                    if disk >= 0.1 {
+                                        format!("{:.1} MB/s", disk).replace('.', ",")
+                                    } else {
+                                        "0 MB/s".to_string()
+                                    }
+                                }
+                            };
+
+                            let net_str = match net_display {
+                                MetricDisplay::Percentage => {
+                                    let pct = if self.net_total_mbps > 0.05 {
+                                        (net / self.net_total_mbps * 100.0).clamp(0.0, 100.0)
+                                    } else {
+                                        (net / 10.0 * 100.0).clamp(0.0, 100.0)
+                                    };
+                                    fmt_pct(pct, "%")
+                                }
+                                MetricDisplay::Value => {
+                                    if net >= 0.1 {
+                                        format!("{:.1} Mbps", net).replace('.', ",")
+                                    } else {
+                                        "0 Mbps".to_string()
+                                    }
+                                }
+                            };
+
+                            let gpu_str = match gpu_display {
+                                MetricDisplay::Percentage => fmt_pct(gpu, "%"),
+                                MetricDisplay::Value => {
+                                    let mb = gpu_mem as f32 / 1_048_576.0;
+                                    if mb >= 1024.0 {
+                                        format!("{:.1} GB", mb / 1024.0).replace('.', ",")
+                                    } else if mb >= 1.0 {
+                                        format!("{:.0} MB", mb)
+                                    } else {
+                                        "0 MB".to_string()
+                                    }
+                                }
+                            };
+
+                            let sec_vals = [
+                                fmt_pct(cpu, "%"),
+                                mem_str,
+                                disk_str,
+                                net_str,
+                                gpu_str,
+                            ];
+                            let metric_base_col = if vt.enabled { 5 } else { 4 };
+                            for (m, text) in sec_vals.iter().enumerate() {
+                                let col_idx = metric_base_col + m;
+                                let cell = Rect::from_min_max(
+                                    Pos2::new(x0 + xs[col_idx], rect.top()),
+                                    Pos2::new(x0 + xs[col_idx + 1], rect.bottom()),
+                                );
+                                let clip_cell = cell.shrink2(egui::vec2(3.0, 1.0));
+                                let p_cell = p.with_clip_rect(clip_cell);
+                                p_cell.text(
+                                    Pos2::new(cell.right() - 8.0, y),
+                                    Align2::RIGHT_CENTER,
+                                    text,
+                                    FontId::proportional(11.5),
+                                    theme::TEXT_DIM,
+                                );
                             }
-                        };
-                        (
-                            label, exe, pid, cmd, cpu, mem, disk, gpu, gpu_mem, indent, sel_key, path,
-                            g_exe, all_pids,
-                        )
-                    };
+                        }
+                        FlatRow::Item { gi, pi } => {
+                            let (label, exe, pid, cmd, cpu, mem, disk, net, gpu, gpu_mem, indent, sel_key, path, g_exe, all_pids) = {
+                                let g = &self.groups[gi];
+                                let all_pids: Vec<u32> = g.procs.iter().map(|p| p.pid).collect();
+                                let g_exe = g.exe.clone();
+                                let first_path = g.procs.first().map(|p| p.path.clone()).unwrap_or_default();
+                                let (label, exe, pid, cmd, cpu, mem, disk, net, gpu, gpu_mem, indent, sel_key, path) = match pi {
+                                    None if g.procs.len() > 1 => (
+                                        format!("{} ({})", g.name, g.procs.len()),
+                                        String::new(),
+                                        String::new(),
+                                        String::new(),
+                                        g.cpu,
+                                        g.mem,
+                                        g.disk,
+                                        g.net,
+                                        g.gpu,
+                                        g.gpu_mem,
+                                        30.0,
+                                        Sel::Group(g.exe.clone()),
+                                        first_path,
+                                    ),
+                                    None => {
+                                        let x = &g.procs[0];
+                                        (
+                                            g.name.clone(),
+                                            x.exe.clone(),
+                                            x.pid.to_string(),
+                                            x.cmd.clone(),
+                                            x.cpu,
+                                            x.mem,
+                                            x.disk,
+                                            x.net,
+                                            x.gpu,
+                                            x.gpu_mem,
+                                            30.0,
+                                            Sel::Pid(x.pid),
+                                            x.path.clone(),
+                                        )
+                                    }
+                                    Some(k) => {
+                                        let x = &g.procs[k];
+                                        (
+                                            g.name.clone(),
+                                            x.exe.clone(),
+                                            x.pid.to_string(),
+                                            x.cmd.clone(),
+                                            x.cpu,
+                                            x.mem,
+                                            x.disk,
+                                            x.net,
+                                            x.gpu,
+                                            x.gpu_mem,
+                                            48.0,
+                                            Sel::Pid(x.pid),
+                                            x.path.clone(),
+                                        )
+                                    }
+                                };
+                                (
+                                    label, exe, pid, cmd, cpu, mem, disk, net, gpu, gpu_mem, indent, sel_key, path,
+                                    g_exe, all_pids,
+                                )
+                            };
 
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(table_w, 35.0), Sense::click());
                     let p = ui.painter_at(rect);
@@ -1223,8 +1567,23 @@ impl ProcState {
                     };
 
                     let net_text = match net_display {
-                        MetricDisplay::Percentage => "0%".to_string(),
-                        MetricDisplay::Value => "0 Mbps".to_string(),
+                        MetricDisplay::Percentage => {
+                            let pct = if self.net_total_mbps > 0.05 {
+                                (net / self.net_total_mbps * 100.0).clamp(0.0, 100.0)
+                            } else {
+                                (net / 10.0 * 100.0).clamp(0.0, 100.0)
+                            };
+                            fmt_pct(pct, "%")
+                        }
+                        MetricDisplay::Value => {
+                            if net >= 0.1 {
+                                format!("{:.1} Mbps", net).replace('.', ",")
+                            } else if net > 0.005 {
+                                format!("{:.2} Mbps", net).replace('.', ",")
+                            } else {
+                                "0 Mbps".to_string()
+                            }
+                        }
                     };
 
                     let gpu_text = match gpu_display {
@@ -1245,7 +1604,7 @@ impl ProcState {
                         (fmt_pct(cpu, "%"), cpu / 50.0),
                         (mem_text, mem_pct / 20.0),
                         (disk_text, disk / 10.0),
-                        (net_text, 0.0),
+                        (net_text, net / 5.0),
                         (gpu_text, gpu / 50.0),
                     ];
                     let metric_base_col = if vt.enabled { 5 } else { 4 };
@@ -1338,7 +1697,9 @@ impl ProcState {
                         );
                     });
                 }
-            });
+            }
+        }
+    });
 
         self.mem_display = mem_display;
         self.disk_display = disk_display;
