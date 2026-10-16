@@ -482,6 +482,7 @@ fn nav_button(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool, wide: 
 }
 
 fn main() -> eframe::Result {
+    native::enable_debug_privilege();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1080.0, 680.0])
         .with_min_inner_size([720.0, 440.0])

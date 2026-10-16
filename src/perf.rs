@@ -548,14 +548,14 @@ impl PerfState {
                     r.min + egui::vec2(8.0, 5.0),
                     Align2::LEFT_TOP,
                     format!("CPU {i}"),
-                    FontId::proportional(11.0),
+                    FontId::proportional(11.5),
                     theme::TEXT_DIM,
                 );
                 p_core.text(
                     Pos2::new(r.right() - 8.0, r.top() + 5.0),
                     Align2::RIGHT_TOP,
                     format!("{:.0}%", s.last()),
-                    FontId::proportional(11.0),
+                    FontId::proportional(11.5),
                     theme::TEXT,
                 );
             }
@@ -704,11 +704,11 @@ impl PerfState {
                 egui::vec2(215.0, 210.0),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    stat_block(ui, "Em uso (Compactada)", &in_use_str, 22.0);
-                    ui.add_space(14.0);
-                    stat_block(ui, "Confirmado", &format!("{}/{}", commit_tot, commit_lim), 16.0);
-                    ui.add_space(14.0);
-                    stat_block(ui, "Reserva de memória paginável", &mib(self.win_perf.paged_pool_bytes), 16.0);
+                    stat(ui, "Em uso (Compactada)", &in_use_str);
+                    ui.add_space(12.0);
+                    stat(ui, "Confirmado", &format!("{}/{}", commit_tot, commit_lim));
+                    ui.add_space(12.0);
+                    stat(ui, "Reserva de memória paginável", &mib(self.win_perf.paged_pool_bytes));
                 },
             );
 
@@ -719,11 +719,11 @@ impl PerfState {
                 egui::vec2(215.0, 210.0),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    stat_block(ui, "Disponível", &gib(avail), 22.0);
-                    ui.add_space(14.0);
-                    stat_block(ui, "Em cache", &gib(self.win_perf.system_cache_bytes), 16.0);
-                    ui.add_space(14.0);
-                    stat_block(ui, "Reserva de memória não paginável", &mib(self.win_perf.nonpaged_pool_bytes), 16.0);
+                    stat(ui, "Disponível", &gib(avail));
+                    ui.add_space(12.0);
+                    stat(ui, "Em cache", &gib(self.win_perf.system_cache_bytes));
+                    ui.add_space(12.0);
+                    stat(ui, "Reserva de memória não paginável", &mib(self.win_perf.nonpaged_pool_bytes));
                 },
             );
 
@@ -983,10 +983,10 @@ fn short_gpu(n: &str) -> String {
 
 fn header(ui: &mut egui::Ui, title: &str, right: &str, caption: &str, top_right: &str) {
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(title).size(28.0).strong());
+        ui.label(egui::RichText::new(title).size(26.0).strong());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(8.0);
-            ui.label(egui::RichText::new(right).size(16.0));
+            ui.label(egui::RichText::new(right).size(15.0));
         });
     });
     header_sub(ui, caption, top_right);
@@ -994,10 +994,10 @@ fn header(ui: &mut egui::Ui, title: &str, right: &str, caption: &str, top_right:
 
 fn header_sub(ui: &mut egui::Ui, caption: &str, top_right: &str) {
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(caption).size(13.0).color(theme::TEXT_DIM));
+        ui.label(egui::RichText::new(caption).size(12.5).color(theme::TEXT_DIM));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(8.0);
-            ui.label(egui::RichText::new(top_right).size(13.0).color(theme::TEXT_DIM));
+            ui.label(egui::RichText::new(top_right).size(12.5).color(theme::TEXT_DIM));
         });
     });
 }
@@ -1042,34 +1042,27 @@ fn draw_memory_composition_bar(
     p.rect_stroke(rect, 6.0, Stroke::new(1.0, theme::GRID_LINE), egui::StrokeKind::Inside);
 
     ui.add_space(4.0);
-    ui.label(egui::RichText::new("Composição de memória").size(13.0).color(theme::TEXT_DIM));
-}
-
-fn stat_block(ui: &mut egui::Ui, label: &str, value: &str, val_size: f32) {
-    ui.vertical(|ui| {
-        ui.label(egui::RichText::new(label).size(12.0).color(theme::TEXT_DIM));
-        ui.add_space(2.0);
-        ui.label(egui::RichText::new(value).size(val_size).strong().color(theme::TEXT));
-    });
+    ui.label(egui::RichText::new("Composição de memória").size(12.5).color(theme::TEXT_DIM));
 }
 
 fn stat(ui: &mut egui::Ui, label: &str, value: &str) {
     ui.vertical(|ui| {
-        ui.label(egui::RichText::new(label).size(13.5).color(theme::TEXT_DIM));
-        ui.label(egui::RichText::new(value).size(25.0).strong());
+        ui.label(egui::RichText::new(label).size(12.5).color(theme::TEXT_DIM));
+        ui.add_space(2.0);
+        ui.label(egui::RichText::new(value).size(22.0).strong().color(theme::TEXT));
     });
 }
 
 fn kv_fixed(ui: &mut egui::Ui, k: &str, v: &str, key_width: f32) {
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
-            egui::vec2(key_width, 22.0),
+            egui::vec2(key_width, 20.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                ui.label(egui::RichText::new(k).size(13.5).color(theme::TEXT_DIM));
+                ui.label(egui::RichText::new(k).size(12.5).color(theme::TEXT_DIM));
             },
         );
-        ui.label(egui::RichText::new(v).size(13.5).color(theme::TEXT));
+        ui.label(egui::RichText::new(v).size(12.5).color(theme::TEXT));
     });
 }
 

@@ -1280,7 +1280,14 @@ impl ProcState {
         let total_mem = self.total_mem as f32;
         let font_normal = FontId::proportional(12.5);
 
+        let avail_h = ui.available_height();
+        let modules_pane_h: f32 = if self.show_modules_pane { 220.0 } else { 0.0 };
+        let table_h = (avail_h - modules_pane_h).max(80.0);
+
+        let mut clicked_pid: Option<u32> = None;
+
         egui::ScrollArea::vertical()
+            .max_height(table_h)
             .auto_shrink([false, false])
             .show_rows(ui, 35.0, flat.len(), |ui, range| {
                 for i in range {
@@ -1884,6 +1891,9 @@ impl ProcState {
 
                     if resp.clicked() {
                         actions.push(Action::Select(sel_key.clone()));
+                        if target_pid > 0 {
+                            clicked_pid = Some(target_pid);
+                        }
                         if expandable {
                             if let Some(pos) = resp.interact_pointer_pos() {
                                 if pos.x < x0 + indent + 10.0 {
@@ -1909,6 +1919,9 @@ impl ProcState {
                     };
                     resp.context_menu(|ui| {
                         actions.push(Action::Select(sel_key.clone()));
+                        if target_pid > 0 {
+                            clicked_pid = Some(target_pid);
+                        }
                         if expandable && ui.button("Expandir / recolher").clicked() {
                             if let Some(t_pid) = tree_pid {
                                 actions.push(Action::ToggleTree(t_pid));
@@ -1981,7 +1994,12 @@ impl ProcState {
 
         // Lower Pane: Process Modules (DLLs)
         if self.show_modules_pane {
-            let sel_pid = sel_pids.first().copied();
+            if let Some(c_pid) = clicked_pid {
+                self.sel = Some(Sel::Pid(c_pid));
+            }
+            let current_sel_pids = self.sel_pids();
+            let sel_pid = current_sel_pids.first().copied();
+
             if let Some(spid) = sel_pid {
                 if self.last_module_fetch_pid != Some(spid) {
                     self.selected_proc_modules = native::get_process_modules(spid);
@@ -1993,51 +2011,87 @@ impl ProcState {
             }
 
             ui.add_space(4.0);
-            let (hdr_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::hover());
+            let (hdr_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::hover());
             let p_mhdr = ui.painter_at(hdr_rect);
-            p_mhdr.rect_filled(hdr_rect, 4.0, Color32::from_rgba_unmultiplied(255, 255, 255, 10));
+            p_mhdr.rect_filled(hdr_rect, 4.0, Color32::from_rgba_unmultiplied(255, 255, 255, 12));
 
             let title = match sel_pid {
-                Some(pid) => format!("Módulos (DLLs) carregados — PID {pid} ({} módulos)", self.selected_proc_modules.len()),
+                Some(pid) => {
+                    let proc_name = self.all_raw_procs.iter().find(|p| p.pid == pid).map(|p| p.exe.as_str()).unwrap_or("Processo");
+                    format!("Módulos (DLLs) de {} — PID {} ({} carregados)", proc_name, pid, self.selected_proc_modules.len())
+                }
                 None => "Módulos (DLLs) carregados — Selecione um processo acima para inspecionar os módulos".to_string(),
             };
             p_mhdr.text(
                 Pos2::new(hdr_rect.left() + 10.0, hdr_rect.center().y),
                 Align2::LEFT_CENTER,
                 title,
-                FontId::proportional(12.0),
+                FontId::proportional(12.5),
                 theme::TEXT,
             );
 
-            egui::ScrollArea::vertical()
-                .max_height(160.0)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    egui::Grid::new("modules_table_grid")
-                        .striped(true)
-                        .min_col_width(70.0)
-                        .show(ui, |ui| {
-                            ui.label(egui::RichText::new("Nome do Módulo").strong().size(11.5));
-                            ui.label(egui::RichText::new("Endereço Base").strong().size(11.5));
-                            ui.label(egui::RichText::new("Tamanho").strong().size(11.5));
-                            ui.label(egui::RichText::new("Caminho Completo").strong().size(11.5));
-                            ui.end_row();
+            // Close button on right side of header
+            let close_rect = Rect::from_min_size(
+                Pos2::new(hdr_rect.right() - 26.0, hdr_rect.top() + 2.0),
+                egui::vec2(24.0, 24.0),
+            );
+            let close_resp = ui.interact(close_rect, ui.id().with("close_modules_pane"), Sense::click());
+            if close_resp.hovered() {
+                ui.painter().rect_filled(close_rect, 4.0, Color32::from_rgba_unmultiplied(255, 255, 255, 25));
+            }
+            ui.painter().text(
+                close_rect.center(),
+                Align2::CENTER_CENTER,
+                "\u{E711}",
+                FontId::proportional(12.0),
+                theme::TEXT_DIM,
+            );
+            if close_resp.clicked() {
+                self.show_modules_pane = false;
+            }
 
-                            for m in &self.selected_proc_modules {
-                                ui.label(egui::RichText::new(&m.name).size(11.5));
-                                ui.label(egui::RichText::new(format!("0x{:016X}", m.base_addr)).size(11.5).color(theme::TEXT_DIM));
-                                let kb = m.size_bytes as f32 / 1024.0;
-                                let size_str = if kb >= 1024.0 {
-                                    format!("{:.1} MB", kb / 1024.0)
-                                } else {
-                                    format!("{:.0} KB", kb)
-                                };
-                                ui.label(egui::RichText::new(size_str).size(11.5));
-                                ui.label(egui::RichText::new(&m.path).size(11.5).color(theme::TEXT_DIM));
-                                ui.end_row();
-                            }
-                        });
+            if sel_pid.is_none() {
+                ui.add_space(16.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(egui::RichText::new("Nenhum processo selecionado.").size(12.5).color(theme::TEXT_DIM));
+                    ui.label(egui::RichText::new("Clique em uma linha de processo acima para ver todos os seus módulos e DLLs.").size(11.5).color(theme::TEXT_DIM));
                 });
+            } else if self.selected_proc_modules.is_empty() {
+                ui.add_space(16.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(egui::RichText::new("Nenhum módulo acessível para este processo (pode requerer privilégios de administrador ou ser um processo protegido do sistema).").size(12.0).color(theme::TEXT_DIM));
+                });
+            } else {
+                egui::ScrollArea::vertical()
+                    .max_height(180.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Grid::new("modules_table_grid")
+                            .striped(true)
+                            .min_col_width(70.0)
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new("Nome do Módulo").strong().size(11.5));
+                                ui.label(egui::RichText::new("Endereço Base").strong().size(11.5));
+                                ui.label(egui::RichText::new("Tamanho").strong().size(11.5));
+                                ui.label(egui::RichText::new("Caminho Completo").strong().size(11.5));
+                                ui.end_row();
+
+                                for m in &self.selected_proc_modules {
+                                    ui.label(egui::RichText::new(&m.name).size(11.5));
+                                    ui.label(egui::RichText::new(format!("0x{:016X}", m.base_addr)).size(11.5).color(theme::TEXT_DIM));
+                                    let kb = m.size_bytes as f32 / 1024.0;
+                                    let size_str = if kb >= 1024.0 {
+                                        format!("{:.1} MB", kb / 1024.0)
+                                    } else {
+                                        format!("{:.0} KB", kb)
+                                    };
+                                    ui.label(egui::RichText::new(size_str).size(11.5));
+                                    ui.label(egui::RichText::new(&m.path).size(11.5).color(theme::TEXT_DIM));
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            }
         }
 
         // Modal Window: Localizar DLL ou Módulo (Ctrl + F)

@@ -1,7 +1,7 @@
 //! Thin wrappers over the Win32 APIs used by the app (Windows 10 and 11).
 
 use std::ffi::c_void;
-use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA};
+use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -234,6 +234,32 @@ pub fn set_taskmgr_replaced(enable: bool) -> Result<(), String> {
     Ok(())
 }
 
+pub fn enable_debug_privilege() {
+    use windows::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token).is_ok() {
+            let wide_name: Vec<u16> = "SeDebugPrivilege".encode_utf16().chain(std::iter::once(0)).collect();
+            let mut luid = windows::Win32::Foundation::LUID::default();
+            if LookupPrivilegeValueW(None, PCWSTR(wide_name.as_ptr()), &mut luid).is_ok() {
+                let tp = TOKEN_PRIVILEGES {
+                    PrivilegeCount: 1,
+                    Privileges: [LUID_AND_ATTRIBUTES {
+                        Luid: luid,
+                        Attributes: SE_PRIVILEGE_ENABLED,
+                    }],
+                };
+                let _ = AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None);
+            }
+            let _ = CloseHandle(token);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ProcessModule {
     pub name: String,
@@ -246,33 +272,93 @@ pub fn get_process_modules(pid: u32) -> Vec<ProcessModule> {
     use windows::Win32::System::Diagnostics::ToolHelp::{
         MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32,
     };
+    use windows::Win32::System::ProcessStatus::{
+        EnumProcessModulesEx, GetModuleFileNameExW, GetModuleInformation, LIST_MODULES_ALL, MODULEINFO,
+    };
+    use windows::Win32::Foundation::HMODULE;
+
     let mut modules = Vec::new();
+    if pid <= 4 {
+        return modules;
+    }
+
     unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) else {
-            return modules;
-        };
-        let mut me = MODULEENTRY32W {
-            dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
-            ..Default::default()
-        };
-        if Module32FirstW(snap, &mut me).is_ok() {
-            loop {
-                let name = String::from_utf16_lossy(&me.szModule);
-                let name = name.trim_matches(char::from(0)).to_string();
-                let path = String::from_utf16_lossy(&me.szExePath);
-                let path = path.trim_matches(char::from(0)).to_string();
-                modules.push(ProcessModule {
-                    name,
-                    path,
-                    base_addr: me.modBaseAddr as usize,
-                    size_bytes: me.modBaseSize,
-                });
-                if Module32NextW(snap, &mut me).is_err() {
-                    break;
+        // 1. Try ToolHelp snapshot: first with standard TH32CS_SNAPMODULE, then fallback to combined
+        let snap_res = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid)
+            .or_else(|_| CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid));
+
+        if let Ok(snap) = snap_res {
+            let mut me = MODULEENTRY32W {
+                dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Module32FirstW(snap, &mut me).is_ok() {
+                loop {
+                    let name = String::from_utf16_lossy(&me.szModule);
+                    let name = name.trim_matches(char::from(0)).to_string();
+                    let path = String::from_utf16_lossy(&me.szExePath);
+                    let path = path.trim_matches(char::from(0)).to_string();
+                    modules.push(ProcessModule {
+                        name,
+                        path,
+                        base_addr: me.modBaseAddr as usize,
+                        size_bytes: me.modBaseSize,
+                    });
+                    if Module32NextW(snap, &mut me).is_err() {
+                        break;
+                    }
                 }
             }
+            let _ = CloseHandle(snap);
         }
-        let _ = CloseHandle(snap);
+
+        // 2. PSAPI fallback if Toolhelp returned 0 modules
+        if modules.is_empty() {
+            let flags = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
+            if let Ok(h_proc) = OpenProcess(flags, false, pid) {
+                let mut h_mods = [HMODULE::default(); 1024];
+                let mut cb_needed = 0u32;
+                if EnumProcessModulesEx(
+                    h_proc,
+                    h_mods.as_mut_ptr(),
+                    (h_mods.len() * std::mem::size_of::<HMODULE>()) as u32,
+                    &mut cb_needed,
+                    LIST_MODULES_ALL,
+                ).is_ok() {
+                    let count = (cb_needed as usize / std::mem::size_of::<HMODULE>()).min(h_mods.len());
+                    for &hm in &h_mods[..count] {
+                        if hm.is_invalid() || hm.0.is_null() {
+                            continue;
+                        }
+                        let mut path_buf = [0u16; 1024];
+                        let len = GetModuleFileNameExW(Some(h_proc), Some(hm), &mut path_buf);
+                        let path = if len > 0 {
+                            String::from_utf16_lossy(&path_buf[..len as usize])
+                        } else {
+                            String::new()
+                        };
+                        let name = std::path::Path::new(&path)
+                            .file_name()
+                            .map(|f| f.to_string_lossy().to_string())
+                            .unwrap_or_else(|| format!("0x{:016X}", hm.0 as usize));
+
+                        let mut mi = MODULEINFO::default();
+                        let (base_addr, size_bytes) = if GetModuleInformation(h_proc, hm, &mut mi, std::mem::size_of::<MODULEINFO>() as u32).is_ok() {
+                            (mi.lpBaseOfDll as usize, mi.SizeOfImage)
+                        } else {
+                            (hm.0 as usize, 0)
+                        };
+                        modules.push(ProcessModule {
+                            name,
+                            path,
+                            base_addr,
+                            size_bytes,
+                        });
+                    }
+                }
+                let _ = CloseHandle(h_proc);
+            }
+        }
     }
     modules
 }
