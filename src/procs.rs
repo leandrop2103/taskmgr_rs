@@ -1,0 +1,1343 @@
+use crate::gpu::Gpu;
+use crate::native;
+use crate::tabs::page_header;
+use crate::theme::{self, BtnKind};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum MetricDisplay {
+    #[default]
+    Percentage,
+    Value,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProcCategory {
+    User,    // Sky blue / cyan (user interactive applications)
+    Service, // Pink / magenta (svchost, services)
+    System,  // Purple / violet (System, smss, csrss, lsass)
+    Uwp,     // Teal / mint (Windows Store / UWP apps)
+    Normal,
+}
+
+pub fn classify_proc(exe: &str, path: &str, pid: u32, is_service: bool) -> ProcCategory {
+    let e = exe.to_lowercase();
+    let p = path.to_lowercase();
+
+    // 1. System / Protected / Kernel
+    if pid <= 4
+        || e == "system"
+        || e == "registry"
+        || e == "smss.exe"
+        || e == "csrss.exe"
+        || e == "wininit.exe"
+        || e == "lsass.exe"
+        || e == "winlogon.exe"
+        || e == "fontdrvhost.exe"
+        || e == "dwm.exe"
+    {
+        return ProcCategory::System;
+    }
+
+    // 2. Services
+    if is_service
+        || e == "svchost.exe"
+        || e == "services.exe"
+        || e == "spoolsv.exe"
+        || e == "msmpeng.exe"
+        || e == "sihost.exe"
+        || e == "taskhostw.exe"
+        || p.contains(r"\windows\system32\svchost.exe")
+    {
+        return ProcCategory::Service;
+    }
+
+    // 3. UWP / Windows Store Apps
+    if p.contains("windowsapps")
+        || e == "applicationframehost.exe"
+        || e == "searchhost.exe"
+        || e == "startmenuexperiencehost.exe"
+        || e == "shellexperiencehost.exe"
+        || e == "textinputhost.exe"
+        || e == "lockapp.exe"
+    {
+        return ProcCategory::Uwp;
+    }
+
+    // 4. User Interactive Applications
+    if p.contains(r"\users\")
+        || p.contains(r"\program files")
+        || p.contains(r"\program files (x86)")
+        || p.contains(r"\appdata\")
+        || e == "explorer.exe"
+        || e == "taskmgr_rs.exe"
+        || e == "cmd.exe"
+        || e == "powershell.exe"
+        || e == "pwsh.exe"
+    {
+        return ProcCategory::User;
+    }
+
+    ProcCategory::Normal
+}
+
+#[derive(Clone, Default)]
+struct Proc {
+    pid: u32,
+    exe: String,
+    cmd: String,
+    path: String,
+    cpu: f32,
+    mem: u64,
+    disk: f32, // MB/s
+    gpu: f32,
+    gpu_mem: u64,
+}
+
+#[derive(Clone, Default)]
+struct Group {
+    exe: String,
+    name: String,
+    procs: Vec<Proc>,
+    cpu: f32,
+    mem: u64,
+    disk: f32,
+    gpu: f32,
+    gpu_mem: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Sel {
+    Group(String),
+    Pid(u32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Key {
+    Name,
+    Cpu,
+    Mem,
+    Disk,
+    Net,
+    Gpu,
+    Pid,
+    Exe,
+    Cmd,
+    Vt,
+}
+
+enum Action {
+    Select(Sel),
+    Toggle(String),
+    Kill(Vec<u32>),
+    Eco(Vec<u32>),
+    Open(String),
+    Props(u32),
+    SearchOnline(String),
+    JumpDetails(u32),
+}
+
+pub struct ProcState {
+    groups: Vec<Group>,
+    expanded: HashSet<String>,
+    sel: Option<Sel>,
+    sort: Key,
+    desc: bool,
+    total_cpu: f32,
+    total_mem_pct: f32,
+    total_disk: f32,
+    pub disk_active_pct: f32,
+    pub net_total_mbps: f32,
+    total_gpu: f32,
+    total_gpu_mem: u64,
+    total_mem: u64,
+    efficient: HashSet<u32>,
+    icons: HashMap<String, Option<egui::TextureHandle>>,
+    generic_icon: Option<egui::TextureHandle>,
+    pub col_widths: [f32; 10],
+    pub mem_display: MetricDisplay,
+    pub disk_display: MetricDisplay,
+    pub net_display: MetricDisplay,
+    pub gpu_display: MetricDisplay,
+    pub procexp_colors: bool,
+    pub jump_to_pid: Option<u32>,
+    pub open_props_pid: Option<u32>,
+    service_pids: HashSet<u32>,
+    last_svc_refresh: Option<std::time::Instant>,
+}
+
+impl Default for ProcState {
+    fn default() -> Self {
+        Self {
+            groups: vec![],
+            expanded: HashSet::new(),
+            sel: None,
+            sort: Key::Mem,
+            desc: true,
+            total_cpu: 0.0,
+            total_mem_pct: 0.0,
+            total_disk: 0.0,
+            disk_active_pct: 0.0,
+            net_total_mbps: 0.0,
+            total_gpu: 0.0,
+            total_gpu_mem: 0,
+            total_mem: 1,
+            efficient: HashSet::new(),
+            icons: HashMap::new(),
+            generic_icon: None,
+            // Value columns placed on the left right after Nome:
+            // [0: Nome, 1: CPU, 2: Memória, 3: Disco, 4: Rede, 5: GPU, 6: PID, 7: Nome do processo, 8: Linha de comando, 9: VirusTotal]
+            col_widths: [220.0, 76.0, 86.0, 78.0, 76.0, 76.0, 56.0, 115.0, 140.0, 112.0],
+            mem_display: MetricDisplay::Percentage,
+            disk_display: MetricDisplay::Percentage,
+            net_display: MetricDisplay::Percentage,
+            gpu_display: MetricDisplay::Percentage,
+            procexp_colors: true,
+            jump_to_pid: None,
+            open_props_pid: None,
+            service_pids: HashSet::new(),
+            last_svc_refresh: None,
+        }
+    }
+}
+
+impl ProcState {
+    pub fn update(&mut self, sys: &sysinfo::System, dt: f32, gpu: &Gpu, disk_active_pct: f32, net_mbps: f32) {
+        if self.service_pids.is_empty()
+            || self.last_svc_refresh.map(|t| t.elapsed().as_secs() >= 5).unwrap_or(true)
+        {
+            self.service_pids = native::list_services()
+                .into_iter()
+                .filter(|s| s.pid > 0)
+                .map(|s| s.pid)
+                .collect();
+            self.last_svc_refresh = Some(std::time::Instant::now());
+        }
+
+        let ncpu = sys.cpus().len().max(1) as f32;
+        let mut map: HashMap<String, Group> = HashMap::new();
+        for (pid, p) in sys.processes() {
+            let pid_u32 = pid.as_u32();
+            let exe = p.name().to_string_lossy().to_string();
+            let d = p.disk_usage();
+            let proc_gpu = gpu.per_pid.get(&pid_u32).copied().unwrap_or(0.0);
+            let proc_gpu_mem = gpu.per_pid_mem.get(&pid_u32).copied().unwrap_or(0);
+            let proc = Proc {
+                pid: pid_u32,
+                exe: exe.clone(),
+                cmd: p.cmd().iter().map(|s| s.to_string_lossy()).collect::<Vec<_>>().join(" "),
+                path: p.exe().map(|e| e.to_string_lossy().to_string()).unwrap_or_default(),
+                cpu: p.cpu_usage() / ncpu,
+                mem: p.memory(),
+                disk: (d.read_bytes + d.written_bytes) as f32 / 1_048_576.0 / dt.max(0.1),
+                gpu: proc_gpu,
+                gpu_mem: proc_gpu_mem,
+            };
+            let g = map.entry(exe.clone()).or_insert_with(|| Group {
+                name: exe.trim_end_matches(".exe").to_string(),
+                exe,
+                ..Default::default()
+            });
+            g.cpu += proc.cpu;
+            g.mem += proc.mem;
+            g.disk += proc.disk;
+            g.gpu += proc.gpu;
+            g.gpu_mem += proc.gpu_mem;
+            g.procs.push(proc);
+        }
+        let mut groups: Vec<Group> = map.into_values().collect();
+        for g in &mut groups {
+            g.procs.sort_by(|a, b| b.mem.cmp(&a.mem));
+            g.gpu = g.gpu.min(100.0);
+        }
+        self.total_cpu = groups.iter().map(|g| g.cpu).sum::<f32>().min(100.0);
+        self.total_mem = sys.total_memory().max(1);
+        self.total_mem_pct = sys.used_memory() as f32 / self.total_mem as f32 * 100.0;
+        self.total_disk = groups.iter().map(|g| g.disk).sum();
+        self.disk_active_pct = disk_active_pct;
+        self.net_total_mbps = net_mbps;
+        self.total_gpu = gpu.total;
+        self.total_gpu_mem = if gpu.dedicated_used_bytes > 0 {
+            gpu.dedicated_used_bytes
+        } else {
+            groups.iter().map(|g| g.gpu_mem).sum()
+        };
+        self.groups = groups;
+        self.resort();
+    }
+
+    fn resort(&mut self) {
+        let (k, desc) = (self.sort, self.desc);
+        self.groups.sort_by(|a, b| {
+            let o = match k {
+                Key::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                Key::Cpu => a.cpu.partial_cmp(&b.cpu).unwrap_or(std::cmp::Ordering::Equal),
+                Key::Mem => a.mem.cmp(&b.mem),
+                Key::Disk => a.disk.partial_cmp(&b.disk).unwrap_or(std::cmp::Ordering::Equal),
+                Key::Net => std::cmp::Ordering::Equal,
+                Key::Gpu => a.gpu.partial_cmp(&b.gpu).unwrap_or(std::cmp::Ordering::Equal),
+                Key::Pid => a
+                    .procs
+                    .first()
+                    .map(|p| p.pid)
+                    .cmp(&b.procs.first().map(|p| p.pid)),
+                Key::Exe => a.exe.to_lowercase().cmp(&b.exe.to_lowercase()),
+                Key::Cmd => a
+                    .procs
+                    .first()
+                    .map(|p| p.cmd.as_str())
+                    .cmp(&b.procs.first().map(|p| p.cmd.as_str())),
+                Key::Vt => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            };
+            if desc { o.reverse() } else { o }
+        });
+    }
+
+    pub fn sel_pids(&self) -> Vec<u32> {
+        match &self.sel {
+            Some(Sel::Pid(p)) => vec![*p],
+            Some(Sel::Group(e)) => self
+                .groups
+                .iter()
+                .find(|g| &g.exe == e)
+                .map(|g| g.procs.iter().map(|p| p.pid).collect())
+                .unwrap_or_default(),
+            None => vec![],
+        }
+    }
+
+    /// Returns true when the user asked for "Executar nova tarefa".
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        search: &str,
+        toast: &mut Option<String>,
+        vt: &mut crate::virustotal::VtScanner,
+    ) -> bool {
+        let mut actions: Vec<Action> = vec![];
+        let mut new_task = false;
+        let has_sel = self.sel.is_some();
+        let sel_pids = self.sel_pids();
+        let eco_on = !sel_pids.is_empty() && sel_pids.iter().all(|p| self.efficient.contains(p));
+
+        // Keyboard shortcut: Delete kills selected process(es)
+        if has_sel && ui.input(|i| i.key_pressed(egui::Key::Delete)) {
+            actions.push(Action::Kill(sel_pids.clone()));
+        }
+
+        let mut mem_display = self.mem_display;
+        let mut disk_display = self.disk_display;
+        let mut net_display = self.net_display;
+        let mut gpu_display = self.gpu_display;
+
+        page_header(ui, "Processos", |ui| {
+            ui.menu_button("•••", |ui| {
+                ui.checkbox(&mut self.procexp_colors, "Cores do Process Explorer");
+                if self.procexp_colors {
+                    ui.separator();
+                    ui.label(egui::RichText::new("Cores do Process Explorer:").strong().size(12.0));
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
+                        ui.painter().rect_filled(r, 2.0, Color32::from_rgb(0x40, 0xaa, 0xff));
+                        ui.label(egui::RichText::new("Processo do usuário").size(11.5));
+                    });
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
+                        ui.painter().rect_filled(r, 2.0, Color32::from_rgb(0xff, 0x69, 0xb4));
+                        ui.label(egui::RichText::new("Serviço do Windows (svchost)").size(11.5));
+                    });
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
+                        ui.painter().rect_filled(r, 2.0, Color32::from_rgb(0xbb, 0x66, 0xff));
+                        ui.label(egui::RichText::new("Processo do sistema").size(11.5));
+                    });
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
+                        ui.painter().rect_filled(r, 2.0, Color32::from_rgb(0x20, 0xdb, 0xb8));
+                        ui.label(egui::RichText::new("Aplicativo da Loja / UWP").size(11.5));
+                    });
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
+                        ui.painter().rect_filled(r, 2.0, Color32::from_rgb(0x50, 0xc8, 0x78));
+                        ui.label(egui::RichText::new("Modo de eficiência").size(11.5));
+                    });
+                    ui.separator();
+                }
+                resource_values_menu(ui, &mut mem_display, &mut disk_display, &mut net_display, &mut gpu_display);
+            });
+            ui.add_space(4.0);
+            if theme::fluent_button_ex(
+                ui,
+                "\u{EC42}",
+                Some(Color32::from_rgb(0x58, 0xd6, 0x8d)),
+                if eco_on { "Desativar eficiência" } else { "Modo de eficiência" },
+                has_sel,
+                if eco_on { BtnKind::Eco } else { BtnKind::Normal },
+            )
+            .clicked()
+            {
+                actions.push(Action::Eco(sel_pids.clone()));
+            }
+            if theme::fluent_button_ex(
+                ui,
+                "\u{E711}",
+                Some(Color32::from_rgb(0xff, 0x7b, 0x82)),
+                "Finalizar tarefa",
+                has_sel,
+                BtnKind::Danger,
+            )
+            .clicked()
+            {
+                actions.push(Action::Kill(sel_pids.clone()));
+            }
+            if theme::fluent_button_ex(
+                ui,
+                "\u{E710}",
+                Some(theme::ACCENT),
+                "Executar nova tarefa",
+                true,
+                BtnKind::Primary,
+            )
+            .clicked()
+            {
+                new_task = true;
+            }
+        });
+
+        let ncols = if vt.enabled { 10 } else { 9 };
+
+        // Enforce safe minimum column widths so metric headers and values never collide
+        for i in 0..ncols {
+            let min_w = match i {
+                0 => 130.0, // Nome
+                1 => 70.0,  // CPU
+                2 => 80.0,  // Memória
+                3 => 74.0,  // Disco
+                4 => 70.0,  // Rede
+                5 => 70.0,  // GPU
+                6 => 52.0,  // PID
+                7 => 75.0,  // Nome do processo
+                8 => 85.0,  // Linha de comando
+                9 => 90.0,  // VirusTotal
+                _ => 70.0,
+            };
+            if self.col_widths[i] < min_w {
+                self.col_widths[i] = min_w;
+            }
+        }
+
+        let mut xs = [0.0f32; 11];
+        xs[0] = 0.0;
+        for i in 0..ncols {
+            xs[i + 1] = xs[i] + self.col_widths[i];
+        }
+
+        let table_w = xs[ncols].max(ui.available_width());
+
+        // Header container (60px height gives generous separation between top value and bottom column label)
+        let (hrect, _) = ui.allocate_exact_size(egui::vec2(table_w, 60.0), Sense::hover());
+        let p_hdr = ui.painter_at(hrect);
+        p_hdr.rect_filled(hrect, 0.0, theme::CONTENT_BG);
+
+        // Column order:
+        // 0: Nome, 1: CPU, 2: Memória, 3: Disco, 4: Rede, 5: GPU, 6: PID, 7: Nome do processo, 8: Linha de comando, 9: VirusTotal
+        let keys = [
+            Key::Name, Key::Cpu, Key::Mem, Key::Disk, Key::Net, Key::Gpu,
+            Key::Pid, Key::Exe, Key::Cmd, Key::Vt,
+        ];
+
+        let mem_hdr_val = match mem_display {
+            MetricDisplay::Percentage => format!("{:.0}%", self.total_mem_pct),
+            MetricDisplay::Value => {
+                let gb = (self.total_mem as f32 * (self.total_mem_pct / 100.0)) / 1_073_741_824.0;
+                format!("{:.1} GB", gb).replace('.', ",")
+            }
+        };
+
+        let disk_hdr_val = match disk_display {
+            MetricDisplay::Percentage => {
+                let pct = self.disk_active_pct.max((self.total_disk * 5.0).min(100.0));
+                format!("{:.0}%", pct)
+            }
+            MetricDisplay::Value => format!("{:.1} MB/s", self.total_disk).replace('.', ","),
+        };
+
+        let net_hdr_val = match net_display {
+            MetricDisplay::Percentage => {
+                let pct = (self.net_total_mbps / 10.0).clamp(0.0, 100.0);
+                format!("{:.0}%", pct)
+            }
+            MetricDisplay::Value => {
+                if self.net_total_mbps >= 0.1 {
+                    format!("{:.1} Mbps", self.net_total_mbps).replace('.', ",")
+                } else {
+                    "0 Mbps".to_string()
+                }
+            }
+        };
+
+        let gpu_hdr_val = match gpu_display {
+            MetricDisplay::Percentage => format!("{:.0}%", self.total_gpu),
+            MetricDisplay::Value => {
+                let used_gb = self.total_gpu_mem as f32 / 1_073_741_824.0;
+                format!("{:.1} GB", used_gb).replace('.', ",")
+            }
+        };
+
+        let metrics = [
+            (format!("{:.0}%", self.total_cpu), "CPU"),
+            (mem_hdr_val, "Memória"),
+            (disk_hdr_val, "Disco"),
+            (net_hdr_val, "Rede"),
+            (gpu_hdr_val, "GPU"),
+        ];
+
+        let top_val_y = hrect.top() + 17.0;
+        let bot_lbl_y = hrect.bottom() - 14.0;
+        let font_hdr_val = FontId::proportional(14.0);
+        let font_hdr_lbl = FontId::proportional(11.5);
+
+        // Render header cells
+        for i in 0..ncols {
+            let r = Rect::from_min_max(
+                Pos2::new(hrect.left() + xs[i], hrect.top()),
+                Pos2::new(hrect.left() + xs[i + 1], hrect.bottom()),
+            );
+            let is_metric = (1..=5).contains(&i);
+            let sortable = i != 4; // Rede (col 4) is not sortable
+            let is_sorted = sortable && self.sort == keys[i];
+
+            let click_r = Rect::from_min_max(
+                Pos2::new(r.left() + (if i > 0 { 4.0 } else { 0.0 }), r.top()),
+                Pos2::new(r.right() - 4.0, r.bottom()),
+            );
+
+            let resp = ui.interact(
+                click_r,
+                ui.id().with(("ph", i)),
+                if sortable { Sense::click() } else { Sense::hover() },
+            );
+            let btn_r = r.shrink2(egui::vec2(2.0, 3.0));
+            if is_sorted {
+                p_hdr.rect_filled(btn_r, 5.0, Color32::from_rgba_unmultiplied(96, 205, 255, 18));
+                p_hdr.line_segment(
+                    [
+                        Pos2::new(btn_r.left() + 6.0, btn_r.bottom()),
+                        Pos2::new(btn_r.right() - 6.0, btn_r.bottom()),
+                    ],
+                    Stroke::new(2.0, theme::ACCENT),
+                );
+            } else if sortable && resp.hovered() {
+                p_hdr.rect_filled(btn_r, 5.0, theme::NAV_HOVER);
+            } else if is_metric {
+                // Subtle card tint for metric headers like Win11 Task Manager
+                p_hdr.rect_filled(btn_r, 5.0, Color32::from_rgba_unmultiplied(255, 255, 255, 5));
+            }
+
+            if sortable && resp.clicked() {
+                if self.sort == keys[i] {
+                    self.desc = !self.desc;
+                } else {
+                    self.sort = keys[i];
+                    self.desc = is_metric;
+                }
+                self.resort();
+            }
+
+            // Right-click context menu on column header for "Valores do recurso"
+            resp.context_menu(|ui| match i {
+                2 => {
+                    ui.label(egui::RichText::new("Valores do recurso - Memória").strong());
+                    ui.separator();
+                    ui.radio_value(&mut mem_display, MetricDisplay::Percentage, "Porcentagem");
+                    ui.radio_value(&mut mem_display, MetricDisplay::Value, "Valores");
+                }
+                3 => {
+                    ui.label(egui::RichText::new("Valores do recurso - Disco").strong());
+                    ui.separator();
+                    ui.radio_value(&mut disk_display, MetricDisplay::Percentage, "Porcentagem");
+                    ui.radio_value(&mut disk_display, MetricDisplay::Value, "Valores");
+                }
+                4 => {
+                    ui.label(egui::RichText::new("Valores do recurso - Rede").strong());
+                    ui.separator();
+                    ui.radio_value(&mut net_display, MetricDisplay::Percentage, "Porcentagem");
+                    ui.radio_value(&mut net_display, MetricDisplay::Value, "Valores");
+                }
+                5 => {
+                    ui.label(egui::RichText::new("Valores do recurso - GPU").strong());
+                    ui.separator();
+                    ui.radio_value(&mut gpu_display, MetricDisplay::Percentage, "Porcentagem");
+                    ui.radio_value(&mut gpu_display, MetricDisplay::Value, "Valores");
+                }
+                _ => {
+                    resource_values_menu(
+                        ui,
+                        &mut mem_display,
+                        &mut disk_display,
+                        &mut net_display,
+                        &mut gpu_display,
+                    );
+                }
+            });
+
+            let arrow = if is_sorted {
+                if self.desc { "▾ " } else { "▴ " }
+            } else {
+                ""
+            };
+
+            let clip_r = r.shrink2(egui::vec2(4.0, 2.0));
+            let p_cell = p_hdr.with_clip_rect(clip_r);
+            let max_cell_w = (r.width() - 14.0).max(12.0);
+
+            if is_metric {
+                let (v, l) = &metrics[i - 1];
+                let cx = r.right() - 8.0;
+                let v_trunc = ellipsize(ui, v, &font_hdr_val, max_cell_w);
+                let raw_lbl = format!("{arrow}{l}");
+                let l_trunc = ellipsize(ui, &raw_lbl, &font_hdr_lbl, max_cell_w);
+
+                // Top line: Large total percentage or resource value
+                p_cell.text(
+                    Pos2::new(cx, top_val_y),
+                    Align2::RIGHT_CENTER,
+                    v_trunc,
+                    font_hdr_val.clone(),
+                    theme::TEXT,
+                );
+                // Bottom line: Column name ("CPU", "Memória", "Disco", "Rede", "GPU") + sort arrow
+                p_cell.text(
+                    Pos2::new(cx, bot_lbl_y),
+                    Align2::RIGHT_CENTER,
+                    l_trunc,
+                    font_hdr_lbl.clone(),
+                    if is_sorted { theme::ACCENT } else { theme::TEXT_DIM },
+                );
+            } else {
+                let title_str = match i {
+                    0 => "Nome",
+                    6 => "PID",
+                    7 => "Nome do processo",
+                    8 => "Linha de comando",
+                    9 => "VirusTotal",
+                    _ => "",
+                };
+                let raw_text = format!("{}{}", arrow, title_str);
+                let text = ellipsize(ui, &raw_text, &font_hdr_lbl, max_cell_w);
+                p_cell.text(
+                    Pos2::new(r.left() + 10.0, bot_lbl_y),
+                    Align2::LEFT_CENTER,
+                    text,
+                    font_hdr_lbl.clone(),
+                    if is_sorted { theme::ACCENT } else { theme::TEXT_DIM },
+                );
+            }
+
+            // Divider between columns
+            p_hdr.line_segment(
+                [Pos2::new(r.right(), hrect.top() + 6.0), Pos2::new(r.right(), hrect.bottom() - 6.0)],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+            );
+        }
+
+        // Bottom border under header
+        p_hdr.line_segment(
+            [Pos2::new(hrect.left(), hrect.bottom()), Pos2::new(hrect.left() + table_w, hrect.bottom())],
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+        );
+
+        // Draggable column resizing handles on header dividers for ALL columns
+        for i in 0..(ncols.saturating_sub(1)) {
+            let div_x = hrect.left() + xs[i + 1];
+            let handle_rect = Rect::from_min_max(
+                Pos2::new(div_x - 4.0, hrect.top()),
+                Pos2::new(div_x + 4.0, hrect.bottom()),
+            );
+            let handle_resp = ui.interact(handle_rect, ui.id().with(("col_resize_handle", i)), Sense::drag());
+
+            if handle_resp.hovered() || handle_resp.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                p_hdr.line_segment(
+                    [Pos2::new(div_x, hrect.top()), Pos2::new(div_x, hrect.bottom())],
+                    Stroke::new(2.0, theme::ACCENT),
+                );
+            }
+
+            if handle_resp.dragged() {
+                let min_w = match i {
+                    0 => 130.0,
+                    1 => 70.0,
+                    2 => 80.0,
+                    3 => 74.0,
+                    4 => 70.0,
+                    5 => 70.0,
+                    6 => 52.0,
+                    7 => 75.0,
+                    8 => 85.0,
+                    9 => 90.0,
+                    _ => 70.0,
+                };
+                self.col_widths[i] = (self.col_widths[i] + handle_resp.drag_delta().x).max(min_w);
+            }
+
+            if handle_resp.double_clicked() {
+                self.col_widths[i] = match i {
+                    0 => 220.0,
+                    1 => 76.0,
+                    2 => 86.0,
+                    3 => 78.0,
+                    4 => 76.0,
+                    5 => 76.0,
+                    6 => 56.0,
+                    7 => 115.0,
+                    8 => 140.0,
+                    9 => 112.0,
+                    _ => 80.0,
+                };
+            }
+        }
+
+        // ---- flatten rows
+        let q = search.to_lowercase();
+        let mut flat: Vec<(usize, Option<usize>)> = vec![];
+        for (gi, g) in self.groups.iter().enumerate() {
+            if g.procs.is_empty() {
+                continue;
+            }
+            let hit = q.is_empty()
+                || g.name.to_lowercase().contains(&q)
+                || g.procs.iter().any(|p| p.pid.to_string().contains(&q));
+            if !hit {
+                continue;
+            }
+            flat.push((gi, None));
+            if g.procs.len() > 1 && self.expanded.contains(&g.exe) {
+                for pi in 0..g.procs.len() {
+                    flat.push((gi, Some(pi)));
+                }
+            }
+        }
+
+        // Ensure generic process icon is loaded
+        if self.generic_icon.is_none() {
+            if let Some((w, h, rgba)) = native::extract_generic_icon_rgba() {
+                let color_img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                self.generic_icon = Some(ui.ctx().load_texture(
+                    "generic_proc_icon",
+                    color_img,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
+
+        // Cache icons for visible processes & enqueue VirusTotal scans if enabled
+        for (gi, _) in &flat {
+            let g = &self.groups[*gi];
+            let Some(first_proc) = g.procs.first() else {
+                continue;
+            };
+            let path = &first_proc.path;
+            if vt.enabled && !path.is_empty() {
+                vt.enqueue_path(path);
+            }
+            if !self.icons.contains_key(&g.exe) {
+                let handle = if !path.is_empty() {
+                    native::extract_icon_rgba(path).map(|(w, h, rgba)| {
+                        let color_img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                        ui.ctx().load_texture(&g.exe, color_img, egui::TextureOptions::LINEAR)
+                    })
+                } else {
+                    None
+                };
+                self.icons.insert(g.exe.clone(), handle);
+            }
+        }
+
+        let total_mem = self.total_mem as f32;
+        let font_normal = FontId::proportional(12.5);
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_rows(ui, 35.0, flat.len(), |ui, range| {
+                for i in range {
+                    let (gi, pi) = flat[i];
+                    let (label, exe, pid, cmd, cpu, mem, disk, gpu, gpu_mem, indent, sel_key, path, g_exe, all_pids) = {
+                        let g = &self.groups[gi];
+                        let all_pids: Vec<u32> = g.procs.iter().map(|p| p.pid).collect();
+                        let g_exe = g.exe.clone();
+                        let first_path = g.procs.first().map(|p| p.path.clone()).unwrap_or_default();
+                        let (label, exe, pid, cmd, cpu, mem, disk, gpu, gpu_mem, indent, sel_key, path) = match pi {
+                            None if g.procs.len() > 1 => (
+                                format!("{} ({})", g.name, g.procs.len()),
+                                String::new(),
+                                String::new(),
+                                String::new(),
+                                g.cpu,
+                                g.mem,
+                                g.disk,
+                                g.gpu,
+                                g.gpu_mem,
+                                30.0,
+                                Sel::Group(g.exe.clone()),
+                                first_path,
+                            ),
+                            None => {
+                                let x = &g.procs[0];
+                                (
+                                    g.name.clone(),
+                                    x.exe.clone(),
+                                    x.pid.to_string(),
+                                    x.cmd.clone(),
+                                    x.cpu,
+                                    x.mem,
+                                    x.disk,
+                                    x.gpu,
+                                    x.gpu_mem,
+                                    30.0,
+                                    Sel::Pid(x.pid),
+                                    x.path.clone(),
+                                )
+                            }
+                            Some(k) => {
+                                let x = &g.procs[k];
+                                (
+                                    g.name.clone(),
+                                    x.exe.clone(),
+                                    x.pid.to_string(),
+                                    x.cmd.clone(),
+                                    x.cpu,
+                                    x.mem,
+                                    x.disk,
+                                    x.gpu,
+                                    x.gpu_mem,
+                                    48.0,
+                                    Sel::Pid(x.pid),
+                                    x.path.clone(),
+                                )
+                            }
+                        };
+                        (
+                            label, exe, pid, cmd, cpu, mem, disk, gpu, gpu_mem, indent, sel_key, path,
+                            g_exe, all_pids,
+                        )
+                    };
+
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(table_w, 35.0), Sense::click());
+                    let p = ui.painter_at(rect);
+
+                    let target_pid = if let Some(k) = pi {
+                        all_pids.get(k).copied().unwrap_or(0)
+                    } else {
+                        all_pids.first().copied().unwrap_or(0)
+                    };
+                    let eco = self.efficient.contains(&target_pid);
+                    let is_svc = if pi.is_some() {
+                        self.service_pids.contains(&target_pid)
+                    } else {
+                        all_pids.iter().any(|p| self.service_pids.contains(p))
+                    };
+                    let cat = classify_proc(&g_exe, &path, target_pid, is_svc);
+
+                    let (cat_bg, cat_bar) = if self.procexp_colors {
+                        if eco {
+                            (
+                                Color32::from_rgba_unmultiplied(80, 200, 120, 24),
+                                Some(Color32::from_rgb(0x50, 0xc8, 0x78)),
+                            )
+                        } else {
+                            match cat {
+                                ProcCategory::User => (
+                                    Color32::from_rgba_unmultiplied(64, 160, 255, 22),
+                                    Some(Color32::from_rgb(0x40, 0xaa, 0xff)),
+                                ),
+                                ProcCategory::Service => (
+                                    Color32::from_rgba_unmultiplied(255, 105, 180, 24),
+                                    Some(Color32::from_rgb(0xff, 0x69, 0xb4)),
+                                ),
+                                ProcCategory::System => (
+                                    Color32::from_rgba_unmultiplied(187, 102, 255, 24),
+                                    Some(Color32::from_rgb(0xbb, 0x66, 0xff)),
+                                ),
+                                ProcCategory::Uwp => (
+                                    Color32::from_rgba_unmultiplied(32, 219, 184, 22),
+                                    Some(Color32::from_rgb(0x20, 0xdb, 0xb8)),
+                                ),
+                                ProcCategory::Normal => (Color32::TRANSPARENT, None),
+                            }
+                        }
+                    } else {
+                        (Color32::TRANSPARENT, None)
+                    };
+
+                    let selected = self.sel.as_ref() == Some(&sel_key);
+                    let row_rect = rect.shrink2(egui::vec2(2.0, 1.0));
+                    if selected {
+                        p.rect_filled(row_rect, 4.0, theme::NAV_SELECTED);
+                        let bar = Rect::from_min_size(
+                            row_rect.left_center() - egui::vec2(0.0, 8.0),
+                            egui::vec2(3.0, 16.0),
+                        );
+                        p.rect_filled(bar, 1.5, theme::ACCENT);
+                    } else if resp.hovered() {
+                        p.rect_filled(row_rect, 4.0, theme::NAV_HOVER);
+                        if let Some(bar_c) = cat_bar {
+                            let bar = Rect::from_min_size(
+                                row_rect.left_center() - egui::vec2(0.0, 7.0),
+                                egui::vec2(2.5, 14.0),
+                            );
+                            p.rect_filled(bar, 1.25, bar_c);
+                        }
+                    } else {
+                        if cat_bg != Color32::TRANSPARENT {
+                            p.rect_filled(row_rect, 4.0, cat_bg);
+                        }
+                        if i % 2 == 1 {
+                            p.rect_filled(
+                                row_rect,
+                                4.0,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+                            );
+                        }
+                        if let Some(bar_c) = cat_bar {
+                            let bar = Rect::from_min_size(
+                                row_rect.left_center() - egui::vec2(0.0, 7.0),
+                                egui::vec2(2.5, 14.0),
+                            );
+                            p.rect_filled(bar, 1.25, bar_c);
+                        }
+                    }
+
+                    // Horizontal bottom row divider line
+                    p.line_segment(
+                        [
+                            Pos2::new(rect.left(), rect.bottom()),
+                            Pos2::new(rect.left() + table_w, rect.bottom()),
+                        ],
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15)),
+                    );
+                    let y = rect.center().y;
+                    let x0 = rect.left();
+                    let expandable = pi.is_none() && all_pids.len() > 1;
+                    if expandable {
+                        let arrow = if self.expanded.contains(&g_exe) { "▾" } else { "▸" };
+                        p.text(
+                            Pos2::new(x0 + 14.0, y),
+                            Align2::LEFT_CENTER,
+                            arrow,
+                            FontId::proportional(11.0),
+                            theme::TEXT_DIM,
+                        );
+                    }
+                    let shown = if eco {
+                        format!("{label}  \u{EC42}")
+                    } else {
+                        label.clone()
+                    };
+
+                    // Paint program icon or generic process fallback icon
+                    let icon_tex = self
+                        .icons
+                        .get(&g_exe)
+                        .and_then(|opt| opt.as_ref())
+                        .or(self.generic_icon.as_ref());
+                    let icon_x = x0 + indent;
+                    if let Some(tex) = icon_tex {
+                        let icon_rect =
+                            Rect::from_center_size(Pos2::new(icon_x + 9.0, y), egui::vec2(18.0, 18.0));
+                        p.image(
+                            tex.id(),
+                            icon_rect,
+                            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+
+                    // Column 0: Nome
+                    {
+                        let label_offset = indent + 24.0;
+                        let col_w = self.col_widths[0];
+                        let max_text_w = (col_w - label_offset - 8.0).max(10.0);
+                        let cell_rect = Rect::from_min_max(
+                            Pos2::new(x0 + xs[0], rect.top()),
+                            Pos2::new(x0 + xs[1], rect.bottom()),
+                        );
+                        let truncated = ellipsize(ui, &shown, &font_normal, max_text_w);
+                        let p_cell = ui.painter().with_clip_rect(cell_rect);
+                        p_cell.text(
+                            Pos2::new(x0 + xs[0] + label_offset, y),
+                            Align2::LEFT_CENTER,
+                            truncated,
+                            font_normal.clone(),
+                            theme::TEXT,
+                        );
+                        p.line_segment(
+                            [
+                                Pos2::new(cell_rect.right(), rect.top()),
+                                Pos2::new(cell_rect.right(), rect.bottom()),
+                            ],
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+                        );
+                    }
+
+                    // Columns 1..=5: CPU, Memória, Disco, Rede, GPU (on the left right after Nome)
+                    let mem_pct = mem as f32 / total_mem * 100.0;
+                    let mem_text = match mem_display {
+                        MetricDisplay::Percentage => fmt_pct(mem_pct, "%"),
+                        MetricDisplay::Value => {
+                            let mb = mem as f32 / 1_048_576.0;
+                            if mb >= 0.1 {
+                                format!("{:.1} MB", mb).replace('.', ",")
+                            } else {
+                                format!("{:.0} KB", mem as f32 / 1024.0)
+                            }
+                        }
+                    };
+
+                    let disk_text = match disk_display {
+                        MetricDisplay::Percentage => {
+                            let pct = (disk / 20.0 * 100.0).clamp(0.0, 100.0);
+                            fmt_pct(pct, "%")
+                        }
+                        MetricDisplay::Value => {
+                            if disk >= 0.1 {
+                                format!("{:.1} MB/s", disk).replace('.', ",")
+                            } else {
+                                "0 MB/s".to_string()
+                            }
+                        }
+                    };
+
+                    let net_text = match net_display {
+                        MetricDisplay::Percentage => "0%".to_string(),
+                        MetricDisplay::Value => "0 Mbps".to_string(),
+                    };
+
+                    let gpu_text = match gpu_display {
+                        MetricDisplay::Percentage => fmt_pct(gpu, "%"),
+                        MetricDisplay::Value => {
+                            let mb = gpu_mem as f32 / 1_048_576.0;
+                            if mb >= 1.0 {
+                                format!("{:.1} MB", mb).replace('.', ",")
+                            } else if mb >= 0.1 {
+                                format!("{:.0} KB", gpu_mem as f32 / 1024.0)
+                            } else {
+                                "0 MB".to_string()
+                            }
+                        }
+                    };
+
+                    let vals: [(String, f32); 5] = [
+                        (fmt_pct(cpu, "%"), cpu / 50.0),
+                        (mem_text, mem_pct / 20.0),
+                        (disk_text, disk / 10.0),
+                        (net_text, 0.0),
+                        (gpu_text, gpu / 50.0),
+                    ];
+                    for (m, (text, heat)) in vals.iter().enumerate() {
+                        let col_idx = 1 + m;
+                        let cell = Rect::from_min_max(
+                            Pos2::new(x0 + xs[col_idx], rect.top()),
+                            Pos2::new(x0 + xs[col_idx + 1], rect.bottom()),
+                        );
+                        let col = if *heat > 0.03 {
+                            theme::lerp(theme::HEAT_BASE, theme::HEAT_MAX, *heat)
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        if col != Color32::TRANSPARENT {
+                            p.rect_filled(cell.shrink2(egui::vec2(2.0, 3.0)), 4.0, col);
+                        }
+                        let clip_cell = cell.shrink2(egui::vec2(3.0, 1.0));
+                        let p_cell = p.with_clip_rect(clip_cell);
+                        let max_val_w = (cell.width() - 12.0).max(10.0);
+                        let val_trunc = ellipsize(ui, text, &font_normal, max_val_w);
+                        p_cell.text(
+                            Pos2::new(cell.right() - 8.0, y),
+                            Align2::RIGHT_CENTER,
+                            val_trunc,
+                            font_normal.clone(),
+                            theme::TEXT,
+                        );
+                        p.line_segment(
+                            [Pos2::new(cell.right(), rect.top()), Pos2::new(cell.right(), rect.bottom())],
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+                        );
+                    }
+
+                    // Columns 6, 7, 8: PID, Nome do processo, Linha de comando
+                    let right_texts: [(usize, &str, Color32); 3] = [
+                        (6, &pid, theme::TEXT_DIM),
+                        (7, &exe, theme::TEXT),
+                        (8, &cmd, theme::TEXT_DIM),
+                    ];
+                    for &(col_idx, t, color) in &right_texts {
+                        let col_w = self.col_widths[col_idx];
+                        let max_text_w = (col_w - 18.0).max(10.0);
+                        let cell_rect = Rect::from_min_max(
+                            Pos2::new(x0 + xs[col_idx], rect.top()),
+                            Pos2::new(x0 + xs[col_idx + 1], rect.bottom()),
+                        );
+                        let truncated = ellipsize(ui, t, &font_normal, max_text_w);
+                        let p_cell = ui.painter().with_clip_rect(cell_rect);
+                        p_cell.text(
+                            Pos2::new(x0 + xs[col_idx] + 10.0, y),
+                            Align2::LEFT_CENTER,
+                            truncated,
+                            font_normal.clone(),
+                            color,
+                        );
+                        p.line_segment(
+                            [
+                                Pos2::new(cell_rect.right(), rect.top()),
+                                Pos2::new(cell_rect.right(), rect.bottom()),
+                            ],
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+                        );
+                    }
+
+                    // Column 9 (Optional): VirusTotal scanner result
+                    if vt.enabled {
+                        let col_idx = 9;
+                        let cell_rect = Rect::from_min_max(
+                            Pos2::new(x0 + xs[col_idx], rect.top()),
+                            Pos2::new(x0 + xs[col_idx + 1], rect.bottom()),
+                        );
+                        let (vt_text, vt_color) = match vt.get_result(&path) {
+                            None | Some(crate::virustotal::VtScanResult::Queued) => {
+                                ("Aguardando...".to_string(), theme::TEXT_DIM)
+                            }
+                            Some(crate::virustotal::VtScanResult::Scanning) => {
+                                ("Analisando...".to_string(), Color32::from_rgb(0xfc, 0xc4, 0x19))
+                            }
+                            Some(crate::virustotal::VtScanResult::Clean { positives, total, .. }) => (
+                                format!("{positives}/{total} Limpo"),
+                                Color32::from_rgb(0x58, 0xd6, 0x8d),
+                            ),
+                            Some(crate::virustotal::VtScanResult::Detected {
+                                positives,
+                                total,
+                                ..
+                            }) => {
+                                (format!("{positives}/{total} Ameaça"), Color32::from_rgb(0xff, 0x6b, 0x6b))
+                            }
+                            Some(crate::virustotal::VtScanResult::NotFound { .. }) => {
+                                ("Não listado".to_string(), theme::TEXT_DIM)
+                            }
+                            Some(crate::virustotal::VtScanResult::RateLimited) => {
+                                ("Aguardando cota...".to_string(), Color32::from_rgb(0xfc, 0xc4, 0x19))
+                            }
+                            Some(crate::virustotal::VtScanResult::Error(_)) => {
+                                ("Erro API".to_string(), Color32::from_rgb(0xff, 0x6b, 0x6b))
+                            }
+                        };
+                        let max_text_w = (self.col_widths[col_idx] - 18.0).max(10.0);
+                        let truncated = ellipsize(ui, &vt_text, &font_normal, max_text_w);
+                        let p_cell = ui.painter().with_clip_rect(cell_rect);
+                        p_cell.text(
+                            Pos2::new(x0 + xs[col_idx] + 10.0, y),
+                            Align2::LEFT_CENTER,
+                            truncated,
+                            font_normal.clone(),
+                            vt_color,
+                        );
+                        p.line_segment(
+                            [
+                                Pos2::new(cell_rect.right(), rect.top()),
+                                Pos2::new(cell_rect.right(), rect.bottom()),
+                            ],
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+                        );
+                    }
+
+                    if resp.clicked() {
+                        actions.push(Action::Select(sel_key.clone()));
+                        if expandable {
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                if pos.x < x0 + 30.0 {
+                                    actions.push(Action::Toggle(g_exe.clone()));
+                                }
+                            }
+                        }
+                    }
+                    if resp.double_clicked() && expandable {
+                        actions.push(Action::Toggle(g_exe.clone()));
+                    }
+                    let pids: Vec<u32> = match &sel_key {
+                        Sel::Pid(p) => vec![*p],
+                        Sel::Group(_) => all_pids,
+                    };
+                    resp.context_menu(|ui| {
+                        actions.push(Action::Select(sel_key.clone()));
+                        if expandable && ui.button("Expandir / recolher").clicked() {
+                            actions.push(Action::Toggle(g_exe.clone()));
+                            ui.close();
+                        }
+                        if ui.button("\u{E711}  Finalizar tarefa").clicked() {
+                            actions.push(Action::Kill(pids.clone()));
+                            ui.close();
+                        }
+                        if ui.button("\u{EC42}  Modo de eficiência").clicked() {
+                            actions.push(Action::Eco(pids.clone()));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if target_pid > 0 && ui.button("\u{EA37}  Ir para detalhes").clicked() {
+                            actions.push(Action::JumpDetails(target_pid));
+                            ui.close();
+                        }
+                        if !path.is_empty() && ui.button("\u{E8DA}  Abrir local do arquivo").clicked() {
+                            actions.push(Action::Open(path.clone()));
+                            ui.close();
+                        }
+                        if ui.button("\u{E721}  Pesquisar online").clicked() {
+                            actions.push(Action::SearchOnline(format!("{} {}", g_exe, label)));
+                            ui.close();
+                        }
+                        if target_pid > 0 && ui.button("\u{E946}  Propriedades").clicked() {
+                            actions.push(Action::Props(target_pid));
+                            ui.close();
+                        }
+                        ui.separator();
+                        resource_values_menu(
+                            ui,
+                            &mut mem_display,
+                            &mut disk_display,
+                            &mut net_display,
+                            &mut gpu_display,
+                        );
+                    });
+                }
+            });
+
+        self.mem_display = mem_display;
+        self.disk_display = disk_display;
+        self.net_display = net_display;
+        self.gpu_display = gpu_display;
+
+        for a in actions {
+            match a {
+                Action::Select(s) => self.sel = Some(s),
+                Action::Toggle(e) => {
+                    if !self.expanded.remove(&e) {
+                        self.expanded.insert(e);
+                    }
+                }
+                Action::Kill(pids) => {
+                    let (mut ok, mut err) = (0, None);
+                    for p in &pids {
+                        match native::kill(*p) {
+                            Ok(()) => ok += 1,
+                            Err(e) => err = Some(e),
+                        }
+                    }
+                    *toast = Some(match err {
+                        None => format!("{ok} processo(s) finalizado(s)."),
+                        Some(e) => format!("{ok} finalizado(s); falha: {e}"),
+                    });
+                }
+                Action::Eco(pids) => {
+                    let on = !pids.iter().all(|p| self.efficient.contains(p));
+                    let mut err = None;
+                    for p in &pids {
+                        match native::set_efficiency(*p, on) {
+                            Ok(()) => {
+                                if on {
+                                    self.efficient.insert(*p);
+                                } else {
+                                    self.efficient.remove(p);
+                                }
+                            }
+                            Err(e) => err = Some(e),
+                        }
+                    }
+                    *toast = Some(match err {
+                        None => format!("Modo de eficiência {}.", if on { "ativado" } else { "desativado" }),
+                        Some(e) => format!("Modo de eficiência: {e}"),
+                    });
+                }
+                Action::Open(p) => native::open_location(&p),
+                Action::Props(pid) => self.open_props_pid = Some(pid),
+                Action::SearchOnline(q) => native::search_online(&q),
+                Action::JumpDetails(pid) => self.jump_to_pid = Some(pid),
+            }
+        }
+        new_task
+    }
+}
+
+fn resource_values_menu(
+    ui: &mut egui::Ui,
+    mem: &mut MetricDisplay,
+    disk: &mut MetricDisplay,
+    net: &mut MetricDisplay,
+    gpu: &mut MetricDisplay,
+) {
+    ui.label(egui::RichText::new("Valores do recurso").strong());
+    ui.separator();
+    ui.menu_button("Memória", |ui| {
+        ui.radio_value(mem, MetricDisplay::Percentage, "Porcentagem");
+        ui.radio_value(mem, MetricDisplay::Value, "Valores");
+    });
+    ui.menu_button("Disco", |ui| {
+        ui.radio_value(disk, MetricDisplay::Percentage, "Porcentagem");
+        ui.radio_value(disk, MetricDisplay::Value, "Valores");
+    });
+    ui.menu_button("Rede", |ui| {
+        ui.radio_value(net, MetricDisplay::Percentage, "Porcentagem");
+        ui.radio_value(net, MetricDisplay::Value, "Valores");
+    });
+    ui.menu_button("GPU", |ui| {
+        ui.radio_value(gpu, MetricDisplay::Percentage, "Porcentagem");
+        ui.radio_value(gpu, MetricDisplay::Value, "Valores");
+    });
+}
+
+/// Fast single-pass truncation with ellipsis (`…`) if text exceeds `max_width`.
+pub fn ellipsize(ui: &egui::Ui, text: &str, font: &FontId, max_width: f32) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    // Fast heuristic: if string is short enough that even wide glyphs fit, skip layout
+    if (text.len() as f32) * (font.size * 0.62) <= max_width {
+        return text.to_string();
+    }
+    let painter = ui.painter();
+    let full_galley = painter.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE);
+    if full_galley.size().x <= max_width {
+        return text.to_string();
+    }
+
+    let ellipsis = "…";
+    let avail_w = max_width - font.size * 0.75;
+    if avail_w <= 0.0 {
+        return ellipsis.to_string();
+    }
+
+    // Use glyph positions from the already-computed galley when available
+    if let Some(row) = full_galley.rows.first() {
+        let mut take_chars = 0usize;
+        for g in &row.glyphs {
+            if g.pos.x + g.size().x <= avail_w {
+                take_chars += 1;
+            } else {
+                break;
+            }
+        }
+        let prefix: String = text.chars().take(take_chars).collect();
+        return format!("{}{}", prefix, ellipsis);
+    }
+
+    text.to_string()
+}
+
+fn fmt_pct(v: f32, unit: &str) -> String {
+    if v <= 0.04 {
+        format!("0{unit}")
+    } else if v < 10.0 {
+        format!("{:.1}{unit}", v).replace('.', ",")
+    } else {
+        format!("{:.0}{unit}", v)
+    }
+}

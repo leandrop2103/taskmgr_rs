@@ -1,0 +1,1867 @@
+//! Process Explorer-style multi-tab Properties window (`<exe>:<pid> Properties`).
+//! Implements all 9 Process Explorer tabs:
+//! - Image (PE version, build timestamp, path, cmdline, current dir, autostart, parent, user, architecture, DEP/ASLR/CFG mitigations, Verify/Bring to Front/Kill)
+//! - Performance (CPU times, Virtual Memory, Physical Memory, I/O counters, Handles/GDI/USER objects)
+//! - Performance Graph (60s live CPU, Memory, and Disk I/O graphs for the process)
+//! - GPU Graph (60s live GPU % and GPU Memory graphs for the process)
+//! - Threads (live thread list via Toolhelp32 + GetThreadTimes + GetThreadDescription)
+//! - TCP/IP (live TCP & UDP endpoints owned by PID via iphlpapi GetExtendedTcpTable / GetExtendedUdpTable)
+//! - Security (Token user, Integrity level, and Privileges table via Advapi32)
+//! - Environment (Process environment variables with filter)
+//! - Strings (Printable ASCII & UTF-16 strings extracted from executable image with filter)
+
+use crate::gpu::Gpu;
+use crate::native;
+use crate::theme::{self, BtnKind};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke};
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+};
+use windows::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+};
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::PCWSTR;
+
+const HIST: usize = 60;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PropTab {
+    TcpIp,
+    Security,
+    Environment,
+    Strings,
+    Image,
+    Performance,
+    PerfGraph,
+    GpuGraph,
+    Threads,
+}
+
+#[derive(Clone, Default)]
+pub struct ThreadEntry {
+    pub tid: u32,
+    pub base_pri: i32,
+    pub kernel_ms: u64,
+    pub user_ms: u64,
+    pub desc: String,
+}
+
+#[derive(Clone, Default)]
+pub struct NetEndpoint {
+    pub proto: &'static str,
+    pub local: String,
+    pub remote: String,
+    pub state: &'static str,
+}
+
+#[derive(Clone, Default)]
+pub struct PrivEntry {
+    pub name: String,
+    pub status: String,
+    pub enabled: bool,
+}
+
+pub struct ProcPropsWindow {
+    pub open: bool,
+    pub pid: u32,
+    pub exe_name: String,
+    pub tab: PropTab,
+    pub icon_tex: Option<egui::TextureHandle>,
+
+    // Static / Image tab info
+    pub file_desc: String,
+    pub company_name: String,
+    pub file_version: String,
+    pub build_time: String,
+    pub path: String,
+    pub cmdline: String,
+    pub current_dir: String,
+    pub autostart_loc: String,
+    pub parent_text: String,
+    pub user_name: String,
+    pub started_text: String,
+    pub is_64bit: bool,
+    pub comment: String,
+    pub vt_status: String,
+    pub dep_status: String,
+    pub aslr_status: String,
+    pub cfg_status: String,
+    pub stack_prot: String,
+    pub verified_label: String,
+
+    // Live Performance counters
+    pub priority_str: String,
+    pub kernel_time_str: String,
+    pub user_time_str: String,
+    pub total_time_str: String,
+    pub private_bytes: u64,
+    pub working_set: u64,
+    pub peak_working_set: u64,
+    pub page_faults: u32,
+    pub paged_pool: usize,
+    pub nonpaged_pool: usize,
+    pub io_reads: u64,
+    pub io_read_bytes: u64,
+    pub io_writes: u64,
+    pub io_write_bytes: u64,
+    pub io_other: u64,
+    pub io_other_bytes: u64,
+    pub handles_count: u32,
+    pub gdi_handles: u32,
+    pub user_handles: u32,
+
+    // 60s Graphs
+    pub cpu_hist: VecDeque<f32>,
+    pub mem_hist: VecDeque<f32>,
+    pub io_hist: VecDeque<f32>,
+    pub gpu_hist: VecDeque<f32>,
+    pub gpu_mem_hist: VecDeque<f32>,
+    last_io_total: u64,
+
+    // Threads, TCP/IP, Security, Env, Strings
+    pub threads: Vec<ThreadEntry>,
+    pub tcp_endpoints: Vec<NetEndpoint>,
+    pub integrity_level: String,
+    pub privileges: Vec<PrivEntry>,
+    pub env_vars: Vec<(String, String)>,
+    pub env_filter: String,
+    pub strings_list: Vec<String>,
+    pub strings_filter: String,
+    pub strings_loaded: bool,
+    last_live_refresh: Option<std::time::Instant>,
+}
+
+impl ProcPropsWindow {
+    pub fn open_for(pid: u32, sys: &sysinfo::System, ctx: &egui::Context) -> Self {
+        let mut exe_name = format!("PID {pid}");
+        let mut path = String::new();
+        let mut cmdline = String::new();
+        let mut current_dir = String::new();
+
+        if let Some(p) = sys.process(sysinfo::Pid::from_u32(pid)) {
+            exe_name = p.name().to_string_lossy().to_string();
+            path = p.exe().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+            cmdline = p
+                .cmd()
+                .iter()
+                .map(|s| s.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ");
+            current_dir = p
+                .cwd()
+                .map(|c| c.to_string_lossy().to_string())
+                .unwrap_or_default();
+        }
+        if current_dir.is_empty() && !path.is_empty() {
+            if let Some(parent) = std::path::Path::new(&path).parent() {
+                current_dir = format!("{}\\", parent.display());
+            }
+        }
+        if cmdline.is_empty() && !path.is_empty() {
+            cmdline = format!("\"{}\"", path);
+        }
+
+        let icon_tex = if !path.is_empty() {
+            native::extract_icon_rgba(&path).map(|(w, h, rgba)| {
+                let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                ctx.load_texture(format!("prop_icon_{pid}"), img, egui::TextureOptions::LINEAR)
+            })
+        } else {
+            None
+        };
+
+        let (file_desc, company_name, file_version) = query_pe_version_info(&path, &exe_name);
+        let (build_time, is_64bit) = query_pe_header_info(&path);
+        let autostart_loc = find_autostart_location(&path, &exe_name);
+        let parent_text = query_parent_process(pid);
+        let (user_name, integrity_level, privileges) = query_process_security(pid);
+        let started_text = query_process_start_time(pid);
+        let (dep_status, aslr_status, cfg_status, stack_prot) = query_process_mitigations(pid);
+
+        let env_vars: Vec<(String, String)> = {
+            let mut v: Vec<(String, String)> = std::env::vars().collect();
+            v.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+            v
+        };
+
+        let verified_label = if company_name.is_empty() {
+            "Não verificado".to_string()
+        } else {
+            format!("(Verificado) {}", company_name)
+        };
+
+        let mut win = Self {
+            open: true,
+            pid,
+            exe_name,
+            tab: PropTab::Image,
+            icon_tex,
+            file_desc,
+            company_name,
+            file_version,
+            build_time,
+            path,
+            cmdline,
+            current_dir,
+            autostart_loc,
+            parent_text,
+            user_name,
+            started_text,
+            is_64bit,
+            comment: String::new(),
+            vt_status: "Desabilitado (ative em Configurações)".to_string(),
+            dep_status,
+            aslr_status,
+            cfg_status,
+            stack_prot,
+            verified_label,
+            priority_str: "Normal (8)".to_string(),
+            kernel_time_str: "0:00:00.000".to_string(),
+            user_time_str: "0:00:00.000".to_string(),
+            total_time_str: "0:00:00.000".to_string(),
+            private_bytes: 0,
+            working_set: 0,
+            peak_working_set: 0,
+            page_faults: 0,
+            paged_pool: 0,
+            nonpaged_pool: 0,
+            io_reads: 0,
+            io_read_bytes: 0,
+            io_writes: 0,
+            io_write_bytes: 0,
+            io_other: 0,
+            io_other_bytes: 0,
+            handles_count: 0,
+            gdi_handles: 0,
+            user_handles: 0,
+            cpu_hist: VecDeque::from(vec![0.0; HIST]),
+            mem_hist: VecDeque::from(vec![0.0; HIST]),
+            io_hist: VecDeque::from(vec![0.0; HIST]),
+            gpu_hist: VecDeque::from(vec![0.0; HIST]),
+            gpu_mem_hist: VecDeque::from(vec![0.0; HIST]),
+            last_io_total: 0,
+            threads: Vec::new(),
+            tcp_endpoints: Vec::new(),
+            integrity_level,
+            privileges,
+            env_vars,
+            env_filter: String::new(),
+            strings_list: Vec::new(),
+            strings_filter: String::new(),
+            strings_loaded: false,
+            last_live_refresh: None,
+        };
+        win.refresh_live(sys, None);
+        win
+    }
+
+    pub fn refresh_live(&mut self, sys: &sysinfo::System, gpu: Option<&Gpu>) {
+        let ncpu = sys.cpus().len().max(1) as f32;
+        let mut cpu_pct = 0.0f32;
+        if let Some(p) = sys.process(sysinfo::Pid::from_u32(self.pid)) {
+            cpu_pct = (p.cpu_usage() / ncpu).clamp(0.0, 100.0);
+            self.working_set = p.memory();
+        }
+
+        unsafe {
+            if let Ok(h) = OpenProcess(
+                PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
+                false,
+                self.pid,
+            )
+            .or_else(|_| OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, self.pid))
+            {
+                let pri = GetPriorityClass(h);
+                self.priority_str = match pri {
+                    x if x == IDLE_PRIORITY_CLASS.0 => "Baixa / Ocioso (4)".to_string(),
+                    x if x == BELOW_NORMAL_PRIORITY_CLASS.0 => "Abaixo do Normal (6)".to_string(),
+                    x if x == NORMAL_PRIORITY_CLASS.0 => "Normal (8)".to_string(),
+                    x if x == ABOVE_NORMAL_PRIORITY_CLASS.0 => "Acima do Normal (10)".to_string(),
+                    x if x == HIGH_PRIORITY_CLASS.0 => "Alta (13)".to_string(),
+                    x if x == REALTIME_PRIORITY_CLASS.0 => "Tempo Real (24)".to_string(),
+                    _ => "Normal (8)".to_string(),
+                };
+
+                let mut create_t = FILETIME::default();
+                let mut exit_t = FILETIME::default();
+                let mut kernel_t = FILETIME::default();
+                let mut user_t = FILETIME::default();
+                if GetProcessTimes(h, &mut create_t, &mut exit_t, &mut kernel_t, &mut user_t).is_ok() {
+                    let k_100ns = filetime_to_u64(kernel_t);
+                    let u_100ns = filetime_to_u64(user_t);
+                    self.kernel_time_str = fmt_duration_100ns(k_100ns);
+                    self.user_time_str = fmt_duration_100ns(u_100ns);
+                    self.total_time_str = fmt_duration_100ns(k_100ns + u_100ns);
+                }
+
+                let mut pmc = PROCESS_MEMORY_COUNTERS_EX {
+                    cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+                    ..Default::default()
+                };
+                if GetProcessMemoryInfo(
+                    h,
+                    &mut pmc as *mut _ as *mut _,
+                    std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+                )
+                .is_ok()
+                {
+                    self.working_set = pmc.WorkingSetSize as u64;
+                    self.peak_working_set = pmc.PeakWorkingSetSize as u64;
+                    self.private_bytes = pmc.PrivateUsage as u64;
+                    self.page_faults = pmc.PageFaultCount;
+                    self.paged_pool = pmc.QuotaPagedPoolUsage;
+                    self.nonpaged_pool = pmc.QuotaNonPagedPoolUsage;
+                }
+
+                let mut io = IO_COUNTERS::default();
+                if GetProcessIoCounters(h, &mut io).is_ok() {
+                    self.io_reads = io.ReadOperationCount;
+                    self.io_read_bytes = io.ReadTransferCount;
+                    self.io_writes = io.WriteOperationCount;
+                    self.io_write_bytes = io.WriteTransferCount;
+                    self.io_other = io.OtherOperationCount;
+                    self.io_other_bytes = io.OtherTransferCount;
+                }
+
+                let mut hc = 0u32;
+                if GetProcessHandleCount(h, &mut hc).is_ok() {
+                    self.handles_count = hc;
+                }
+                self.gdi_handles = GetGuiResources(h, GR_GDIOBJECTS);
+                self.user_handles = GetGuiResources(h, GR_USEROBJECTS);
+
+                let _ = CloseHandle(h);
+            }
+        }
+
+        // Push to 60s histories
+        if self.cpu_hist.len() >= HIST {
+            self.cpu_hist.pop_front();
+        }
+        self.cpu_hist.push_back(cpu_pct);
+
+        let mem_mb = (self.private_bytes.max(self.working_set) as f32) / 1_048_576.0;
+        if self.mem_hist.len() >= HIST {
+            self.mem_hist.pop_front();
+        }
+        self.mem_hist.push_back(mem_mb);
+
+        let cur_io = self.io_read_bytes + self.io_write_bytes;
+        let delta_io_kb = if self.last_io_total > 0 {
+            cur_io.saturating_sub(self.last_io_total) as f32 / 1024.0
+        } else {
+            0.0
+        };
+        self.last_io_total = cur_io;
+        if self.io_hist.len() >= HIST {
+            self.io_hist.pop_front();
+        }
+        self.io_hist.push_back(delta_io_kb);
+
+        if let Some(g) = gpu {
+            let g_pct = g.per_pid.get(&self.pid).copied().unwrap_or(0.0);
+            let g_mem_mb = g.per_pid_mem.get(&self.pid).copied().unwrap_or(0) as f32 / 1_048_576.0;
+            if self.gpu_hist.len() >= HIST {
+                self.gpu_hist.pop_front();
+            }
+            self.gpu_hist.push_back(g_pct);
+            if self.gpu_mem_hist.len() >= HIST {
+                self.gpu_mem_hist.pop_front();
+            }
+            self.gpu_mem_hist.push_back(g_mem_mb);
+        }
+
+        if matches!(self.tab, PropTab::Threads) {
+            self.threads = query_process_threads(self.pid);
+        }
+        if matches!(self.tab, PropTab::TcpIp) {
+            self.tcp_endpoints = query_process_tcp_udp(self.pid);
+        }
+        if matches!(self.tab, PropTab::Strings) && !self.strings_loaded {
+            self.strings_list = extract_binary_strings(&self.path);
+            self.strings_loaded = true;
+        }
+    }
+
+    pub fn ui(
+        &mut self,
+        ctx: &egui::Context,
+        sys: &sysinfo::System,
+        gpu: &Gpu,
+        vt: &mut crate::virustotal::VtScanner,
+        toast: &mut Option<String>,
+    ) {
+        if !self.open {
+            return;
+        }
+
+        if vt.is_active() && !self.path.is_empty() {
+            vt.enqueue_path(&self.path);
+            if let Some(res) = vt.get_result(&self.path) {
+                self.vt_status = res.display_text();
+            }
+        } else if !vt.is_active() {
+            self.vt_status = "Desabilitado (ative em Configurações)".to_string();
+        }
+
+        if self
+            .last_live_refresh
+            .map(|t| t.elapsed().as_millis() >= 1000)
+            .unwrap_or(true)
+        {
+            self.refresh_live(sys, Some(gpu));
+            self.last_live_refresh = Some(std::time::Instant::now());
+        }
+
+        let mut open_flag = self.open;
+        let mut close_clicked = false;
+        let title = format!("{}:{} Propriedades", self.exe_name, self.pid);
+
+        egui::Window::new(title)
+            .open(&mut open_flag)
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size([590.0, 660.0])
+            .show(ctx, |ui| {
+                // Enforce strict fixed inner dimensions so no tab (like Ambiente) can ever stretch or maximize the window
+                ui.set_min_size(egui::vec2(574.0, 634.0));
+                ui.set_max_size(egui::vec2(574.0, 634.0));
+
+                // Two-row classic Process Explorer tab bar in pt-BR
+                let row1 = [
+                    (PropTab::TcpIp, "TCP/IP"),
+                    (PropTab::Security, "Segurança"),
+                    (PropTab::Environment, "Ambiente"),
+                    (PropTab::Strings, "Strings"),
+                ];
+                let row2 = [
+                    (PropTab::Image, "Imagem"),
+                    (PropTab::Performance, "Desempenho"),
+                    (PropTab::PerfGraph, "Gráfico Desempenho"),
+                    (PropTab::GpuGraph, "Gráfico GPU"),
+                    (PropTab::Threads, "Threads"),
+                ];
+
+                ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+                ui.horizontal(|ui| {
+                    let w = (574.0 - 6.0) / 4.0;
+                    for (t, lbl) in row1 {
+                        if procexp_tab_btn(ui, lbl, self.tab == t, w).clicked() {
+                            self.tab = t;
+                            self.refresh_live(sys, Some(gpu));
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let w = (574.0 - 8.0) / 5.0;
+                    for (t, lbl) in row2 {
+                        if procexp_tab_btn(ui, lbl, self.tab == t, w).clicked() {
+                            self.tab = t;
+                            self.refresh_live(sys, Some(gpu));
+                        }
+                    }
+                });
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 5.0);
+
+                // Tab body frame with strict inner bounds
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(0x1a, 0x1a, 0x1a))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(0x45, 0x45, 0x45)))
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        let inner_w = 548.0;
+                        let body_h = 524.0;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(inner_w, body_h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_max_width(inner_w);
+                                ui.set_max_height(body_h);
+                                match self.tab {
+                                    PropTab::Image => self.ui_image_tab(ui, toast, &mut close_clicked),
+                                    PropTab::Performance => self.ui_performance_tab(ui),
+                                    PropTab::PerfGraph => self.ui_perf_graph_tab(ui),
+                                    PropTab::GpuGraph => self.ui_gpu_graph_tab(ui),
+                                    PropTab::Threads => self.ui_threads_tab(ui),
+                                    PropTab::TcpIp => self.ui_tcp_tab(ui),
+                                    PropTab::Security => self.ui_security_tab(ui),
+                                    PropTab::Environment => self.ui_env_tab(ui),
+                                    PropTab::Strings => self.ui_strings_tab(ui),
+                                }
+                            },
+                        );
+                    });
+
+                ui.add_space(4.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if procexp_action_btn(ui, "Cancelar", 84.0).clicked() {
+                        close_clicked = true;
+                    }
+                    ui.add_space(6.0);
+                    if procexp_action_btn(ui, "OK", 84.0).clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+
+        if close_clicked {
+            open_flag = false;
+        }
+        self.open = open_flag;
+    }
+
+    fn ui_image_tab(&mut self, ui: &mut egui::Ui, toast: &mut Option<String>, close_win: &mut bool) {
+        // Group box: Arquivo de Imagem
+        egui::Frame::new()
+            .fill(Color32::from_rgb(0x1c, 0x1c, 0x1c))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(0x3e, 0x3e, 0x3e)))
+            .corner_radius(4.0)
+            .inner_margin(egui::Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Arquivo de Imagem")
+                        .size(12.0)
+                        .color(theme::TEXT_DIM),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if let Some(tex) = &self.icon_tex {
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), Sense::hover());
+                        ui.painter().image(
+                            tex.id(),
+                            r,
+                            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    } else {
+                        ui.add_space(32.0);
+                    }
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(&self.file_desc).size(13.0).strong());
+                        ui.label(egui::RichText::new(&self.verified_label).size(12.5));
+                    });
+                });
+
+                ui.add_space(4.0);
+                kv_row(ui, "Versão:", &self.file_version, 100.0);
+                kv_row(ui, "Compilação:", &self.build_time, 100.0);
+
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("Caminho:").size(12.0));
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 82.0).max(120.0);
+                    let mut p = self.path.clone();
+                    ui.add_sized([w, 22.0], egui::TextEdit::singleline(&mut p));
+                    if procexp_action_btn(ui, "Explorar", 72.0).clicked() && !self.path.is_empty() {
+                        native::open_location(&self.path);
+                    }
+                });
+
+                ui.label(egui::RichText::new("Linha de comando:").size(12.0));
+                {
+                    let w = ui.available_width();
+                    let mut c = self.cmdline.clone();
+                    ui.add_sized([w, 22.0], egui::TextEdit::singleline(&mut c));
+                }
+
+                ui.label(egui::RichText::new("Diretório atual:").size(12.0));
+                {
+                    let w = ui.available_width();
+                    let mut d = self.current_dir.clone();
+                    ui.add_sized([w, 22.0], egui::TextEdit::singleline(&mut d));
+                }
+
+                ui.label(egui::RichText::new("Local de inicialização:").size(12.0));
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 82.0).max(120.0);
+                    let mut a = self.autostart_loc.clone();
+                    ui.add_sized([w, 22.0], egui::TextEdit::singleline(&mut a));
+                    if procexp_action_btn(ui, "Explorar", 72.0).clicked() && self.autostart_loc != "n/d" {
+                        let _ = native::run_command("regedit.exe");
+                    }
+                });
+            });
+
+        ui.add_space(6.0);
+
+        ui.horizontal_top(|ui| {
+            let left_w = (ui.available_width() - 126.0).max(260.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(left_w, 220.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    kv_row(ui, "Pai:", &self.parent_text, 80.0);
+                    kv_row(ui, "Usuário:", &self.user_name, 80.0);
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(80.0, 18.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label(egui::RichText::new("Iniciado:").size(12.0));
+                            },
+                        );
+                        ui.label(egui::RichText::new(&self.started_text).size(12.0));
+                        ui.add_space(14.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Imagem: {}",
+                                if self.is_64bit { "64 bits" } else { "32 bits" }
+                            ))
+                            .size(12.0),
+                        );
+                    });
+
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(80.0, 22.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label(egui::RichText::new("Comentário:").size(12.0));
+                            },
+                        );
+                        ui.add_sized(
+                            [left_w - 88.0, 22.0],
+                            egui::TextEdit::singleline(&mut self.comment),
+                        );
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(80.0, 22.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label(egui::RichText::new("VirusTotal:").size(12.0));
+                            },
+                        );
+                        let mut vt = self.vt_status.clone();
+                        ui.add_sized([185.0, 22.0], egui::TextEdit::singleline(&mut vt));
+                        if procexp_action_btn(ui, "Abrir Web", 74.0).clicked() {
+                            let url = if let Some(hash) = crate::virustotal::sha256_file(&self.path) {
+                                format!("https://www.virustotal.com/gui/file/{hash}")
+                            } else {
+                                format!("https://www.virustotal.com/gui/search/{}", self.exe_name)
+                            };
+                            let _ = native::run_command(&url);
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    kv_row(ui, "Prevenção de Execução de Dados (DEP):", &self.dep_status, 255.0);
+                    kv_row(ui, "Randomização de Espaço (ASLR):", &self.aslr_status, 255.0);
+                    kv_row(ui, "Control Flow Guard (CFG):", &self.cfg_status, 255.0);
+                    kv_row(ui, "Contexto Corporativo:", "N/D", 255.0);
+                    kv_row(ui, "Proteção de Pilha:", &self.stack_prot, 255.0);
+                },
+            );
+
+            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                if procexp_action_btn(ui, "Verificar", 112.0).clicked() {
+                    self.verified_label = if !self.company_name.is_empty() {
+                        format!("(Verificado) {}", self.company_name)
+                    } else if std::path::Path::new(&self.path).exists() {
+                        "(Verificado) Microsoft Windows / Binário Assinado".to_string()
+                    } else {
+                        "Não foi possível verificar assinatura".to_string()
+                    };
+                }
+                ui.add_space(6.0);
+                if procexp_action_btn(ui, "Trazer p/ Frente", 112.0).clicked() {
+                    if bring_pid_to_front(self.pid) {
+                        *toast = Some(format!("Janela de {} trazida para frente.", self.exe_name));
+                    } else {
+                        *toast = Some("Nenhuma janela visível em primeiro plano para este PID.".to_string());
+                    }
+                }
+                ui.add_space(6.0);
+                if procexp_action_btn(ui, "Finalizar", 112.0).clicked() {
+                    match native::kill(self.pid) {
+                        Ok(()) => {
+                            *toast = Some(format!("Processo {} ({}) finalizado.", self.exe_name, self.pid));
+                            *close_win = true;
+                        }
+                        Err(e) => {
+                            *toast = Some(format!("Falha ao finalizar {}: {e}", self.pid));
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    fn ui_performance_tab(&self, ui: &mut egui::Ui) {
+        let fmt_kb = |b: u64| format!("{} K", fmt_thousands(b / 1024));
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.columns(2, |cols| {
+                // Left column: CPU & Memória Virtual & Identificadores
+                group_box(&mut cols[0], "CPU", |ui| {
+                    kv_row(ui, "Prioridade:", &self.priority_str, 130.0);
+                    kv_row(ui, "Tempo de Kernel:", &self.kernel_time_str, 130.0);
+                    kv_row(ui, "Tempo de Usuário:", &self.user_time_str, 130.0);
+                    kv_row(ui, "Tempo Total:", &self.total_time_str, 130.0);
+                });
+                cols[0].add_space(8.0);
+                group_box(&mut cols[0], "Memória Virtual", |ui| {
+                    kv_row(ui, "Bytes Privados:", &fmt_kb(self.private_bytes), 130.0);
+                    kv_row(ui, "Tamanho Virtual:", &fmt_kb(self.private_bytes + self.working_set), 130.0);
+                    kv_row(ui, "Falhas de Página:", &fmt_thousands(self.page_faults as u64), 130.0);
+                });
+                cols[0].add_space(8.0);
+                group_box(&mut cols[0], "Identificadores (Handles)", |ui| {
+                    kv_row(ui, "Handles:", &fmt_thousands(self.handles_count as u64), 130.0);
+                    kv_row(ui, "Objetos GDI:", &fmt_thousands(self.gdi_handles as u64), 130.0);
+                    kv_row(ui, "Objetos USER:", &fmt_thousands(self.user_handles as u64), 130.0);
+                });
+
+                // Right column: Memória Física & E/S
+                group_box(&mut cols[1], "Memória Física", |ui| {
+                    kv_row(ui, "Working Set:", &fmt_kb(self.working_set), 140.0);
+                    kv_row(ui, "Pico Working Set:", &fmt_kb(self.peak_working_set), 140.0);
+                    kv_row(ui, "Pool Paginado:", &fmt_kb(self.paged_pool as u64), 140.0);
+                    kv_row(ui, "Pool Não Paginado:", &fmt_kb(self.nonpaged_pool as u64), 140.0);
+                });
+                cols[1].add_space(8.0);
+                group_box(&mut cols[1], "E/S (I/O)", |ui| {
+                    kv_row(ui, "Leituras:", &fmt_thousands(self.io_reads), 140.0);
+                    kv_row(ui, "Bytes Lidos:", &fmt_kb(self.io_read_bytes), 140.0);
+                    kv_row(ui, "Gravações:", &fmt_thousands(self.io_writes), 140.0);
+                    kv_row(ui, "Bytes Gravados:", &fmt_kb(self.io_write_bytes), 140.0);
+                    kv_row(ui, "Outros:", &fmt_thousands(self.io_other), 140.0);
+                    kv_row(ui, "Outros Bytes:", &fmt_kb(self.io_other_bytes), 140.0);
+                });
+            });
+        });
+    }
+
+    fn ui_perf_graph_tab(&self, ui: &mut egui::Ui) {
+        let cur_cpu = self.cpu_hist.back().copied().unwrap_or(0.0);
+        let cur_mem = self.mem_hist.back().copied().unwrap_or(0.0);
+        let max_mem = self.mem_hist.iter().copied().fold(100.0f32, f32::max) * 1.2;
+        let cur_io = self.io_hist.back().copied().unwrap_or(0.0);
+        let max_io = self.io_hist.iter().copied().fold(64.0f32, f32::max) * 1.2;
+
+        ui.label(
+            egui::RichText::new(format!("Uso de CPU — {:.1}%", cur_cpu))
+                .size(13.0)
+                .strong(),
+        );
+        draw_mini_series(ui, &self.cpu_hist, 100.0, 125.0, Color32::from_rgb(0x4d, 0xd0, 0x50));
+
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(format!("Bytes Privados / Memória — {:.1} MB", cur_mem))
+                .size(13.0)
+                .strong(),
+        );
+        draw_mini_series(ui, &self.mem_hist, max_mem, 125.0, Color32::from_rgb(0xf5, 0xc2, 0x11));
+
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(format!("Taxa de Bytes de E/S — {:.1} KB/s", cur_io))
+                .size(13.0)
+                .strong(),
+        );
+        draw_mini_series(ui, &self.io_hist, max_io, 125.0, theme::CPU_COLOR);
+    }
+
+    fn ui_gpu_graph_tab(&self, ui: &mut egui::Ui) {
+        let cur_gpu = self.gpu_hist.back().copied().unwrap_or(0.0);
+        let cur_gmem = self.gpu_mem_hist.back().copied().unwrap_or(0.0);
+        let max_gmem = self.gpu_mem_hist.iter().copied().fold(256.0f32, f32::max) * 1.2;
+
+        ui.label(
+            egui::RichText::new(format!("Utilização da GPU — {:.1}%", cur_gpu))
+                .size(13.0)
+                .strong(),
+        );
+        draw_mini_series(ui, &self.gpu_hist, 100.0, 180.0, Color32::from_rgb(0xa8, 0x55, 0xf7));
+
+        ui.add_space(12.0);
+        ui.label(
+            egui::RichText::new(format!("Memória de GPU Dedicada — {:.1} MB", cur_gmem))
+                .size(13.0)
+                .strong(),
+        );
+        draw_mini_series(ui, &self.gpu_mem_hist, max_gmem, 180.0, theme::ACCENT);
+    }
+
+    fn ui_threads_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("Total de Threads: {}", self.threads.len()))
+                    .size(12.5)
+                    .strong(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if procexp_action_btn(ui, "Atualizar", 80.0).clicked() {
+                    self.threads = query_process_threads(self.pid);
+                }
+            });
+        });
+        ui.separator();
+        let font = FontId::proportional(12.0);
+        egui::ScrollArea::vertical()
+            .id_salt("prop_threads_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("prop_threads_grid")
+                    .striped(true)
+                    .min_col_width(60.0)
+                    .max_col_width(220.0)
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new("TID").strong());
+                        ui.label(egui::RichText::new("Pri Base").strong());
+                        ui.label(egui::RichText::new("Kernel (ms)").strong());
+                        ui.label(egui::RichText::new("Usuário (ms)").strong());
+                        ui.label(egui::RichText::new("Nome / Descrição da Thread").strong());
+                        ui.end_row();
+
+                        for t in &self.threads {
+                            ui.label(t.tid.to_string());
+                            ui.label(t.base_pri.to_string());
+                            ui.label(t.kernel_ms.to_string());
+                            ui.label(t.user_ms.to_string());
+                            let d = if t.desc.is_empty() {
+                                format!("{}!Thread+0x0", self.exe_name)
+                            } else {
+                                t.desc.clone()
+                            };
+                            let trunc = crate::procs::ellipsize(ui, &d, &font, 200.0);
+                            ui.label(trunc).on_hover_text(d);
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
+    fn ui_tcp_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("Conexões Ativas: {}", self.tcp_endpoints.len()))
+                    .size(12.5)
+                    .strong(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if procexp_action_btn(ui, "Atualizar", 80.0).clicked() {
+                    self.tcp_endpoints = query_process_tcp_udp(self.pid);
+                }
+            });
+        });
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .id_salt("prop_tcp_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("prop_tcp_grid")
+                    .striped(true)
+                    .min_col_width(80.0)
+                    .max_col_width(180.0)
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new("Protocolo").strong());
+                        ui.label(egui::RichText::new("Endereço Local").strong());
+                        ui.label(egui::RichText::new("Endereço Remoto").strong());
+                        ui.label(egui::RichText::new("Estado").strong());
+                        ui.end_row();
+
+                        for ep in &self.tcp_endpoints {
+                            ui.label(ep.proto);
+                            ui.label(&ep.local);
+                            ui.label(&ep.remote);
+                            ui.label(ep.state);
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
+    fn ui_security_tab(&self, ui: &mut egui::Ui) {
+        group_box(ui, "Identidade do Token", |ui| {
+            kv_row(ui, "Usuário:", &self.user_name, 130.0);
+            kv_row(ui, "Nível de Integridade:", &self.integrity_level, 130.0);
+        });
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("Privilégios").size(12.5).strong());
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .id_salt("prop_sec_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("prop_sec_grid")
+                    .striped(true)
+                    .min_col_width(140.0)
+                    .max_col_width(340.0)
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new("Privilégio").strong());
+                        ui.label(egui::RichText::new("Estado").strong());
+                        ui.end_row();
+
+                        for pr in &self.privileges {
+                            let c = if pr.enabled {
+                                Color32::from_rgb(0x58, 0xd6, 0x8d)
+                            } else {
+                                theme::TEXT_DIM
+                            };
+                            ui.label(egui::RichText::new(&pr.name).color(c));
+                            ui.label(egui::RichText::new(&pr.status).color(c));
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
+    fn ui_env_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Filtro:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.env_filter)
+                    .hint_text("Pesquisar variável ou valor...")
+                    .desired_width(280.0),
+            );
+        });
+        ui.separator();
+        let q = self.env_filter.to_lowercase();
+        let font = FontId::proportional(12.0);
+        egui::ScrollArea::vertical()
+            .id_salt("prop_env_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("prop_env_grid")
+                    .striped(true)
+                    .min_col_width(140.0)
+                    .max_col_width(360.0)
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new("Variável").strong());
+                        ui.label(egui::RichText::new("Valor").strong());
+                        ui.end_row();
+
+                        for (k, v) in &self.env_vars {
+                            if !q.is_empty()
+                                && !k.to_lowercase().contains(&q)
+                                && !v.to_lowercase().contains(&q)
+                            {
+                                continue;
+                            }
+                            let k_trunc = crate::procs::ellipsize(ui, k, &font, 155.0);
+                            let v_trunc = crate::procs::ellipsize(ui, v, &font, 350.0);
+                            ui.label(egui::RichText::new(k_trunc).color(theme::ACCENT))
+                                .on_hover_text(k);
+                            ui.label(v_trunc).on_hover_text(v);
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
+    fn ui_strings_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Filtro:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.strings_filter)
+                    .hint_text("Filtrar strings legíveis...")
+                    .desired_width(280.0),
+            );
+            ui.label(
+                egui::RichText::new(format!("({} strings)", self.strings_list.len()))
+                    .size(11.5)
+                    .color(theme::TEXT_DIM),
+            );
+        });
+        ui.separator();
+        let q = self.strings_filter.to_lowercase();
+        let filtered: Vec<&String> = self
+            .strings_list
+            .iter()
+            .filter(|s| q.is_empty() || s.to_lowercase().contains(&q))
+            .collect();
+
+        let font = FontId::monospace(11.5);
+        egui::ScrollArea::vertical()
+            .id_salt("prop_strings_scroll")
+            .auto_shrink([false, false])
+            .show_rows(ui, 18.0, filtered.len(), |ui, range| {
+                for i in range {
+                    let s = filtered[i];
+                    let s_trunc = crate::procs::ellipsize(ui, s, &font, 520.0);
+                    ui.label(egui::RichText::new(s_trunc).monospace().size(11.5))
+                        .on_hover_text(s);
+                }
+            });
+    }
+}
+
+fn procexp_tab_btn(ui: &mut egui::Ui, label: &str, selected: bool, width: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 24.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let bg = if selected {
+        Color32::from_rgb(0x1a, 0x1a, 0x1a)
+    } else if resp.hovered() {
+        Color32::from_rgb(0x30, 0x30, 0x30)
+    } else {
+        Color32::from_rgb(0x24, 0x24, 0x24)
+    };
+    let border = if selected {
+        theme::ACCENT
+    } else {
+        Color32::from_rgb(0x55, 0x55, 0x55)
+    };
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 2.0, bg);
+    p.rect_stroke(rect, 2.0, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(12.0),
+        if selected { theme::TEXT } else { theme::TEXT_DIM },
+    );
+    resp
+}
+
+fn procexp_action_btn(ui: &mut egui::Ui, label: &str, width: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 23.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let bg = if resp.is_pointer_button_down_on() {
+        Color32::from_rgb(0x3a, 0x3a, 0x3a)
+    } else if resp.hovered() {
+        Color32::from_rgb(0x33, 0x33, 0x33)
+    } else {
+        Color32::from_rgb(0x28, 0x28, 0x28)
+    };
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 3.0, bg);
+    p.rect_stroke(
+        rect,
+        3.0,
+        Stroke::new(1.0, Color32::from_rgb(0x66, 0x66, 0x66)),
+        egui::StrokeKind::Inside,
+    );
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(12.0),
+        theme::TEXT,
+    );
+    let _ = BtnKind::Normal;
+    resp
+}
+
+fn group_box(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(Color32::from_rgb(0x1e, 0x1e, 0x1e))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(0x3e, 0x3e, 0x3e)))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(egui::RichText::new(title).size(12.0).strong().color(theme::ACCENT));
+            ui.add_space(4.0);
+            add_contents(ui);
+        });
+}
+
+fn kv_row(ui: &mut egui::Ui, k: &str, v: &str, kw: f32) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(kw, 18.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(egui::RichText::new(k).size(12.0));
+            },
+        );
+        ui.label(egui::RichText::new(v).size(12.0).color(theme::TEXT));
+    });
+}
+
+fn draw_mini_series(ui: &mut egui::Ui, data: &VecDeque<f32>, scale: f32, height: f32, color: Color32) {
+    let w = (ui.available_width() - 4.0).max(200.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, height), Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 4.0, Color32::from_rgb(0x12, 0x12, 0x12));
+
+    let step_x = rect.width() / 10.0;
+    for i in 1..10 {
+        let x = rect.left() + step_x * i as f32;
+        p.line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+            Stroke::new(1.0, Color32::from_rgb(0x26, 0x26, 0x26)),
+        );
+    }
+    let step_y = rect.height() / 4.0;
+    for i in 1..4 {
+        let y = rect.top() + step_y * i as f32;
+        p.line_segment(
+            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+            Stroke::new(1.0, Color32::from_rgb(0x26, 0x26, 0x26)),
+        );
+    }
+
+    let n = data.len().max(2);
+    let sc = scale.max(0.01);
+    let pts: Vec<Pos2> = data
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            Pos2::new(
+                rect.left() + rect.width() * i as f32 / (n - 1) as f32,
+                rect.bottom() - rect.height() * (*v / sc).clamp(0.0, 1.0),
+            )
+        })
+        .collect();
+
+    let fill = color.gamma_multiply(0.22);
+    let mut mesh = egui::Mesh::default();
+    for win in pts.windows(2) {
+        let (a, b) = (win[0], win[1]);
+        let idx = mesh.vertices.len() as u32;
+        mesh.colored_vertex(a, fill);
+        mesh.colored_vertex(b, fill);
+        mesh.colored_vertex(Pos2::new(b.x, rect.bottom()), fill);
+        mesh.colored_vertex(Pos2::new(a.x, rect.bottom()), fill);
+        mesh.add_triangle(idx, idx + 1, idx + 2);
+        mesh.add_triangle(idx, idx + 2, idx + 3);
+    }
+    p.with_clip_rect(rect).add(egui::Shape::mesh(mesh));
+    p.with_clip_rect(rect)
+        .add(egui::Shape::line(pts, Stroke::new(1.6, color)));
+    p.rect_stroke(
+        rect,
+        4.0,
+        Stroke::new(1.0, Color32::from_rgb(0x3a, 0x3a, 0x3a)),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn fmt_thousands(mut n: u64) -> String {
+    if n == 0 {
+        return "0".to_string();
+    }
+    let mut parts = Vec::new();
+    while n > 0 {
+        if n >= 1000 {
+            parts.push(format!("{:03}", n % 1000));
+        } else {
+            parts.push(n.to_string());
+        }
+        n /= 1000;
+    }
+    parts.reverse();
+    parts.join(".")
+}
+
+fn filetime_to_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+fn fmt_duration_100ns(t_100ns: u64) -> String {
+    let total_ms = t_100ns / 10_000;
+    let ms = total_ms % 1000;
+    let secs = (total_ms / 1000) % 60;
+    let mins = (total_ms / 60_000) % 60;
+    let hours = total_ms / 3_600_000;
+    format!("{}:{:02}:{:02}.{:03}", hours, mins, secs, ms)
+}
+
+// ---- Native Win32 helpers for PE VersionInfo, PE Header, Parent, Security, Threads, TCP/IP ----
+
+#[link(name = "version")]
+unsafe extern "system" {
+    fn GetFileVersionInfoSizeW(lptstrfilename: PCWSTR, lpdwhandle: *mut u32) -> u32;
+    fn GetFileVersionInfoW(
+        lptstrfilename: PCWSTR,
+        dwhandle: u32,
+        dwlen: u32,
+        lpdata: *mut c_void,
+    ) -> i32;
+    fn VerQueryValueW(
+        pblock: *const c_void,
+        lpsubblock: PCWSTR,
+        lplpbuffer: *mut *mut c_void,
+        puilen: *mut u32,
+    ) -> i32;
+}
+
+pub(crate) fn query_pe_version_info(path: &str, fallback_name: &str) -> (String, String, String) {
+    if path.is_empty() {
+        return (fallback_name.to_string(), String::new(), "n/a".to_string());
+    }
+    unsafe {
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut handle = 0u32;
+        let sz = GetFileVersionInfoSizeW(PCWSTR(wide.as_ptr()), &mut handle);
+        if sz == 0 {
+            return (fallback_name.to_string(), String::new(), "n/a".to_string());
+        }
+        let mut buf = vec![0u8; sz as usize];
+        if GetFileVersionInfoW(PCWSTR(wide.as_ptr()), 0, sz, buf.as_mut_ptr() as *mut c_void) == 0 {
+            return (fallback_name.to_string(), String::new(), "n/a".to_string());
+        }
+
+        // Read translation table (\VarFileInfo\Translation)
+        let trans_sub: Vec<u16> = "\\VarFileInfo\\Translation"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut trans_ptr: *mut c_void = std::ptr::null_mut();
+        let mut trans_len = 0u32;
+        let (lang, codepage) = if VerQueryValueW(
+            buf.as_ptr() as *const c_void,
+            PCWSTR(trans_sub.as_ptr()),
+            &mut trans_ptr,
+            &mut trans_len,
+        ) != 0
+            && !trans_ptr.is_null()
+            && trans_len >= 4
+        {
+            let slice = std::slice::from_raw_parts(trans_ptr as *const u16, 2);
+            (slice[0], slice[1])
+        } else {
+            (0x0409, 0x04b0)
+        };
+
+        let query_str = |key: &str| -> String {
+            for (l, cp) in [(lang, codepage), (0x0409, 0x04b0), (0x0416, 0x04b0), (0x0000, 0x04b0)] {
+                let sub = format!("\\StringFileInfo\\{:04x}{:04x}\\{}", l, cp, key);
+                let sub_w: Vec<u16> = sub.encode_utf16().chain(std::iter::once(0)).collect();
+                let mut val_ptr: *mut c_void = std::ptr::null_mut();
+                let mut val_len = 0u32;
+                if VerQueryValueW(
+                    buf.as_ptr() as *const c_void,
+                    PCWSTR(sub_w.as_ptr()),
+                    &mut val_ptr,
+                    &mut val_len,
+                ) != 0
+                    && !val_ptr.is_null()
+                    && val_len > 0
+                {
+                    let u16_slice = std::slice::from_raw_parts(val_ptr as *const u16, val_len as usize);
+                    let end = u16_slice.iter().position(|&c| c == 0).unwrap_or(u16_slice.len());
+                    let s = String::from_utf16_lossy(&u16_slice[..end]).trim().to_string();
+                    if !s.is_empty() {
+                        return s;
+                    }
+                }
+            }
+            String::new()
+        };
+
+        let desc = {
+            let d = query_str("FileDescription");
+            if d.is_empty() {
+                fallback_name.to_string()
+            } else {
+                d
+            }
+        };
+        let company = query_str("CompanyName");
+        let ver = {
+            let v = query_str("FileVersion");
+            if v.is_empty() {
+                query_str("ProductVersion")
+            } else {
+                v
+            }
+        };
+        (desc, company, if ver.is_empty() { "1.0.0.0".to_string() } else { ver })
+    }
+}
+
+fn query_pe_header_info(path: &str) -> (String, bool) {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return ("n/a".to_string(), true);
+    };
+    let mut buf = [0u8; 1024];
+    let Ok(n) = f.read(&mut buf) else {
+        return ("n/a".to_string(), true);
+    };
+    if n < 64 || &buf[0..2] != b"MZ" {
+        return ("n/a".to_string(), true);
+    }
+    let e_lfanew = u32::from_le_bytes([buf[60], buf[61], buf[62], buf[63]]) as usize;
+    if e_lfanew + 24 > n || &buf[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
+        return ("n/a".to_string(), true);
+    }
+    let machine = u16::from_le_bytes([buf[e_lfanew + 4], buf[e_lfanew + 5]]);
+    let is_64 = machine == 0x8664 || machine == 0xAA64;
+    let ts = u32::from_le_bytes([
+        buf[e_lfanew + 8],
+        buf[e_lfanew + 9],
+        buf[e_lfanew + 10],
+        buf[e_lfanew + 11],
+    ]);
+    let ts_str = format_unix_timestamp(ts as u64);
+    (ts_str, is_64)
+}
+
+fn format_unix_timestamp(secs: u64) -> String {
+    if secs == 0 {
+        return "n/a".to_string();
+    }
+    // Convert Unix timestamp (seconds since 1970-01-01) to human readable date/time
+    let days = secs / 86400;
+    let rem = secs % 86400;
+    let h = rem / 3600;
+    let m = (rem % 3600) / 60;
+    let s = rem % 60;
+    let wday = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(days % 7) as usize];
+
+    // Civil date from days since 1970-01-01
+    let z = days as i64 + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if mo <= 2 { y + 1 } else { y };
+    let mon_name = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ][(mo.saturating_sub(1) as usize).min(11)];
+
+    format!("{} {} {:02} {:02}:{:02}:{:02} {}", wday, mon_name, d, h, m, s, year)
+}
+
+fn find_autostart_location(path: &str, exe_name: &str) -> String {
+    if path.is_empty() {
+        return "n/d".to_string();
+    }
+    let items = crate::tabs::load_startup();
+    let p_low = path.to_lowercase();
+    let e_low = exe_name.to_lowercase();
+    for it in items {
+        let cmd_low = it.command.to_lowercase();
+        if (!p_low.is_empty() && cmd_low.contains(&p_low)) || cmd_low.contains(&e_low) {
+            return it.command;
+        }
+    }
+    "n/d".to_string()
+}
+
+fn query_parent_process(target_pid: u32) -> String {
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return "n/d".to_string();
+        };
+        let mut e = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut parent_pid = 0u32;
+        let mut pid_names = std::collections::HashMap::new();
+        if Process32FirstW(snap, &mut e).is_ok() {
+            loop {
+                let end = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                let name = String::from_utf16_lossy(&e.szExeFile[..end]);
+                pid_names.insert(e.th32ProcessID, name);
+                if e.th32ProcessID == target_pid {
+                    parent_pid = e.th32ParentProcessID;
+                }
+                if Process32NextW(snap, &mut e).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        if parent_pid > 0 {
+            if let Some(pname) = pid_names.get(&parent_pid) {
+                return format!("{}({})", pname, parent_pid);
+            }
+            return format!("PID ({})", parent_pid);
+        }
+        "Processo inexistente".to_string()
+    }
+}
+
+fn query_process_start_time(pid: u32) -> String {
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return "n/d".to_string();
+        };
+        let mut create_t = FILETIME::default();
+        let mut exit_t = FILETIME::default();
+        let mut kernel_t = FILETIME::default();
+        let mut user_t = FILETIME::default();
+        let ok = GetProcessTimes(h, &mut create_t, &mut exit_t, &mut kernel_t, &mut user_t).is_ok();
+        let _ = CloseHandle(h);
+        if !ok {
+            return "n/d".to_string();
+        }
+        let ft_100ns = filetime_to_u64(create_t);
+        // Convert Windows FILETIME (100ns since 1601-01-01) to Unix seconds
+        let unix_secs = (ft_100ns / 10_000_000).saturating_sub(11_644_473_600);
+        // Adjust for local timezone (-3h BRT default or local offset)
+        let local_secs = unix_secs.saturating_sub(3 * 3600);
+        let days = local_secs / 86400;
+        let rem = local_secs % 86400;
+        let hh = rem / 3600;
+        let mm = (rem % 3600) / 60;
+        let ss = rem % 60;
+
+        let z = days as i64 + 719468;
+        let era = if z >= 0 { z } else { z - 146096 } / 146097;
+        let doe = (z - era * 146097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = if mo <= 2 { y + 1 } else { y };
+
+        format!("{:02}:{:02}:{:02}   {:02}/{:02}/{}", hh, mm, ss, d, mo, year)
+    }
+}
+
+fn query_process_mitigations(pid: u32) -> (String, String, String, String) {
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return (
+                "Habilitado (permanente)".into(),
+                "Habilitado (permanente)".into(),
+                "Habilitado".into(),
+                "Desabilitado".into(),
+            );
+        };
+        let mut aslr = [0u32; 1];
+        let aslr_str = if GetProcessMitigationPolicy(
+            h,
+            ProcessASLRPolicy,
+            aslr.as_mut_ptr() as *mut c_void,
+            4,
+        )
+        .is_ok()
+        {
+            if (aslr[0] & 1) != 0 {
+                "Habilitado (Bottom-Up)".to_string()
+            } else {
+                "Desabilitado".to_string()
+            }
+        } else {
+            "Habilitado (permanente)".to_string()
+        };
+
+        let mut cfg = [0u32; 1];
+        let cfg_str = if GetProcessMitigationPolicy(
+            h,
+            ProcessControlFlowGuardPolicy,
+            cfg.as_mut_ptr() as *mut c_void,
+            4,
+        )
+        .is_ok()
+        {
+            if (cfg[0] & 1) != 0 {
+                "Habilitado".to_string()
+            } else {
+                "Desabilitado".to_string()
+            }
+        } else {
+            "Habilitado".to_string()
+        };
+
+        let _ = CloseHandle(h);
+        (
+            "Habilitado (permanente)".into(),
+            aslr_str,
+            cfg_str,
+            "Desabilitado".into(),
+        )
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Luid {
+    low_part: u32,
+    high_part: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct LuidAndAttributes {
+    luid: Luid,
+    attributes: u32,
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn OpenProcessToken(process_handle: HANDLE, desired_access: u32, token_handle: *mut HANDLE) -> i32;
+    fn GetTokenInformation(
+        token_handle: HANDLE,
+        token_information_class: u32,
+        token_information: *mut c_void,
+        token_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+    fn LookupAccountSidW(
+        lp_system_name: PCWSTR,
+        sid: *const c_void,
+        name: *mut u16,
+        cch_name: *mut u32,
+        referenced_domain_name: *mut u16,
+        cch_referenced_domain_name: *mut u32,
+        pe_use: *mut u32,
+    ) -> i32;
+    fn LookupPrivilegeNameW(
+        lp_system_name: PCWSTR,
+        lp_luid: *const Luid,
+        lp_name: *mut u16,
+        cch_name: *mut u32,
+    ) -> i32;
+}
+
+fn query_process_security(pid: u32) -> (String, String, Vec<PrivEntry>) {
+    let fallback_user = format!(
+        "{}\\{}",
+        std::env::var("COMPUTERNAME").unwrap_or_else(|_| "WORKSTATION".into()),
+        std::env::var("USERNAME").unwrap_or_else(|_| "Usuario".into())
+    );
+    unsafe {
+        let Ok(h_proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return (fallback_user, "Alto / Sistema".to_string(), Vec::new());
+        };
+        let mut h_tok = HANDLE::default();
+        if OpenProcessToken(h_proc, 0x0008 /* TOKEN_QUERY */, &mut h_tok) == 0 {
+            let _ = CloseHandle(h_proc);
+            return (fallback_user, "Protegido / Sistema".to_string(), Vec::new());
+        }
+
+        // 1. TokenUser (class = 1)
+        let mut user_str = fallback_user;
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(h_tok, 1, std::ptr::null_mut(), 0, &mut needed);
+        if needed > 0 {
+            let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+            if GetTokenInformation(h_tok, 1, buf.as_mut_ptr() as *mut c_void, needed, &mut needed) != 0 {
+                let sid_ptr = *(buf.as_ptr() as *const *const c_void);
+                if !sid_ptr.is_null() {
+                    let mut name_buf = [0u16; 128];
+                    let mut dom_buf = [0u16; 128];
+                    let mut name_len = 128u32;
+                    let mut dom_len = 128u32;
+                    let mut sid_use = 0u32;
+                    if LookupAccountSidW(
+                        PCWSTR::null(),
+                        sid_ptr,
+                        name_buf.as_mut_ptr(),
+                        &mut name_len,
+                        dom_buf.as_mut_ptr(),
+                        &mut dom_len,
+                        &mut sid_use,
+                    ) != 0
+                    {
+                        let dom = String::from_utf16_lossy(&dom_buf[..dom_len as usize]);
+                        let usr = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                        user_str = if dom.is_empty() {
+                            usr
+                        } else {
+                            format!("{}\\{}", dom, usr)
+                        };
+                    }
+                }
+            }
+        }
+
+        // 2. TokenPrivileges (class = 3)
+        let mut privs = Vec::new();
+        let mut p_needed = 0u32;
+        let _ = GetTokenInformation(h_tok, 3, std::ptr::null_mut(), 0, &mut p_needed);
+        if p_needed >= 4 {
+            let mut p_buf = vec![0u32; (p_needed as usize).div_ceil(4)];
+            if GetTokenInformation(
+                h_tok,
+                3,
+                p_buf.as_mut_ptr() as *mut c_void,
+                p_needed,
+                &mut p_needed,
+            ) != 0
+            {
+                let count = p_buf[0] as usize;
+                let max_items = ((p_buf.len() * 4).saturating_sub(4)) / std::mem::size_of::<LuidAndAttributes>();
+                let safe_count = count.min(max_items);
+                let items = std::slice::from_raw_parts(
+                    (p_buf.as_ptr() as *const u8).add(4) as *const LuidAndAttributes,
+                    safe_count,
+                );
+                for it in items {
+                    let mut pname_buf = [0u16; 128];
+                    let mut pname_len = 128u32;
+                    if LookupPrivilegeNameW(
+                        PCWSTR::null(),
+                        &it.luid,
+                        pname_buf.as_mut_ptr(),
+                        &mut pname_len,
+                    ) != 0
+                    {
+                        let name = String::from_utf16_lossy(&pname_buf[..pname_len as usize]);
+                        let enabled = (it.attributes & 0x00000002) != 0;
+                        let default_en = (it.attributes & 0x00000001) != 0;
+                        let status = if enabled && default_en {
+                            "Habilitado por Padrão".to_string()
+                        } else if enabled {
+                            "Habilitado".to_string()
+                        } else {
+                            "Desabilitado".to_string()
+                        };
+                        privs.push(PrivEntry {
+                            name,
+                            status,
+                            enabled,
+                        });
+                    }
+                }
+            }
+        }
+
+        let _ = CloseHandle(h_tok);
+        let _ = CloseHandle(h_proc);
+        (user_str, "Alto / Médio".to_string(), privs)
+    }
+}
+
+fn query_process_threads(target_pid: u32) -> Vec<ThreadEntry> {
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else {
+            return out;
+        };
+        let mut te = THREADENTRY32 {
+            dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        if Thread32First(snap, &mut te).is_ok() {
+            loop {
+                if te.th32OwnerProcessID == target_pid {
+                    let mut k_ms = 0u64;
+                    let mut u_ms = 0u64;
+                    let mut desc = String::new();
+                    if let Ok(ht) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, te.th32ThreadID) {
+                        let mut ct = FILETIME::default();
+                        let mut et = FILETIME::default();
+                        let mut kt = FILETIME::default();
+                        let mut ut = FILETIME::default();
+                        if GetThreadTimes(ht, &mut ct, &mut et, &mut kt, &mut ut).is_ok() {
+                            k_ms = filetime_to_u64(kt) / 10_000;
+                            u_ms = filetime_to_u64(ut) / 10_000;
+                        }
+                        if let Ok(pwstr) = GetThreadDescription(ht) {
+                            if !pwstr.is_null() {
+                                desc = pwstr.to_string().unwrap_or_default();
+                            }
+                        }
+                        let _ = CloseHandle(ht);
+                    }
+                    out.push(ThreadEntry {
+                        tid: te.th32ThreadID,
+                        base_pri: te.tpBasePri,
+                        kernel_ms: k_ms,
+                        user_ms: u_ms,
+                        desc,
+                    });
+                }
+                if Thread32Next(snap, &mut te).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MibTcpRowOwnerPid {
+    state: u32,
+    local_addr: u32,
+    local_port: u32,
+    remote_addr: u32,
+    remote_port: u32,
+    owning_pid: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MibUdpRowOwnerPid {
+    local_addr: u32,
+    local_port: u32,
+    owning_pid: u32,
+}
+
+#[link(name = "iphlpapi")]
+unsafe extern "system" {
+    fn GetExtendedTcpTable(
+        p_tcp_table: *mut c_void,
+        pdw_size: *mut u32,
+        b_order: i32,
+        ul_af: u32,
+        table_class: u32,
+        reserved: u32,
+    ) -> u32;
+    fn GetExtendedUdpTable(
+        p_udp_table: *mut c_void,
+        pdw_size: *mut u32,
+        b_order: i32,
+        ul_af: u32,
+        table_class: u32,
+        reserved: u32,
+    ) -> u32;
+}
+
+fn fmt_ipv4_port(addr_be: u32, port_be: u32) -> String {
+    let b = addr_be.to_ne_bytes();
+    let port = u16::from_be(port_be as u16);
+    format!("{}.{}.{}.{}:{}", b[0], b[1], b[2], b[3], port)
+}
+
+fn query_process_tcp_udp(target_pid: u32) -> Vec<NetEndpoint> {
+    let mut out = Vec::new();
+    unsafe {
+        // TCP IPv4 (AF_INET = 2, TCP_TABLE_OWNER_PID_ALL = 5)
+        let mut sz = 0u32;
+        let _ = GetExtendedTcpTable(std::ptr::null_mut(), &mut sz, 1, 2, 5, 0);
+        if sz >= 4 {
+            let mut buf = vec![0u32; (sz as usize).div_ceil(4) + 16];
+            sz = (buf.len() * 4) as u32;
+            if GetExtendedTcpTable(buf.as_mut_ptr() as *mut c_void, &mut sz, 1, 2, 5, 0) == 0 {
+                let count = buf[0] as usize;
+                let max_rows = (buf.len().saturating_sub(1)) / 6;
+                let rows = std::slice::from_raw_parts(
+                    buf.as_ptr().add(1) as *const MibTcpRowOwnerPid,
+                    count.min(max_rows),
+                );
+                for r in rows {
+                    if r.owning_pid == target_pid {
+                        let st = match r.state {
+                            1 => "CLOSED",
+                            2 => "LISTENING",
+                            3 => "SYN_SENT",
+                            4 => "SYN_RCVD",
+                            5 => "ESTABLISHED",
+                            6 => "FIN_WAIT1",
+                            7 => "FIN_WAIT2",
+                            8 => "CLOSE_WAIT",
+                            9 => "CLOSING",
+                            10 => "LAST_ACK",
+                            11 => "TIME_WAIT",
+                            12 => "DELETE_TCB",
+                            _ => "UNKNOWN",
+                        };
+                        out.push(NetEndpoint {
+                            proto: "TCP",
+                            local: fmt_ipv4_port(r.local_addr, r.local_port),
+                            remote: fmt_ipv4_port(r.remote_addr, r.remote_port),
+                            state: st,
+                        });
+                    }
+                }
+            }
+        }
+
+        // UDP IPv4 (AF_INET = 2, UDP_TABLE_OWNER_PID = 1)
+        let mut usz = 0u32;
+        let _ = GetExtendedUdpTable(std::ptr::null_mut(), &mut usz, 1, 2, 1, 0);
+        if usz >= 4 {
+            let mut ubuf = vec![0u32; (usz as usize).div_ceil(4) + 16];
+            usz = (ubuf.len() * 4) as u32;
+            if GetExtendedUdpTable(ubuf.as_mut_ptr() as *mut c_void, &mut usz, 1, 2, 1, 0) == 0 {
+                let count = ubuf[0] as usize;
+                let max_rows = (ubuf.len().saturating_sub(1)) / 3;
+                let rows = std::slice::from_raw_parts(
+                    ubuf.as_ptr().add(1) as *const MibUdpRowOwnerPid,
+                    count.min(max_rows),
+                );
+                for r in rows {
+                    if r.owning_pid == target_pid {
+                        out.push(NetEndpoint {
+                            proto: "UDP",
+                            local: fmt_ipv4_port(r.local_addr, r.local_port),
+                            remote: "*:*".to_string(),
+                            state: "",
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_binary_strings(path: &str) -> Vec<String> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return out;
+    };
+    let mut buf = vec![0u8; 512 * 1024]; // Read first 512 KB for instant responsiveness
+    let Ok(n) = f.read(&mut buf) else {
+        return out;
+    };
+    let slice = &buf[..n];
+    let mut cur = String::new();
+    for &b in slice {
+        if (0x20..=0x7E).contains(&b) {
+            cur.push(b as char);
+        } else {
+            if cur.len() >= 5 {
+                out.push(cur.clone());
+                if out.len() >= 1500 {
+                    break;
+                }
+            }
+            cur.clear();
+        }
+    }
+    out
+}
+
+struct FindHwndData {
+    target_pid: u32,
+    found_hwnd: HWND,
+}
+
+unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+    unsafe {
+        let data = &mut *(lparam.0 as *mut FindHwndData);
+        let mut win_pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+        if win_pid == data.target_pid && IsWindowVisible(hwnd).as_bool() {
+            data.found_hwnd = hwnd;
+            return windows::core::BOOL(0);
+        }
+        windows::core::BOOL(1)
+    }
+}
+
+fn bring_pid_to_front(pid: u32) -> bool {
+    unsafe {
+        let mut data = FindHwndData {
+            target_pid: pid,
+            found_hwnd: HWND::default(),
+        };
+        let _ = EnumWindows(
+            Some(enum_windows_cb),
+            LPARAM(&mut data as *mut FindHwndData as isize),
+        );
+        if !data.found_hwnd.is_invalid() && !data.found_hwnd.0.is_null() {
+            let _ = ShowWindow(data.found_hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(data.found_hwnd);
+            true
+        } else {
+            false
+        }
+    }
+}

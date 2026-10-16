@@ -1,0 +1,10 @@
+/target/
+/tools/
+/rea-repo/
+/analysis/
+*.old.exe
+*.update.exe
+Taskmgr.exe
+screenshot_running.png
+*.pdb
+*.zip

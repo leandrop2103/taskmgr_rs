@@ -1,0 +1,1030 @@
+//! Thin wrappers over the Win32 APIs used by the app (Windows 10 and 11).
+
+use std::ffi::c_void;
+use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Services::*;
+use windows::Win32::System::Threading::*;
+use windows::core::{HSTRING, PCWSTR, w};
+
+pub fn kill(pid: u32) -> Result<(), String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, false, pid).map_err(|e| e.to_string())?;
+        let r = TerminateProcess(h, 1).map_err(|e| e.to_string());
+        let _ = CloseHandle(h);
+        r
+    }
+}
+
+/// Efficiency mode: idle priority class + EcoQoS execution-speed throttling.
+pub fn set_efficiency(pid: u32, on: bool) -> Result<(), String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_SET_INFORMATION, false, pid).map_err(|e| e.to_string())?;
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: if on { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
+        };
+        let r1 = SetProcessInformation(
+            h,
+            ProcessPowerThrottling,
+            &state as *const _ as *const c_void,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+        let r2 = SetPriorityClass(h, if on { IDLE_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS });
+        let _ = CloseHandle(h);
+        r1.and(r2).map_err(|e| e.to_string())
+    }
+}
+
+pub fn set_priority(pid: u32, class: PROCESS_CREATION_FLAGS) -> Result<(), String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_SET_INFORMATION, false, pid).map_err(|e| e.to_string())?;
+        let r = SetPriorityClass(h, class).map_err(|e| e.to_string());
+        let _ = CloseHandle(h);
+        r
+    }
+}
+
+pub fn total_threads() -> u32 {
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return 0;
+        };
+        let mut e = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut total = 0;
+        if Process32FirstW(snap, &mut e).is_ok() {
+            loop {
+                total += e.cntThreads;
+                if Process32NextW(snap, &mut e).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        total
+    }
+}
+
+#[allow(dead_code)]
+pub fn total_handles(_pids: impl IntoIterator<Item = u32>) -> u32 {
+    get_performance_info().handle_count
+}
+
+#[derive(Clone, Copy)]
+pub struct CpuCaches {
+    pub l1_kb: u32,
+    pub l2_kb: u32,
+    pub l3_kb: u32,
+    pub sockets: u32,
+    pub physical_cores: u32,
+    pub virt_enabled: bool,
+}
+
+impl Default for CpuCaches {
+    fn default() -> Self {
+        Self {
+            l1_kb: 256,
+            l2_kb: 1024,
+            l3_kb: 8192,
+            sockets: 1,
+            physical_cores: 4,
+            virt_enabled: true,
+        }
+    }
+}
+
+pub fn get_cpu_caches() -> CpuCaches {
+    use windows::Win32::System::SystemInformation::*;
+    let mut caches = CpuCaches::default();
+    unsafe {
+        caches.virt_enabled = IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED).as_bool();
+        let mut len = 0u32;
+        let _ = GetLogicalProcessorInformation(None, &mut len);
+        if len > 0 {
+            let elem_size = std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
+            let count = (len as usize).div_ceil(elem_size);
+            let mut buf = vec![SYSTEM_LOGICAL_PROCESSOR_INFORMATION::default(); count];
+            let mut actual_len = (count * elem_size) as u32;
+            if GetLogicalProcessorInformation(Some(buf.as_mut_ptr()), &mut actual_len).is_ok() {
+                let valid_count = (actual_len as usize) / elem_size;
+                let mut l1 = 0u32;
+                let mut l2 = 0u32;
+                let mut l3 = 0u32;
+                let mut sockets = 0u32;
+                let mut cores = 0u32;
+                for it in &buf[..valid_count.min(buf.len())] {
+                    if it.Relationship == RelationCache {
+                        let c = it.Anonymous.Cache;
+                        match c.Level {
+                            1 => l1 += c.Size / 1024,
+                            2 => l2 += c.Size / 1024,
+                            3 => l3 += c.Size / 1024,
+                            _ => {}
+                        }
+                    } else if it.Relationship == RelationProcessorPackage {
+                        sockets += 1;
+                    } else if it.Relationship == RelationProcessorCore {
+                        cores += 1;
+                    }
+                }
+                if l1 > 0 {
+                    caches.l1_kb = l1;
+                }
+                if l2 > 0 {
+                    caches.l2_kb = l2;
+                }
+                if l3 > 0 {
+                    caches.l3_kb = l3;
+                }
+                if sockets > 0 {
+                    caches.sockets = sockets;
+                }
+                if cores > 0 {
+                    caches.physical_cores = cores;
+                }
+            }
+        }
+    }
+    caches
+}
+
+#[derive(Clone, Default)]
+pub struct RamHardwareInfo {
+    pub speed_mhz: u32,
+    pub slots_used: u32,
+    pub slots_total: u32,
+    pub form_factor: String,
+    pub hardware_reserved_bytes: u64,
+}
+
+pub fn get_ram_hardware_info(usable_bytes: u64) -> RamHardwareInfo {
+    let mut info = RamHardwareInfo {
+        speed_mhz: 1333,
+        slots_used: 2,
+        slots_total: 4,
+        form_factor: "DIMM".into(),
+        hardware_reserved_bytes: 52 * 1024 * 1024,
+    };
+
+    unsafe {
+        let mut kb = 0u64;
+        if windows::Win32::System::SystemInformation::GetPhysicallyInstalledSystemMemory(&mut kb).is_ok() {
+            let total_installed = kb * 1024;
+            if total_installed > usable_bytes {
+                info.hardware_reserved_bytes = total_installed - usable_bytes;
+            }
+        }
+    }
+
+    unsafe {
+        use windows::Win32::System::SystemInformation::{FIRMWARE_TABLE_PROVIDER, GetSystemFirmwareTable};
+        let sig = FIRMWARE_TABLE_PROVIDER(0x52534D42); // 'RSMB'
+        let size = GetSystemFirmwareTable(sig, 0, None);
+        if size > 0 {
+            let mut buf = vec![0u8; size as usize];
+            if GetSystemFirmwareTable(sig, 0, Some(&mut buf)) == size && buf.len() > 8 {
+                let smbios_data = &buf[8..];
+                let mut offset = 0;
+                let mut speed = 0u32;
+                let mut slots_used = 0u32;
+                let mut slots_total = 0u32;
+                let mut form_factor = "DIMM".to_string();
+
+                while offset + 4 <= smbios_data.len() {
+                    let header_type = smbios_data[offset];
+                    let header_len = smbios_data[offset + 1] as usize;
+                    if header_len < 4 || offset + header_len > smbios_data.len() {
+                        break;
+                    }
+                    if header_type == 127 {
+                        break;
+                    }
+                    if header_type == 17 && header_len >= 0x10 && offset + 0x0E < smbios_data.len() {
+                        slots_total += 1;
+                        let mem_sz = u16::from_le_bytes([smbios_data[offset + 0x0C], smbios_data[offset + 0x0D]]);
+                        if mem_sz > 0 && mem_sz != 0xFFFF {
+                            slots_used += 1;
+                        }
+                        let ff = smbios_data[offset + 0x0E];
+                        if ff == 0x09 {
+                            form_factor = "SODIMM".into();
+                        } else if ff == 0x08 {
+                            form_factor = "DIMM".into();
+                        }
+                        if header_len >= 0x17 && offset + 0x16 < smbios_data.len() {
+                            let sp = u16::from_le_bytes([smbios_data[offset + 0x15], smbios_data[offset + 0x16]]);
+                            if sp > 0 && sp != 0xFFFF {
+                                speed = sp as u32;
+                            }
+                        }
+                    }
+
+                    let mut next_offset = offset + header_len;
+                    while next_offset + 1 < smbios_data.len() {
+                        if smbios_data[next_offset] == 0 && smbios_data[next_offset + 1] == 0 {
+                            next_offset += 2;
+                            break;
+                        }
+                        next_offset += 1;
+                    }
+                    if next_offset <= offset {
+                        break;
+                    }
+                    offset = next_offset;
+                }
+
+                if speed > 0 {
+                    info.speed_mhz = speed;
+                }
+                if slots_total > 0 {
+                    info.slots_total = slots_total;
+                    info.slots_used = slots_used.max(1);
+                }
+                info.form_factor = form_factor;
+            }
+        }
+    }
+
+    info
+}
+
+#[derive(Default, Clone, Copy)]
+#[allow(dead_code)]
+pub struct WinPerfInfo {
+    pub commit_total_bytes: u64,
+    pub commit_limit_bytes: u64,
+    pub paged_pool_bytes: u64,
+    pub nonpaged_pool_bytes: u64,
+    pub system_cache_bytes: u64,
+    pub handle_count: u32,
+    pub process_count: u32,
+    pub thread_count: u32,
+}
+
+pub fn get_performance_info() -> WinPerfInfo {
+    use windows::Win32::System::ProcessStatus::*;
+    unsafe {
+        let mut pi = PERFORMANCE_INFORMATION {
+            cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
+            ..Default::default()
+        };
+        if GetPerformanceInfo(&mut pi, std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32).is_ok() {
+            let page = pi.PageSize as u64;
+            WinPerfInfo {
+                commit_total_bytes: pi.CommitTotal as u64 * page,
+                commit_limit_bytes: pi.CommitLimit as u64 * page,
+                paged_pool_bytes: pi.KernelPaged as u64 * page,
+                nonpaged_pool_bytes: pi.KernelNonpaged as u64 * page,
+                system_cache_bytes: pi.SystemCache as u64 * page,
+                handle_count: pi.HandleCount,
+                process_count: pi.ProcessCount,
+                thread_count: pi.ThreadCount,
+            }
+        } else {
+            WinPerfInfo::default()
+        }
+    }
+}
+
+#[derive(Clone, Default, Debug)]
+#[allow(dead_code)]
+pub struct PhysicalDiskInfo {
+    pub index: usize,
+    pub friendly_name: String,
+    pub bus_type: String,
+}
+
+pub fn query_physical_disks() -> Vec<PhysicalDiskInfo> {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+
+    let mut result = Vec::new();
+    let Ok(enum_key) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(r"SYSTEM\CurrentControlSet\Services\disk\Enum") else {
+        return result;
+    };
+
+    let count: u32 = enum_key.get_value("Count").unwrap_or(0);
+    for i in 0..count {
+        let val_name = i.to_string();
+        let Ok(dev_path) = enum_key.get_value::<String, _>(&val_name) else {
+            continue;
+        };
+
+        let bus = if dev_path.starts_with("USB") {
+            "USB"
+        } else if dev_path.starts_with("IDE") {
+            "ATA"
+        } else if dev_path.starts_with("SCSI") {
+            "SATA"
+        } else if dev_path.to_uppercase().contains("NVME") {
+            "NVMe"
+        } else {
+            "ATA"
+        };
+
+        let subpath = format!(r"SYSTEM\CurrentControlSet\Enum\{}", dev_path);
+        let mut friendly = String::new();
+        if let Ok(dev_key) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(&subpath) {
+            friendly = dev_key.get_value::<String, _>("FriendlyName").unwrap_or_default();
+            if friendly.is_empty() {
+                friendly = dev_key.get_value::<String, _>("DeviceDesc").unwrap_or_default();
+            }
+        }
+
+        if friendly.is_empty() {
+            friendly = format!("Disco {}", i);
+        }
+
+        result.push(PhysicalDiskInfo {
+            index: i as usize,
+            friendly_name: friendly,
+            bus_type: bus.to_string(),
+        });
+    }
+
+    result
+}
+
+/// Queries the exact hardware model name and bus type (`NVMe`, `SATA`, `USB`, `RAID`, etc.)
+/// for a specific volume mount point (`C:`, `D:`) via `IOCTL_STORAGE_QUERY_PROPERTY`.
+pub fn query_volume_hw_info(drive_letter: &str) -> Option<(String, String)> {
+    use windows::Win32::Storage::FileSystem::*;
+    use windows::Win32::System::IO::DeviceIoControl;
+
+    let clean = drive_letter.trim_end_matches('\\');
+    let path = if clean.starts_with(r"\\.\") {
+        clean.to_string()
+    } else {
+        format!(r"\\.\{}", clean)
+    };
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+
+    unsafe {
+        let handle = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+        .ok()?;
+
+        const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D1400;
+        // STORAGE_PROPERTY_QUERY: PropertyId = 0 (StorageDeviceProperty), QueryType = 0 (PropertyStandardQuery)
+        let query = [0u32; 3];
+        let mut out_buf = [0u8; 512];
+        let mut returned = 0u32;
+
+        let res = DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some(query.as_ptr() as *const c_void),
+            std::mem::size_of_val(&query) as u32,
+            Some(out_buf.as_mut_ptr() as *mut c_void),
+            out_buf.len() as u32,
+            Some(&mut returned),
+            None,
+        );
+        let _ = CloseHandle(handle);
+
+        if res.is_err() || (returned as usize) < 36 {
+            return None;
+        }
+
+        let read_u32 = |off: usize| -> u32 {
+            let mut b = [0u8; 4];
+            b.copy_from_slice(&out_buf[off..off + 4]);
+            u32::from_le_bytes(b)
+        };
+        let read_cstr = |off: usize| -> String {
+            if off == 0 || off >= (returned as usize).min(out_buf.len()) {
+                return String::new();
+            }
+            let slice = &out_buf[off..(returned as usize).min(out_buf.len())];
+            let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+            String::from_utf8_lossy(&slice[..end]).trim().to_string()
+        };
+
+        let vendor = read_cstr(read_u32(12) as usize);
+        let product = read_cstr(read_u32(16) as usize);
+        let bus_type_code = out_buf[28];
+        let bus = match bus_type_code {
+            0x07 => "USB",
+            0x08 => "RAID",
+            0x0B => "SATA",
+            0x11 => "NVMe",
+            0x03 => "ATA",
+            0x0A => "SAS",
+            0x0F => "Virtual",
+            _ => "SATA",
+        }
+        .to_string();
+
+        let model = if !vendor.is_empty() && !product.to_lowercase().starts_with(&vendor.to_lowercase()) {
+            format!("{} {}", vendor, product).trim().to_string()
+        } else {
+            product
+        };
+
+        if model.is_empty() {
+            None
+        } else {
+            Some((model, bus))
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DiskIoSample {
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub read_time_100ns: u64,
+    pub write_time_100ns: u64,
+    pub idle_time_100ns: u64,
+    pub read_count: u32,
+    pub write_count: u32,
+    pub query_time_100ns: u64,
+}
+
+/// Queries per-disk performance counters directly via IOCTL_DISK_PERFORMANCE.
+/// Works for both primary and secondary drives without requiring admin privileges.
+pub fn query_disk_performance(drive_letter: &str) -> Option<DiskIoSample> {
+    use windows::Win32::Storage::FileSystem::*;
+    use windows::Win32::System::IO::DeviceIoControl;
+
+    let clean = drive_letter.trim_end_matches('\\');
+    let path = if clean.starts_with(r"\\.\") {
+        clean.to_string()
+    } else {
+        format!(r"\\.\{}", clean)
+    };
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+
+    unsafe {
+        let handle = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+        .ok()?;
+
+        const IOCTL_DISK_PERFORMANCE: u32 = 0x00070020;
+        let mut aligned_buf = [0u64; 16]; // 128 bytes, 8-byte aligned
+        let mut bytes_returned = 0u32;
+
+        let res = DeviceIoControl(
+            handle,
+            IOCTL_DISK_PERFORMANCE,
+            None,
+            0,
+            Some(aligned_buf.as_mut_ptr() as *mut c_void),
+            std::mem::size_of_val(&aligned_buf) as u32,
+            Some(&mut bytes_returned),
+            None,
+        );
+
+        let _ = CloseHandle(handle);
+
+        if res.is_ok() && bytes_returned >= 68 {
+            let buf: &[u8; 128] = std::mem::transmute(&aligned_buf);
+            let read_u64 = |off: usize| -> u64 {
+                let mut b = [0u8; 8];
+                b.copy_from_slice(&buf[off..off + 8]);
+                u64::from_le_bytes(b)
+            };
+            let read_u32 = |off: usize| -> u32 {
+                let mut b = [0u8; 4];
+                b.copy_from_slice(&buf[off..off + 4]);
+                u32::from_le_bytes(b)
+            };
+
+            Some(DiskIoSample {
+                read_bytes: read_u64(0),
+                write_bytes: read_u64(8),
+                read_time_100ns: read_u64(16),
+                write_time_100ns: read_u64(24),
+                idle_time_100ns: read_u64(32),
+                read_count: read_u32(40),
+                write_count: read_u32(44),
+                query_time_100ns: read_u64(56),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SvcState {
+    Running,
+    Paused,
+    Stopped,
+}
+
+#[derive(Clone)]
+pub struct Svc {
+    pub name: String,
+    pub display: String,
+    pub pid: u32,
+    pub running: bool,
+    pub state: SvcState,
+    pub group: String,
+}
+
+pub fn list_services() -> Vec<Svc> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use winreg::RegKey;
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+
+    // Cache service groups since they rarely if ever change
+    static GROUP_CACHE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+    let mut cache = GROUP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let group_map = cache.get_or_insert_with(|| {
+        let mut map = HashMap::new();
+        if let Ok(services_key) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(r"SYSTEM\CurrentControlSet\Services") {
+            for name in services_key.enum_keys().filter_map(|r| r.ok()) {
+                if let Ok(sub) = services_key.open_subkey(&name) {
+                    if let Ok(grp) = sub.get_value::<String, _>("Group") {
+                        let trimmed = grp.trim();
+                        if !trimmed.is_empty() {
+                            map.insert(name.to_lowercase(), trimmed.to_string());
+                            continue;
+                        }
+                    }
+                    if let Ok(img) = sub.get_value::<String, _>("ImagePath") {
+                        if let Some((_, rest)) = img.split_once("-k ") {
+                            let grp = rest.split_whitespace().next().unwrap_or("");
+                            if !grp.is_empty() {
+                                map.insert(name.to_lowercase(), grp.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        map
+    });
+
+    let mut out = vec![];
+    let scm = match unsafe { OpenSCManagerW(None, None, SC_MANAGER_ENUMERATE_SERVICE) } {
+        Ok(s) => s,
+        Err(_) => return out,
+    };
+    unsafe {
+        let mut resume = 0u32;
+        loop {
+            let mut needed = 0u32;
+            let mut count = 0u32;
+            let _ = EnumServicesStatusExW(
+                scm,
+                SC_ENUM_PROCESS_INFO,
+                SERVICE_WIN32,
+                SERVICE_STATE_ALL,
+                None,
+                &mut needed,
+                &mut count,
+                Some(&mut resume),
+                PCWSTR::null(),
+            );
+
+            if needed == 0 {
+                break;
+            }
+
+            let u64_count = (needed as usize).div_ceil(8);
+            let mut buf = vec![0u64; u64_count];
+            let byte_slice = std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, needed as usize);
+
+            let r = EnumServicesStatusExW(
+                scm,
+                SC_ENUM_PROCESS_INFO,
+                SERVICE_WIN32,
+                SERVICE_STATE_ALL,
+                Some(byte_slice),
+                &mut needed,
+                &mut count,
+                Some(&mut resume),
+                PCWSTR::null(),
+            );
+
+            let is_more_data = matches!(&r, Err(e) if e.code() == ERROR_MORE_DATA.to_hresult());
+            if r.is_err() && !is_more_data {
+                break;
+            }
+
+            let max_items = (buf.len() * 8) / std::mem::size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
+            let safe_count = (count as usize).min(max_items);
+            let items = std::slice::from_raw_parts(
+                buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW,
+                safe_count,
+            );
+            for s in items {
+                let name = if s.lpServiceName.is_null() {
+                    String::new()
+                } else {
+                    s.lpServiceName.to_string().unwrap_or_default()
+                };
+                let display = if s.lpDisplayName.is_null() {
+                    String::new()
+                } else {
+                    s.lpDisplayName.to_string().unwrap_or_default()
+                };
+                let group = group_map.get(&name.to_lowercase()).cloned().unwrap_or_default();
+                let st = s.ServiceStatusProcess.dwCurrentState;
+                let state = if st == SERVICE_RUNNING
+                    || st == SERVICE_START_PENDING
+                    || st == SERVICE_CONTINUE_PENDING
+                {
+                    SvcState::Running
+                } else if st == SERVICE_PAUSED || st == SERVICE_PAUSE_PENDING {
+                    SvcState::Paused
+                } else {
+                    SvcState::Stopped
+                };
+                out.push(Svc {
+                    name,
+                    display,
+                    pid: s.ServiceStatusProcess.dwProcessId,
+                    running: state == SvcState::Running,
+                    state,
+                    group,
+                });
+            }
+            if !is_more_data {
+                break;
+            }
+        }
+        let _ = CloseServiceHandle(scm);
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SvcAction {
+    Start,
+    Stop,
+    Restart,
+}
+
+pub fn service_control(name: &str, action: SvcAction) -> Result<(), String> {
+    match action {
+        SvcAction::Start => unsafe {
+            let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT).map_err(|e| e.to_string())?;
+            let svc = match OpenServiceW(scm, &HSTRING::from(name), SERVICE_START) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = CloseServiceHandle(scm);
+                    return Err(e.to_string());
+                }
+            };
+            let r = StartServiceW(svc, None).map_err(|e| e.to_string());
+            let _ = CloseServiceHandle(svc);
+            let _ = CloseServiceHandle(scm);
+            r
+        },
+        SvcAction::Stop => unsafe {
+            let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT).map_err(|e| e.to_string())?;
+            let svc = match OpenServiceW(scm, &HSTRING::from(name), SERVICE_STOP) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = CloseServiceHandle(scm);
+                    return Err(e.to_string());
+                }
+            };
+            let mut st = SERVICE_STATUS::default();
+            let r = ControlService(svc, SERVICE_CONTROL_STOP, &mut st).map_err(|e| e.to_string());
+            let _ = CloseServiceHandle(svc);
+            let _ = CloseServiceHandle(scm);
+            r
+        },
+        SvcAction::Restart => unsafe {
+            let scm = OpenSCManagerW(None, None, SC_MANAGER_CONNECT).map_err(|e| e.to_string())?;
+            let svc = match OpenServiceW(
+                scm,
+                &HSTRING::from(name),
+                SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = CloseServiceHandle(scm);
+                    return Err(e.to_string());
+                }
+            };
+            let mut st = SERVICE_STATUS::default();
+            let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut st);
+            for _ in 0..15 {
+                if QueryServiceStatus(svc, &mut st).is_ok() && st.dwCurrentState == SERVICE_STOPPED {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            let r = StartServiceW(svc, None).map_err(|e| e.to_string());
+            let _ = CloseServiceHandle(svc);
+            let _ = CloseServiceHandle(scm);
+            r
+        },
+    }
+}
+
+/// Run a command line using Win32 `ShellExecuteW` (like the Windows Run dialog, immune to cmd.exe injection).
+pub fn run_command(cmdline: &str) -> Result<(), String> {
+    run_command_ex(cmdline, false)
+}
+
+pub fn run_command_ex(cmdline: &str, as_admin: bool) -> Result<(), String> {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let trimmed = cmdline.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+
+    let (file, params) = if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end_q) = rest.find('"') {
+            (&rest[..end_q], rest[end_q + 1..].trim_start())
+        } else {
+            (rest, "")
+        }
+    } else if std::path::Path::new(trimmed).exists()
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+    {
+        (trimmed, "")
+    } else if let Some((f, p)) = trimmed.split_once(char::is_whitespace) {
+        (f, p.trim_start())
+    } else {
+        (trimmed, "")
+    };
+
+    let file_h = HSTRING::from(file);
+    let params_h = HSTRING::from(params);
+    let params_pcwstr = if params.is_empty() {
+        PCWSTR::null()
+    } else {
+        PCWSTR(params_h.as_ptr())
+    };
+    let verb = if as_admin { w!("runas") } else { w!("open") };
+
+    unsafe {
+        let inst = ShellExecuteW(
+            None,
+            verb,
+            &file_h,
+            params_pcwstr,
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        if (inst.0 as isize) <= 32 {
+            Err(format!("Código de erro do sistema: {}", inst.0 as isize))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+pub fn search_online(query: &str) {
+    let encoded: String = query
+        .trim()
+        .bytes()
+        .flat_map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => vec![b as char],
+            b' ' => vec!['+'],
+            _ => format!("%{:02X}", b).chars().collect(),
+        })
+        .collect();
+    if !encoded.is_empty() {
+        let url = format!("https://www.bing.com/search?q={encoded}");
+        let _ = run_command(&url);
+    }
+}
+
+pub fn open_location(path: &str) {
+    use std::os::windows::process::CommandExt;
+    let clean = path.trim().replace('"', "");
+    if clean.is_empty() {
+        return;
+    }
+    let _ = std::process::Command::new("explorer.exe")
+        .raw_arg(format!("/select,\"{clean}\""))
+        .spawn();
+}
+
+pub fn open_file_properties(path: &str) {
+    use windows::Win32::UI::Shell::{SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+
+    let clean = path.trim().trim_matches('"');
+    if clean.is_empty() {
+        return;
+    }
+    let file_h = HSTRING::from(clean);
+    unsafe {
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_INVOKEIDLIST,
+            lpVerb: w!("properties"),
+            lpFile: PCWSTR(file_h.as_ptr()),
+            nShow: SW_SHOW.0,
+            ..Default::default()
+        };
+        let _ = ShellExecuteExW(&mut sei);
+    }
+}
+
+/// Converts a Win32 HICON to RGBA pixels safely.
+unsafe fn hicon_to_rgba(
+    hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
+) -> Option<(usize, usize, Vec<u8>)> {
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    unsafe {
+        let mut icon_info = ICONINFO::default();
+        if GetIconInfo(hicon, &mut icon_info).is_err() {
+            let _ = DestroyIcon(hicon);
+            return None;
+        }
+
+        if icon_info.hbmColor.is_invalid() {
+            if !icon_info.hbmMask.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(icon_info.hbmMask.0));
+            }
+            let _ = DestroyIcon(hicon);
+            return None;
+        }
+
+        let hdc = CreateCompatibleDC(None);
+        if hdc.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(icon_info.hbmColor.0));
+            if !icon_info.hbmMask.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(icon_info.hbmMask.0));
+            }
+            let _ = DestroyIcon(hicon);
+            return None;
+        }
+
+        let mut bm = BITMAP::default();
+        let got_obj = GetObjectW(
+            HGDIOBJ(icon_info.hbmColor.0),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut bm as *mut _ as *mut c_void),
+        );
+        let w = if got_obj != 0 && bm.bmWidth > 0 {
+            (bm.bmWidth as usize).min(256)
+        } else {
+            16
+        };
+        let h = if got_obj != 0 && bm.bmHeight > 0 {
+            (bm.bmHeight as usize).min(256)
+        } else {
+            16
+        };
+
+        let mut bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32), // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut buf = vec![0u8; w * h * 4];
+        let lines = GetDIBits(
+            hdc,
+            icon_info.hbmColor,
+            0,
+            h as u32,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            &mut bi,
+            DIB_RGB_COLORS,
+        );
+
+        let _ = DeleteDC(hdc);
+        if !icon_info.hbmColor.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(icon_info.hbmColor.0));
+        }
+        if !icon_info.hbmMask.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(icon_info.hbmMask.0));
+        }
+        let _ = DestroyIcon(hicon);
+
+        if lines == 0 {
+            return None;
+        }
+
+        // Win32 DIB is BGRA, convert to RGBA
+        let mut has_alpha = false;
+        for chunk in buf.chunks_exact_mut(4) {
+            chunk.swap(0, 2); // B <-> R
+            if chunk[3] > 0 {
+                has_alpha = true;
+            }
+        }
+        if !has_alpha {
+            for chunk in buf.chunks_exact_mut(4) {
+                if chunk[0] != 0 || chunk[1] != 0 || chunk[2] != 0 {
+                    chunk[3] = 255;
+                }
+            }
+        }
+
+        Some((w, h, buf))
+    }
+}
+
+/// Extracts the 16x16 or 32x32 icon of an executable or file path, returning RGBA pixels (width, height, bytes).
+pub fn extract_icon_rgba(path: &str) -> Option<(usize, usize, Vec<u8>)> {
+    use windows::Win32::UI::Shell::*;
+
+    unsafe {
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut shfi = SHFILEINFOW::default();
+        let res = SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut shfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_SMALLICON,
+        );
+        if res == 0 || shfi.hIcon.is_invalid() {
+            return None;
+        }
+        hicon_to_rgba(shfi.hIcon)
+    }
+}
+
+/// Extracts the official generic Windows application/executable icon.
+pub fn extract_generic_icon_rgba() -> Option<(usize, usize, Vec<u8>)> {
+    use windows::Win32::Storage::FileSystem::*;
+    use windows::Win32::UI::Shell::*;
+
+    unsafe {
+        let wide: Vec<u16> = ".exe".encode_utf16().chain(std::iter::once(0)).collect();
+        let mut shfi = SHFILEINFOW::default();
+        let res = SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_NORMAL.0),
+            Some(&mut shfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
+        );
+        if res != 0 && !shfi.hIcon.is_invalid() {
+            if let Some(r) = hicon_to_rgba(shfi.hIcon) {
+                return Some(r);
+            }
+        }
+    }
+    fallback_generic_icon_rgba()
+}
+
+/// Generates a crisp Fluent-style generic application window icon (24x24 RGBA) as a fallback.
+pub fn fallback_generic_icon_rgba() -> Option<(usize, usize, Vec<u8>)> {
+    let size = 24;
+    let mut buf = vec![0u8; size * size * 4];
+    for y in 0..size {
+        for x in 0..size {
+            let idx = (y * size + x) * 4;
+            if x >= 2 && x <= 21 && y >= 2 && y <= 21 {
+                if (x == 2 && y == 2) || (x == 21 && y == 2) || (x == 2 && y == 21) || (x == 21 && y == 21) {
+                    continue;
+                }
+                if y <= 7 {
+                    buf[idx] = 0x00;
+                    buf[idx + 1] = 0x78;
+                    buf[idx + 2] = 0xd4;
+                    buf[idx + 3] = 0xff;
+                } else if x == 2 || x == 21 || y == 21 {
+                    buf[idx] = 0x50;
+                    buf[idx + 1] = 0x50;
+                    buf[idx + 2] = 0x50;
+                    buf[idx + 3] = 0xff;
+                } else {
+                    buf[idx] = 0x2d;
+                    buf[idx + 1] = 0x2d;
+                    buf[idx + 2] = 0x2d;
+                    buf[idx + 3] = 0xff;
+                }
+            }
+        }
+    }
+    Some((size, size, buf))
+}
