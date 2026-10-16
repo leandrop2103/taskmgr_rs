@@ -2261,13 +2261,33 @@ impl ProcState {
                                 theme::TEXT_DIM,
                             );
 
+                            if row_resp.double_clicked() && !m.path.is_empty() {
+                                native::open_file_properties(&m.path);
+                            }
+
                             row_resp.context_menu(|ui| {
+                                if !m.path.is_empty() && ui.button("\u{E946}  Propriedades").clicked() {
+                                    native::open_file_properties(&m.path);
+                                    ui.close();
+                                }
+                                if !m.path.is_empty() && ui.button("\u{E8DA}  Abrir local do arquivo").clicked() {
+                                    native::open_location(&m.path);
+                                    ui.close();
+                                }
+                                ui.separator();
                                 if ui.button("📋  Copiar caminho").clicked() {
                                     ui.ctx().copy_text(m.path.clone());
                                     ui.close();
                                 }
-                                if ui.button("\u{E8DA}  Abrir local do arquivo").clicked() {
-                                    let _ = std::process::Command::new("explorer").arg(format!("/select,{}", m.path)).spawn();
+                                if ui.button("📋  Copiar nome do módulo").clicked() {
+                                    ui.ctx().copy_text(m.name.clone());
+                                    ui.close();
+                                }
+                                if ui.button("\u{E721}  Pesquisar online").clicked() {
+                                    let url = format!("https://www.google.com/search?q={}", m.name);
+                                    let _ = std::process::Command::new("cmd")
+                                        .args(["/c", "start", "", &url])
+                                        .spawn();
                                     ui.close();
                                 }
                             });
@@ -2315,7 +2335,32 @@ impl ProcState {
                                 }
                                 ui.label(r.pid.to_string());
                                 ui.label(&r.module_name);
-                                ui.label(&r.path);
+                                let path_resp = ui.selectable_label(false, &r.path);
+                                if path_resp.clicked() {
+                                    actions.push(Action::Select(Sel::Pid(r.pid)));
+                                }
+                                if path_resp.double_clicked() && !r.path.is_empty() {
+                                    native::open_file_properties(&r.path);
+                                }
+                                path_resp.context_menu(|ui| {
+                                    if !r.path.is_empty() && ui.button("\u{E946}  Propriedades").clicked() {
+                                        native::open_file_properties(&r.path);
+                                        ui.close();
+                                    }
+                                    if !r.path.is_empty() && ui.button("\u{E8DA}  Abrir local do arquivo").clicked() {
+                                        native::open_location(&r.path);
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui.button("📋  Copiar caminho").clicked() {
+                                        ui.ctx().copy_text(r.path.clone());
+                                        ui.close();
+                                    }
+                                    if ui.button("\u{EA37}  Selecionar processo").clicked() {
+                                        actions.push(Action::Select(Sel::Pid(r.pid)));
+                                        ui.close();
+                                    }
+                                });
                                 ui.end_row();
                             }
                         });
