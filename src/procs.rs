@@ -275,6 +275,7 @@ pub struct ProcState {
     pub suspended_pids: HashSet<u32>,
     pub show_modules_pane: bool,
     pub modules_pane_h: f32,
+    pub table_scroll_x: f32,
     pub selected_proc_modules: Vec<native::ProcessModule>,
     pub last_module_fetch_pid: Option<u32>,
     pub find_handle_dialog_open: bool,
@@ -337,6 +338,7 @@ impl Default for ProcState {
             suspended_pids: HashSet::new(),
             show_modules_pane: false,
             modules_pane_h: 220.0,
+            table_scroll_x: 0.0,
             selected_proc_modules: Vec::new(),
             last_module_fetch_pid: None,
             find_handle_dialog_open: false,
@@ -694,15 +696,10 @@ impl ProcState {
         if (self.last_avail_w - avail_w).abs() > 1.0 || self.last_ncols != ncols {
             if avail_w > total_cols_w {
                 self.col_widths[3] += avail_w - total_cols_w;
-            } else {
-                let excess = total_cols_w - avail_w;
-                let min_cmd_w = 85.0;
-                let reducible = (self.col_widths[3] - min_cmd_w).max(0.0);
-                self.col_widths[3] -= excess.min(reducible);
+                self.w_cmd = self.col_widths[3];
             }
             self.last_avail_w = avail_w;
             self.last_ncols = ncols;
-            self.w_cmd = self.col_widths[3];
         }
 
         let mut xs = [0.0f32; 11];
@@ -712,10 +709,12 @@ impl ProcState {
         }
 
         let table_w = xs[ncols].max(avail_w);
+        let scroll_state = egui::scroll_area::State::load(ui.ctx(), ui.id().with("procs_table_scroll"));
+        let scroll_x = scroll_state.map(|s| s.offset.x).unwrap_or(self.table_scroll_x);
 
         // Header container (60px height gives generous separation between top value and bottom column label)
-        let (hrect, _) = ui.allocate_exact_size(egui::vec2(table_w, 60.0), Sense::hover());
-        let p_hdr = ui.painter_at(hrect);
+        let (hrect, _) = ui.allocate_exact_size(egui::vec2(avail_w, 60.0), Sense::hover());
+        let p_hdr = ui.painter().with_clip_rect(hrect);
         p_hdr.rect_filled(hrect, 0.0, theme::CONTENT_BG);
 
         // Column keys:
@@ -788,10 +787,11 @@ impl ProcState {
 
         // Render header cells
         let metric_base = if vt.enabled { 5 } else { 4 };
+        let h_x0 = hrect.left() - scroll_x;
         for i in 0..ncols {
             let r = Rect::from_min_max(
-                Pos2::new(hrect.left() + xs[i], hrect.top()),
-                Pos2::new(hrect.left() + xs[i + 1], hrect.bottom()),
+                Pos2::new(h_x0 + xs[i], hrect.top()),
+                Pos2::new(h_x0 + xs[i + 1], hrect.bottom()),
             );
             let is_metric = i >= metric_base && i < metric_base + 5;
             let m_idx = if is_metric { i - metric_base } else { 999 };
@@ -803,11 +803,19 @@ impl ProcState {
                 Pos2::new(r.right() - 4.0, r.bottom()),
             );
 
-            let resp = ui.interact(
-                click_r,
-                ui.id().with(("ph", i)),
-                if sortable { Sense::click() } else { Sense::hover() },
-            );
+            let resp = if click_r.intersects(hrect) {
+                ui.interact(
+                    click_r,
+                    ui.id().with(("ph", i)),
+                    if sortable { Sense::click() } else { Sense::hover() },
+                )
+            } else {
+                ui.interact(
+                    Rect::NOTHING,
+                    ui.id().with(("ph", i)),
+                    Sense::hover(),
+                )
+            };
             let btn_r = r.shrink2(egui::vec2(2.0, 3.0));
             if is_sorted {
                 p_hdr.rect_filled(btn_r, 5.0, Color32::from_rgba_unmultiplied(96, 205, 255, 18));
@@ -946,18 +954,22 @@ impl ProcState {
 
         // Bottom border under header
         p_hdr.line_segment(
-            [Pos2::new(hrect.left(), hrect.bottom()), Pos2::new(hrect.left() + table_w, hrect.bottom())],
+            [Pos2::new(hrect.left(), hrect.bottom()), Pos2::new(hrect.right(), hrect.bottom())],
             Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
         );
 
         // Draggable column resizing handles on header dividers for ALL columns
         for i in 0..(ncols.saturating_sub(1)) {
-            let div_x = hrect.left() + xs[i + 1];
+            let div_x = h_x0 + xs[i + 1];
             let handle_rect = Rect::from_min_max(
                 Pos2::new(div_x - 4.0, hrect.top()),
                 Pos2::new(div_x + 4.0, hrect.bottom()),
             );
-            let handle_resp = ui.interact(handle_rect, ui.id().with(("col_resize_handle", i)), Sense::drag());
+            let handle_resp = if div_x >= hrect.left() - 4.0 && div_x <= hrect.right() + 4.0 {
+                ui.interact(handle_rect, ui.id().with(("col_resize_handle", i)), Sense::drag())
+            } else {
+                ui.interact(Rect::NOTHING, ui.id().with(("col_resize_handle", i)), Sense::hover())
+            };
 
             if handle_resp.hovered() || handle_resp.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
@@ -1292,7 +1304,7 @@ impl ProcState {
 
         let mut clicked_pid: Option<u32> = None;
 
-        egui::ScrollArea::vertical()
+        let scroll_out = egui::ScrollArea::both()
             .id_salt("procs_table_scroll")
             .max_height(table_h)
             .auto_shrink([false, false])
@@ -1998,7 +2010,7 @@ impl ProcState {
             }
         }
     });
-
+    self.table_scroll_x = scroll_out.state.offset.x;
         // Splitter / Resize Bar (draggable separator)
         if self.show_modules_pane {
             let (splitter_rect, splitter_resp) = ui.allocate_exact_size(
@@ -2165,7 +2177,7 @@ impl ProcState {
 
                 // ScrollArea for the module rows only!
                 let modules_scroll_h = (modules_pane_h - 28.0 - 26.0 - 10.0).max(60.0);
-                egui::ScrollArea::vertical()
+                egui::ScrollArea::both()
                     .id_salt("modules_table_scroll")
                     .max_height(modules_scroll_h)
                     .auto_shrink([false, false])
