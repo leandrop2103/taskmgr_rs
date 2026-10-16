@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod autoruns;
 mod gpu;
 mod native;
 mod perf;
@@ -27,11 +28,13 @@ pub enum Tab {
     Users,
     Details,
     Services,
+    Logon,
+    ScheduledTasks,
     Settings,
 }
 
 impl Tab {
-    const ALL: [(Tab, &'static str, &'static str); 7] = [
+    const ALL: [(Tab, &'static str, &'static str); 9] = [
         (Tab::Processes, "\u{EDA2}", "Processos"),
         (Tab::Performance, "\u{E9D9}", "Desempenho"),
         (Tab::History, "\u{E81C}", "Histórico de aplicativos"),
@@ -39,6 +42,8 @@ impl Tab {
         (Tab::Users, "\u{E716}", "Usuários"),
         (Tab::Details, "\u{EA37}", "Detalhes"),
         (Tab::Services, "\u{EA86}", "Serviços"),
+        (Tab::Logon, "\u{E77B}", "Logon"),
+        (Tab::ScheduledTasks, "\u{E787}", "Tarefas Agendadas"),
     ];
 }
 
@@ -60,6 +65,8 @@ pub struct App {
     users_tab: tabs::UsersState,
     details: tabs::DetailsState,
     services: tabs::ServicesState,
+    logon: autoruns::LogonState,
+    scheduled_tasks: autoruns::ScheduledTasksState,
     settings: tabs::Settings,
     updater: Updater,
     vt: VtScanner,
@@ -107,6 +114,8 @@ impl App {
             users_tab: tabs::UsersState::default(),
             details: tabs::DetailsState::default(),
             services: tabs::ServicesState::default(),
+            logon: autoruns::LogonState::default(),
+            scheduled_tasks: autoruns::ScheduledTasksState::default(),
             settings: tabs::Settings::default(),
             updater: Updater::default(),
             vt: VtScanner::default(),
@@ -314,6 +323,8 @@ impl eframe::App for App {
                         match t {
                             Tab::Startup => self.startup.reload(),
                             Tab::Services => self.services.reload(),
+                            Tab::Logon => self.logon.reload(),
+                            Tab::ScheduledTasks => self.scheduled_tasks.reload(),
                             _ => {}
                         }
                     }
@@ -368,6 +379,10 @@ impl eframe::App for App {
                         self.details.select_pid(pid);
                         self.tab = Tab::Details;
                     }
+                }
+                Tab::Logon => self.logon.ui(ui, &self.search, &mut toast, &mut self.vt),
+                Tab::ScheduledTasks => {
+                    self.scheduled_tasks.ui(ui, &self.search, &mut toast, &mut self.vt)
                 }
                 Tab::Settings => {
                     tabs::settings_ui(ui, &mut self.settings, &mut self.updater, &mut self.vt)

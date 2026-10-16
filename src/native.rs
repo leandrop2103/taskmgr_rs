@@ -1527,3 +1527,87 @@ pub fn fallback_generic_icon_rgba() -> Option<(usize, usize, Vec<u8>)> {
     }
     Some((size, size, buf))
 }
+
+#[repr(C)]
+struct WINTRUST_FILE_INFO {
+    cb_struct: u32,
+    pcwsz_file_path: *const u16,
+    h_file: windows::Win32::Foundation::HANDLE,
+    pg_known_subject: *const std::ffi::c_void,
+}
+
+#[repr(C)]
+struct WINTRUST_DATA {
+    cb_struct: u32,
+    p_policy_callback_data: *mut std::ffi::c_void,
+    p_sip_client_data: *mut std::ffi::c_void,
+    dw_ui_choice: u32,
+    fdw_revocation_checks: u32,
+    dw_union_choice: u32,
+    p_file: *mut WINTRUST_FILE_INFO,
+    dw_state_action: u32,
+    h_wvt_state_data: windows::Win32::Foundation::HANDLE,
+    pwsz_url_reference: *mut u16,
+    dw_prov_flags: u32,
+    dw_ui_context: u32,
+    p_signature_settings: *mut std::ffi::c_void,
+}
+
+/// Verifies whether the specified executable or DLL has a valid digital signature (Authenticode).
+pub fn verify_file_signature(path: &str) -> bool {
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::core::{s, PCWSTR};
+
+    if path.is_empty() || !std::path::Path::new(path).exists() {
+        return false;
+    }
+
+    unsafe {
+        let wintrust_wide: Vec<u16> = "wintrust.dll\0".encode_utf16().collect();
+        let Ok(h_mod) = LoadLibraryW(PCWSTR(wintrust_wide.as_ptr())) else {
+            return false;
+        };
+        let Some(proc) = GetProcAddress(h_mod, s!("WinVerifyTrust")) else {
+            return false;
+        };
+        type WinVerifyTrustFn = unsafe extern "system" fn(
+            hwnd: isize,
+            action_id: *const [u8; 16],
+            data: *mut WINTRUST_DATA,
+        ) -> i32;
+        let win_verify_trust: WinVerifyTrustFn = std::mem::transmute(proc);
+
+        let wide_path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut file_info = WINTRUST_FILE_INFO {
+            cb_struct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+            pcwsz_file_path: wide_path.as_ptr(),
+            h_file: windows::Win32::Foundation::HANDLE::default(),
+            pg_known_subject: std::ptr::null(),
+        };
+
+        let mut data = WINTRUST_DATA {
+            cb_struct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+            p_policy_callback_data: std::ptr::null_mut(),
+            p_sip_client_data: std::ptr::null_mut(),
+            dw_ui_choice: 2, // WTD_UI_NONE
+            fdw_revocation_checks: 0, // WTD_REVOKE_NONE
+            dw_union_choice: 1, // WTD_CHOICE_FILE
+            p_file: &mut file_info,
+            dw_state_action: 0,
+            h_wvt_state_data: windows::Win32::Foundation::HANDLE::default(),
+            pwsz_url_reference: std::ptr::null_mut(),
+            dw_prov_flags: 0x00000080 | 0x00000100 | 0x00001000,
+            dw_ui_context: 0,
+            p_signature_settings: std::ptr::null_mut(),
+        };
+
+        // WINTRUST_ACTION_GENERIC_VERIFY_V2 = {00aac56b-cd44-11d0-8cc2-00c04fc295ee}
+        let action_guid: [u8; 16] = [
+            0x6b, 0xc5, 0xaa, 0x00, 0x44, 0xcd, 0xd0, 0x11, 0x8c, 0xc2, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee,
+        ];
+
+        let status = win_verify_trust(0, &action_guid, &mut data);
+        status == 0
+    }
+}
+
