@@ -20,6 +20,7 @@ pub struct Cell {
     pub t: String,
     pub n: f64,
     pub heat: f32,
+    pub color: Option<Color32>,
 }
 
 pub fn txt(t: impl Into<String>) -> Cell {
@@ -27,6 +28,15 @@ pub fn txt(t: impl Into<String>) -> Cell {
         t: t.into(),
         n: 0.0,
         heat: 0.0,
+        color: None,
+    }
+}
+pub fn col_txt(t: impl Into<String>, color: Color32) -> Cell {
+    Cell {
+        t: t.into(),
+        n: 0.0,
+        heat: 0.0,
+        color: Some(color),
     }
 }
 pub fn num(t: impl Into<String>, n: f64, heat: f32) -> Cell {
@@ -34,6 +44,7 @@ pub fn num(t: impl Into<String>, n: f64, heat: f32) -> Cell {
         t: t.into(),
         n,
         heat,
+        color: None,
     }
 }
 
@@ -336,7 +347,8 @@ impl Table {
                         };
 
                         let p_cell = ui.painter().with_clip_rect(cr.shrink2(egui::vec2(2.0, 0.0)));
-                        p_cell.text(pos, al, truncated, font_normal.clone(), theme::TEXT);
+                        let text_color = cell.color.unwrap_or(theme::TEXT);
+                        p_cell.text(pos, al, truncated, font_normal.clone(), text_color);
 
                         // Vertical cell divider
                         p.line_segment(
@@ -1019,6 +1031,11 @@ impl StartupState {
                     .and_then(|opt| opt.as_ref())
                     .or(self.generic_icon.as_ref())
                     .map(|t| t.id());
+                let (status_text, status_color) = if i.enabled {
+                    ("Habilitado", Color32::from_rgb(0x58, 0xd6, 0x8d))
+                } else {
+                    ("Desabilitado", Color32::from_rgb(0xff, 0x6b, 0x6b))
+                };
                 TRow {
                     id: i.id.clone(),
                     icon: icon_tex_id,
@@ -1029,7 +1046,7 @@ impl StartupState {
                         } else {
                             &i.publisher
                         }),
-                        txt(if i.enabled { "Habilitado" } else { "Desabilitado" }),
+                        col_txt(status_text, status_color),
                         txt(impact),
                         txt(i.scope),
                         txt(&i.command),

@@ -165,6 +165,7 @@ pub struct ProcState {
     pub open_props_pid: Option<u32>,
     service_pids: HashSet<u32>,
     last_svc_refresh: Option<std::time::Instant>,
+    last_avail_w: f32,
 }
 
 impl Default for ProcState {
@@ -198,6 +199,7 @@ impl Default for ProcState {
             open_props_pid: None,
             service_pids: HashSet::new(),
             last_svc_refresh: None,
+            last_avail_w: 0.0,
         }
     }
 }
@@ -427,13 +429,21 @@ impl ProcState {
             }
         }
 
-        // Stick the resource value columns to the right edge ("colar do lado direito"):
-        // Column 0 (Nome) expands dynamically to absorb any remaining horizontal width so that
-        // the rightmost column reaches exactly the right margin of the available window.
-        let other_cols_w: f32 = (1..ncols).map(|i| self.col_widths[i]).sum();
         let avail_w = ui.available_width();
-        if avail_w > other_cols_w + 160.0 {
-            self.col_widths[0] = avail_w - other_cols_w;
+        let total_cols_w: f32 = (0..ncols).map(|i| self.col_widths[i]).sum();
+
+        // When the window opens or changes width (e.g. maximized or resized),
+        // Column 0 (Nome) absorbs the difference so columns stick flush to the right border.
+        // During column divider dragging, last_avail_w == avail_w, so col_widths[0] is NOT overwritten,
+        // ensuring dragging dividers to the right cleanly widens columns to the right without inversion.
+        if (self.last_avail_w - avail_w).abs() > 1.0 {
+            if avail_w > total_cols_w {
+                self.col_widths[0] += avail_w - total_cols_w;
+            } else if self.last_avail_w > 0.0 && avail_w < self.last_avail_w {
+                let diff = self.last_avail_w - avail_w;
+                self.col_widths[0] = (self.col_widths[0] - diff).max(160.0);
+            }
+            self.last_avail_w = avail_w;
         }
 
         let mut xs = [0.0f32; 11];

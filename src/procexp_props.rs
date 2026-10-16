@@ -60,6 +60,13 @@ pub struct NetEndpoint {
     pub state: &'static str,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum StringsSource {
+    #[default]
+    Image,
+    Memory,
+}
+
 #[derive(Clone, Default)]
 pub struct PrivEntry {
     pub name: String,
@@ -72,6 +79,7 @@ pub struct ProcPropsWindow {
     pub pid: u32,
     pub exe_name: String,
     pub tab: PropTab,
+    pub strings_source: StringsSource,
     pub icon_tex: Option<egui::TextureHandle>,
 
     // Static / Image tab info
@@ -252,6 +260,7 @@ impl ProcPropsWindow {
             privileges,
             env_vars,
             env_filter: String::new(),
+            strings_source: StringsSource::Image,
             strings_list: Vec::new(),
             strings_filter: String::new(),
             strings_loaded: false,
@@ -384,7 +393,10 @@ impl ProcPropsWindow {
             self.tcp_endpoints = query_process_tcp_udp(self.pid);
         }
         if matches!(self.tab, PropTab::Strings) && !self.strings_loaded {
-            self.strings_list = extract_binary_strings(&self.path);
+            self.strings_list = match self.strings_source {
+                StringsSource::Image => extract_image_strings(&self.path),
+                StringsSource::Memory => extract_memory_strings(self.pid),
+            };
             self.strings_loaded = true;
         }
     }
@@ -844,7 +856,7 @@ impl ProcPropsWindow {
     fn ui_tcp_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new(format!("Conexões Ativas: {}", self.tcp_endpoints.len()))
+                egui::RichText::new(format!("Conexões / Endpoints Ativos: {}", self.tcp_endpoints.len()))
                     .size(12.5)
                     .strong(),
             );
@@ -855,14 +867,28 @@ impl ProcPropsWindow {
             });
         });
         ui.separator();
+
+        if self.tcp_endpoints.is_empty() {
+            ui.add_space(30.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    egui::RichText::new("Nenhuma conexão TCP ou socket UDP ativo para este processo.")
+                        .size(12.5)
+                        .color(theme::TEXT_DIM),
+                );
+            });
+            return;
+        }
+
+        let font = FontId::monospace(11.0);
         egui::ScrollArea::vertical()
             .id_salt("prop_tcp_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Grid::new("prop_tcp_grid")
                     .striped(true)
-                    .min_col_width(80.0)
-                    .max_col_width(180.0)
+                    .min_col_width(60.0)
+                    .max_col_width(220.0)
                     .show(ui, |ui| {
                         ui.label(egui::RichText::new("Protocolo").strong());
                         ui.label(egui::RichText::new("Endereço Local").strong());
@@ -871,10 +897,29 @@ impl ProcPropsWindow {
                         ui.end_row();
 
                         for ep in &self.tcp_endpoints {
-                            ui.label(ep.proto);
-                            ui.label(&ep.local);
-                            ui.label(&ep.remote);
-                            ui.label(ep.state);
+                            let proto_col = match ep.proto {
+                                "TCP" => Color32::from_rgb(0x60, 0xcd, 0xff),
+                                "TCPv6" => Color32::from_rgb(0x38, 0xb6, 0xff),
+                                "UDP" => Color32::from_rgb(0x58, 0xd6, 0x8d),
+                                "UDPv6" => Color32::from_rgb(0x2e, 0xcc, 0x71),
+                                _ => theme::TEXT_DIM,
+                            };
+                            let state_col = match ep.state {
+                                "ESTABLISHED" => Color32::from_rgb(0x58, 0xd6, 0x8d),
+                                "LISTENING" => Color32::from_rgb(0xfc, 0xc4, 0x19),
+                                "TIME_WAIT" | "CLOSE_WAIT" => Color32::from_rgb(0xff, 0xa0, 0x60),
+                                "SYN_SENT" | "SYN_RCVD" => Color32::from_rgb(0x60, 0xcd, 0xff),
+                                _ => theme::TEXT_DIM,
+                            };
+                            let loc_trunc = crate::procs::ellipsize(ui, &ep.local, &font, 190.0);
+                            let rem_trunc = crate::procs::ellipsize(ui, &ep.remote, &font, 190.0);
+
+                            ui.label(egui::RichText::new(ep.proto).monospace().color(proto_col).size(11.0));
+                            ui.label(egui::RichText::new(loc_trunc).monospace().size(11.0))
+                                .on_hover_text(&ep.local);
+                            ui.label(egui::RichText::new(rem_trunc).monospace().size(11.0))
+                                .on_hover_text(&ep.remote);
+                            ui.label(egui::RichText::new(ep.state).monospace().color(state_col).size(11.0));
                             ui.end_row();
                         }
                     });
@@ -961,12 +1006,24 @@ impl ProcPropsWindow {
 
     fn ui_strings_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            ui.label("Origem:");
+            if ui.radio_value(&mut self.strings_source, StringsSource::Image, "Imagem").clicked() {
+                self.strings_loaded = false;
+            }
+            if ui.radio_value(&mut self.strings_source, StringsSource::Memory, "Memória").clicked() {
+                self.strings_loaded = false;
+            }
+            ui.add_space(8.0);
             ui.label("Filtro:");
             ui.add(
                 egui::TextEdit::singleline(&mut self.strings_filter)
-                    .hint_text("Filtrar strings legíveis...")
-                    .desired_width(280.0),
+                    .hint_text("Filtrar strings...")
+                    .desired_width(170.0),
             );
+            ui.add_space(4.0);
+            if procexp_action_btn(ui, "Atualizar", 72.0).clicked() {
+                self.strings_loaded = false;
+            }
             ui.label(
                 egui::RichText::new(format!("({} strings)", self.strings_list.len()))
                     .size(11.5)
@@ -974,6 +1031,31 @@ impl ProcPropsWindow {
             );
         });
         ui.separator();
+
+        if !self.strings_loaded {
+            self.strings_list = match self.strings_source {
+                StringsSource::Image => extract_image_strings(&self.path),
+                StringsSource::Memory => extract_memory_strings(self.pid),
+            };
+            self.strings_loaded = true;
+        }
+
+        if self.strings_list.is_empty() {
+            ui.add_space(30.0);
+            ui.vertical_centered(|ui| {
+                let msg = match self.strings_source {
+                    StringsSource::Image => "Nenhuma string extraída do arquivo em disco (ou acesso indisponível). Tente a opção 'Memória'.",
+                    StringsSource::Memory => "Nenhuma string extraída da memória virtual (processo protegido ou acesso negado).",
+                };
+                ui.label(
+                    egui::RichText::new(msg)
+                        .size(12.5)
+                        .color(theme::TEXT_DIM),
+                );
+            });
+            return;
+        }
+
         let q = self.strings_filter.to_lowercase();
         let filtered: Vec<&String> = self
             .strings_list
@@ -1694,11 +1776,46 @@ struct MibTcpRowOwnerPid {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+struct MibTcp6RowOwnerPid {
+    uc_local_addr: [u8; 16],
+    dw_local_scope_id: u32,
+    dw_local_port: u32,
+    uc_remote_addr: [u8; 16],
+    dw_remote_scope_id: u32,
+    dw_remote_port: u32,
+    dw_state: u32,
+    dw_owning_pid: u32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct MibUdpRowOwnerPid {
     local_addr: u32,
     local_port: u32,
     owning_pid: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MibUdp6RowOwnerPid {
+    uc_local_addr: [u8; 16],
+    dw_local_scope_id: u32,
+    dw_local_port: u32,
+    dw_owning_pid: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct MemoryBasicInformation {
+    base_address: *mut c_void,
+    allocation_base: *mut c_void,
+    allocation_protect: u32,
+    partition_id: u16,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    type_: u32,
 }
 
 #[link(name = "iphlpapi")]
@@ -1721,49 +1838,80 @@ unsafe extern "system" {
     ) -> u32;
 }
 
-fn fmt_ipv4_port(addr_be: u32, port_be: u32) -> String {
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn VirtualQueryEx(
+        h_process: HANDLE,
+        lp_address: *const c_void,
+        lp_buffer: *mut MemoryBasicInformation,
+        dw_length: usize,
+    ) -> usize;
+
+    fn ReadProcessMemory(
+        h_process: HANDLE,
+        lp_base_address: *const c_void,
+        lp_buffer: *mut c_void,
+        n_size: usize,
+        lp_number_of_bytes_read: *mut usize,
+    ) -> i32;
+}
+
+fn tcp_state_str(state: u32) -> &'static str {
+    match state {
+        1 => "CLOSED",
+        2 => "LISTENING",
+        3 => "SYN_SENT",
+        4 => "SYN_RCVD",
+        5 => "ESTABLISHED",
+        6 => "FIN_WAIT1",
+        7 => "FIN_WAIT2",
+        8 => "CLOSE_WAIT",
+        9 => "CLOSING",
+        10 => "LAST_ACK",
+        11 => "TIME_WAIT",
+        12 => "DELETE_TCB",
+        _ => "UNKNOWN",
+    }
+}
+
+fn fmt_ipv4_port(addr_be: u32, port_raw: u32) -> String {
     let b = addr_be.to_ne_bytes();
-    let port = u16::from_be(port_be as u16);
+    let port = u16::from_be(port_raw as u16);
     format!("{}.{}.{}.{}:{}", b[0], b[1], b[2], b[3], port)
+}
+
+fn fmt_ipv6_port(addr: [u8; 16], port_raw: u32) -> String {
+    let ip = std::net::Ipv6Addr::from(addr);
+    let port = u16::from_be(port_raw as u16);
+    format!("[{}]:{}", ip, port)
 }
 
 fn query_process_tcp_udp(target_pid: u32) -> Vec<NetEndpoint> {
     let mut out = Vec::new();
     unsafe {
-        // TCP IPv4 (AF_INET = 2, TCP_TABLE_OWNER_PID_ALL = 5)
+        // 1. TCP IPv4 (AF_INET = 2, TCP_TABLE_OWNER_PID_ALL = 5)
         let mut sz = 0u32;
         let _ = GetExtendedTcpTable(std::ptr::null_mut(), &mut sz, 1, 2, 5, 0);
         if sz >= 4 {
-            let mut buf = vec![0u32; (sz as usize).div_ceil(4) + 16];
-            sz = (buf.len() * 4) as u32;
-            if GetExtendedTcpTable(buf.as_mut_ptr() as *mut c_void, &mut sz, 1, 2, 5, 0) == 0 {
-                let count = buf[0] as usize;
-                let max_rows = (buf.len().saturating_sub(1)) / 6;
-                let rows = std::slice::from_raw_parts(
-                    buf.as_ptr().add(1) as *const MibTcpRowOwnerPid,
-                    count.min(max_rows),
-                );
+            let mut buf = vec![0u8; sz as usize + 1024];
+            let mut actual_sz = buf.len() as u32;
+            if GetExtendedTcpTable(buf.as_mut_ptr() as *mut c_void, &mut actual_sz, 1, 2, 5, 0) == 0 {
+                let count = *(buf.as_ptr() as *const u32) as usize;
+                let row_ptr = buf.as_ptr().add(4) as *const MibTcpRowOwnerPid;
+                let max_rows = (buf.len().saturating_sub(4)) / std::mem::size_of::<MibTcpRowOwnerPid>();
+                let rows = std::slice::from_raw_parts(row_ptr, count.min(max_rows));
                 for r in rows {
                     if r.owning_pid == target_pid {
-                        let st = match r.state {
-                            1 => "CLOSED",
-                            2 => "LISTENING",
-                            3 => "SYN_SENT",
-                            4 => "SYN_RCVD",
-                            5 => "ESTABLISHED",
-                            6 => "FIN_WAIT1",
-                            7 => "FIN_WAIT2",
-                            8 => "CLOSE_WAIT",
-                            9 => "CLOSING",
-                            10 => "LAST_ACK",
-                            11 => "TIME_WAIT",
-                            12 => "DELETE_TCB",
-                            _ => "UNKNOWN",
+                        let st = tcp_state_str(r.state);
+                        let remote = if r.state == 2 {
+                            "*:*".to_string()
+                        } else {
+                            fmt_ipv4_port(r.remote_addr, r.remote_port)
                         };
                         out.push(NetEndpoint {
                             proto: "TCP",
                             local: fmt_ipv4_port(r.local_addr, r.local_port),
-                            remote: fmt_ipv4_port(r.remote_addr, r.remote_port),
+                            remote,
                             state: st,
                         });
                     }
@@ -1771,26 +1919,78 @@ fn query_process_tcp_udp(target_pid: u32) -> Vec<NetEndpoint> {
             }
         }
 
-        // UDP IPv4 (AF_INET = 2, UDP_TABLE_OWNER_PID = 1)
+        // 2. TCP IPv6 (AF_INET6 = 23, TCP_TABLE_OWNER_PID_ALL = 5)
+        let mut sz6 = 0u32;
+        let _ = GetExtendedTcpTable(std::ptr::null_mut(), &mut sz6, 1, 23, 5, 0);
+        if sz6 >= 4 {
+            let mut buf6 = vec![0u8; sz6 as usize + 1024];
+            let mut actual_sz = buf6.len() as u32;
+            if GetExtendedTcpTable(buf6.as_mut_ptr() as *mut c_void, &mut actual_sz, 1, 23, 5, 0) == 0 {
+                let count = *(buf6.as_ptr() as *const u32) as usize;
+                let row_ptr = buf6.as_ptr().add(4) as *const MibTcp6RowOwnerPid;
+                let max_rows = (buf6.len().saturating_sub(4)) / std::mem::size_of::<MibTcp6RowOwnerPid>();
+                let rows = std::slice::from_raw_parts(row_ptr, count.min(max_rows));
+                for r in rows {
+                    if r.dw_owning_pid == target_pid {
+                        let st = tcp_state_str(r.dw_state);
+                        let remote = if r.dw_state == 2 {
+                            "*:*".to_string()
+                        } else {
+                            fmt_ipv6_port(r.uc_remote_addr, r.dw_remote_port)
+                        };
+                        out.push(NetEndpoint {
+                            proto: "TCPv6",
+                            local: fmt_ipv6_port(r.uc_local_addr, r.dw_local_port),
+                            remote,
+                            state: st,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 3. UDP IPv4 (AF_INET = 2, UDP_TABLE_OWNER_PID = 1)
         let mut usz = 0u32;
         let _ = GetExtendedUdpTable(std::ptr::null_mut(), &mut usz, 1, 2, 1, 0);
         if usz >= 4 {
-            let mut ubuf = vec![0u32; (usz as usize).div_ceil(4) + 16];
-            usz = (ubuf.len() * 4) as u32;
-            if GetExtendedUdpTable(ubuf.as_mut_ptr() as *mut c_void, &mut usz, 1, 2, 1, 0) == 0 {
-                let count = ubuf[0] as usize;
-                let max_rows = (ubuf.len().saturating_sub(1)) / 3;
-                let rows = std::slice::from_raw_parts(
-                    ubuf.as_ptr().add(1) as *const MibUdpRowOwnerPid,
-                    count.min(max_rows),
-                );
+            let mut ubuf = vec![0u8; usz as usize + 1024];
+            let mut actual_sz = ubuf.len() as u32;
+            if GetExtendedUdpTable(ubuf.as_mut_ptr() as *mut c_void, &mut actual_sz, 1, 2, 1, 0) == 0 {
+                let count = *(ubuf.as_ptr() as *const u32) as usize;
+                let row_ptr = ubuf.as_ptr().add(4) as *const MibUdpRowOwnerPid;
+                let max_rows = (ubuf.len().saturating_sub(4)) / std::mem::size_of::<MibUdpRowOwnerPid>();
+                let rows = std::slice::from_raw_parts(row_ptr, count.min(max_rows));
                 for r in rows {
                     if r.owning_pid == target_pid {
                         out.push(NetEndpoint {
                             proto: "UDP",
                             local: fmt_ipv4_port(r.local_addr, r.local_port),
                             remote: "*:*".to_string(),
-                            state: "",
+                            state: "—",
+                        });
+                    }
+                }
+            }
+        }
+
+        // 4. UDP IPv6 (AF_INET6 = 23, UDP_TABLE_OWNER_PID = 1)
+        let mut usz6 = 0u32;
+        let _ = GetExtendedUdpTable(std::ptr::null_mut(), &mut usz6, 1, 23, 1, 0);
+        if usz6 >= 4 {
+            let mut ubuf6 = vec![0u8; usz6 as usize + 1024];
+            let mut actual_sz = ubuf6.len() as u32;
+            if GetExtendedUdpTable(ubuf6.as_mut_ptr() as *mut c_void, &mut actual_sz, 1, 23, 1, 0) == 0 {
+                let count = *(ubuf6.as_ptr() as *const u32) as usize;
+                let row_ptr = ubuf6.as_ptr().add(4) as *const MibUdp6RowOwnerPid;
+                let max_rows = (ubuf6.len().saturating_sub(4)) / std::mem::size_of::<MibUdp6RowOwnerPid>();
+                let rows = std::slice::from_raw_parts(row_ptr, count.min(max_rows));
+                for r in rows {
+                    if r.dw_owning_pid == target_pid {
+                        out.push(NetEndpoint {
+                            proto: "UDPv6",
+                            local: fmt_ipv6_port(r.uc_local_addr, r.dw_local_port),
+                            remote: "*:*".to_string(),
+                            state: "—",
                         });
                     }
                 }
@@ -1800,30 +2000,128 @@ fn query_process_tcp_udp(target_pid: u32) -> Vec<NetEndpoint> {
     out
 }
 
-fn extract_binary_strings(path: &str) -> Vec<String> {
-    use std::io::Read;
-    let mut out = Vec::new();
-    let Ok(mut f) = std::fs::File::open(path) else {
-        return out;
-    };
-    let mut buf = vec![0u8; 512 * 1024]; // Read first 512 KB for instant responsiveness
-    let Ok(n) = f.read(&mut buf) else {
-        return out;
-    };
-    let slice = &buf[..n];
+fn extract_strings_from_bytes(bytes: &[u8], out: &mut Vec<String>, max_strings: usize, min_len: usize) {
+    if out.len() >= max_strings {
+        return;
+    }
+
+    // 1. ASCII strings
     let mut cur = String::new();
-    for &b in slice {
-        if (0x20..=0x7E).contains(&b) {
+    for &b in bytes {
+        if (0x20..=0x7E).contains(&b) || b == b'\t' {
             cur.push(b as char);
         } else {
-            if cur.len() >= 5 {
+            if cur.len() >= min_len {
                 out.push(cur.clone());
-                if out.len() >= 1500 {
-                    break;
+                if out.len() >= max_strings {
+                    return;
                 }
             }
             cur.clear();
         }
+    }
+    if cur.len() >= min_len && out.len() < max_strings {
+        out.push(cur);
+        if out.len() >= max_strings {
+            return;
+        }
+    }
+
+    // 2. UTF-16LE strings (scan with both even and odd alignment)
+    for offset in 0..2 {
+        let mut cur_u16 = String::new();
+        let mut i = offset;
+        while i + 1 < bytes.len() {
+            let b0 = bytes[i];
+            let b1 = bytes[i + 1];
+            if b1 == 0 && ((0x20..=0x7E).contains(&b0) || b0 == b'\t') {
+                cur_u16.push(b0 as char);
+            } else {
+                if cur_u16.len() >= min_len {
+                    out.push(cur_u16.clone());
+                    if out.len() >= max_strings {
+                        return;
+                    }
+                }
+                cur_u16.clear();
+            }
+            i += 2;
+        }
+        if cur_u16.len() >= min_len && out.len() < max_strings {
+            out.push(cur_u16);
+            if out.len() >= max_strings {
+                return;
+            }
+        }
+    }
+}
+
+fn extract_image_strings(path: &str) -> Vec<String> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    let Ok(f) = std::fs::File::open(path) else {
+        return out;
+    };
+    let mut reader = f.take(8 * 1024 * 1024); // Read up to 8 MB
+    let mut buf = Vec::new();
+    if reader.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+        extract_strings_from_bytes(&buf, &mut out, 25_000, 4);
+    }
+    out
+}
+
+fn extract_memory_strings(pid: u32) -> Vec<String> {
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) else {
+            return out;
+        };
+
+        let mut addr: usize = 0x10000;
+        let mut mbi = MemoryBasicInformation::default();
+        let mbi_sz = std::mem::size_of::<MemoryBasicInformation>();
+        let mut chunk = vec![0u8; 64 * 1024];
+
+        while addr < 0x7FFF_FFFF_0000 {
+            let q = VirtualQueryEx(h, addr as *const c_void, &mut mbi, mbi_sz);
+            if q == 0 || mbi.region_size == 0 {
+                break;
+            }
+
+            let is_committed = mbi.state == 0x1000; // MEM_COMMIT
+            let is_readable = (mbi.protect & 0x01) == 0 && (mbi.protect & 0x100) == 0; // Not NOACCESS, not GUARD
+
+            if is_committed && is_readable {
+                let mut reg_offset = 0usize;
+                let reg_len = mbi.region_size.min(16 * 1024 * 1024); // Cap scan per region
+                while reg_offset < reg_len && out.len() < 25_000 {
+                    let to_read = chunk.len().min(reg_len - reg_offset);
+                    let mut bytes_read = 0usize;
+                    let ok = ReadProcessMemory(
+                        h,
+                        (addr + reg_offset) as *const c_void,
+                        chunk.as_mut_ptr() as *mut c_void,
+                        to_read,
+                        &mut bytes_read,
+                    );
+                    if ok != 0 && bytes_read > 0 {
+                        extract_strings_from_bytes(&chunk[..bytes_read], &mut out, 25_000, 4);
+                    }
+                    reg_offset += chunk.len();
+                }
+                if out.len() >= 25_000 {
+                    break;
+                }
+            }
+
+            let next_addr = (mbi.base_address as usize).saturating_add(mbi.region_size);
+            if next_addr <= addr {
+                break;
+            }
+            addr = next_addr;
+        }
+
+        let _ = CloseHandle(h);
     }
     out
 }
