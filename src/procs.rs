@@ -166,6 +166,7 @@ pub struct ProcState {
     service_pids: HashSet<u32>,
     last_svc_refresh: Option<std::time::Instant>,
     last_avail_w: f32,
+    last_ncols: usize,
 }
 
 impl Default for ProcState {
@@ -189,7 +190,7 @@ impl Default for ProcState {
             generic_icon: None,
             // Value columns placed on the right side, docked flush to the right edge:
             // [0: Nome, 1: Nome do processo, 2: PID, 3: Linha de comando, 4: CPU, 5: Memória, 6: Disco, 7: Rede, 8: GPU, 9: VirusTotal]
-            col_widths: [260.0, 115.0, 56.0, 140.0, 76.0, 86.0, 78.0, 76.0, 76.0, 112.0],
+            col_widths: [220.0, 115.0, 56.0, 240.0, 76.0, 86.0, 78.0, 76.0, 76.0, 112.0],
             mem_display: MetricDisplay::Percentage,
             disk_display: MetricDisplay::Percentage,
             net_display: MetricDisplay::Percentage,
@@ -200,6 +201,7 @@ impl Default for ProcState {
             service_pids: HashSet::new(),
             last_svc_refresh: None,
             last_avail_w: 0.0,
+            last_ncols: 0,
         }
     }
 }
@@ -432,18 +434,22 @@ impl ProcState {
         let avail_w = ui.available_width();
         let total_cols_w: f32 = (0..ncols).map(|i| self.col_widths[i]).sum();
 
-        // When the window opens or changes width (e.g. maximized or resized),
-        // Column 0 (Nome) absorbs the difference so columns stick flush to the right border.
-        // During column divider dragging, last_avail_w == avail_w, so col_widths[0] is NOT overwritten,
-        // ensuring dragging dividers to the right cleanly widens columns to the right without inversion.
-        if (self.last_avail_w - avail_w).abs() > 1.0 {
+        // Column 3 (Linha de comando) is the most expanded column, absorbing extra horizontal space
+        // so resource values (CPU, Memória, Disco, Rede, GPU, VirusTotal) stay docked flush to the right edge
+        // while process info (Nome, Nome do processo, PID) remains anchored on the left side.
+        // During manual column divider dragging, last_avail_w == avail_w, so col_widths[3] is not overwritten,
+        // ensuring dragging dividers cleanly widens columns without inversion.
+        if (self.last_avail_w - avail_w).abs() > 1.0 || self.last_ncols != ncols {
             if avail_w > total_cols_w {
-                self.col_widths[0] += avail_w - total_cols_w;
-            } else if self.last_avail_w > 0.0 && avail_w < self.last_avail_w {
-                let diff = self.last_avail_w - avail_w;
-                self.col_widths[0] = (self.col_widths[0] - diff).max(160.0);
+                self.col_widths[3] += avail_w - total_cols_w;
+            } else {
+                let excess = total_cols_w - avail_w;
+                let min_cmd_w = 85.0;
+                let reducible = (self.col_widths[3] - min_cmd_w).max(0.0);
+                self.col_widths[3] -= excess.min(reducible);
             }
             self.last_avail_w = avail_w;
+            self.last_ncols = ncols;
         }
 
         let mut xs = [0.0f32; 11];
@@ -704,10 +710,13 @@ impl ProcState {
 
             if handle_resp.double_clicked() {
                 self.col_widths[i] = match i {
-                    0 => 260.0,
+                    0 => 220.0,
                     1 => 115.0,
                     2 => 56.0,
-                    3 => 140.0,
+                    3 => {
+                        let other: f32 = (0..ncols).filter(|&k| k != 3).map(|k| self.col_widths[k]).sum();
+                        (avail_w - other).max(85.0)
+                    }
                     4 => 76.0,
                     5 => 86.0,
                     6 => 78.0,
@@ -1030,6 +1039,18 @@ impl ProcState {
                             ],
                             Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
                         );
+
+                        if col_idx == 3 && !t.is_empty() {
+                            let tip = t.to_string();
+                            ui.interact(
+                                cell_rect,
+                                ui.id().with(("cmd_tip", target_pid, i)),
+                                Sense::hover(),
+                            )
+                            .on_hover_ui(move |ui| {
+                                ui.label(egui::RichText::new(tip).monospace().size(11.5));
+                            });
+                        }
                     }
 
                     // Columns 4..=8: CPU, Memória, Disco, Rede, GPU (docked on the right side)
