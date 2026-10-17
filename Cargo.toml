@@ -31,8 +31,8 @@ windows = { version = "0.62.2", features = [
 winres = "0.1"
 
 [profile.release]
-opt-level = "s"
-lto = "thin"
-codegen-units = 8
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
 panic = "abort"
 strip = true

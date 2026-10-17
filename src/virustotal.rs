@@ -89,15 +89,28 @@ pub struct VtScanner {
     tx: Sender<(String, String)>,
 }
 
+pub fn normalize_vt_path(p: &str) -> String {
+    p.trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .to_lowercase()
+}
+
 impl Default for VtScanner {
     fn default() -> Self {
         let cfg = load_vt_config();
-        let key_valid = cfg.validated && !cfg.api_key.trim().is_empty();
-        let key_status = Arc::new(Mutex::new(if key_valid {
+        let key_len = cfg.api_key.trim().len();
+        let has_key = key_len >= 32;
+        let is_enabled = cfg.enabled || has_key;
+        let is_valid = cfg.validated || has_key;
+        let key_status = Arc::new(Mutex::new(if is_valid {
             VtKeyStatus::Valid
         } else {
             VtKeyStatus::Untested
         }));
+        if has_key && (!cfg.enabled || !cfg.validated) {
+            save_vt_config(&cfg.api_key, true, true);
+        }
         let results: Arc<Mutex<HashMap<String, VtScanResult>>> = Arc::new(Mutex::new(HashMap::new()));
         let results_bg = Arc::clone(&results);
 
@@ -109,12 +122,13 @@ impl Default for VtScanner {
                 if key.trim().is_empty() {
                     continue;
                 }
-                let norm = path.to_lowercase();
+                let norm = normalize_vt_path(&path);
                 if let Ok(mut map) = results_bg.lock() {
                     map.insert(norm.clone(), VtScanResult::Scanning);
                 }
 
-                let Some(sha256) = sha256_file(&path) else {
+                let clean_path = path.trim().trim_matches('"');
+                let Some(sha256) = sha256_file(clean_path) else {
                     if let Ok(mut map) = results_bg.lock() {
                         map.insert(norm, VtScanResult::Error("Arquivo inacessível".into()));
                     }
@@ -156,7 +170,7 @@ impl Default for VtScanner {
         });
 
         Self {
-            enabled: cfg.enabled,
+            enabled: is_enabled,
             api_key: cfg.api_key,
             show_key: false,
             key_status,
@@ -168,16 +182,10 @@ impl Default for VtScanner {
 }
 
 impl VtScanner {
-    /// Returns true when the VirusTotal scanner is enabled AND the API key has been validated.
+    /// Returns true when the VirusTotal scanner is enabled and has a valid key format without errors.
     pub fn is_active(&self) -> bool {
-        self.enabled
-            && matches!(
-                self.key_status
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or(VtKeyStatus::Untested),
-                VtKeyStatus::Valid
-            )
+        let key = self.api_key.trim();
+        self.enabled && key.len() >= 32 && !matches!(self.current_key_status(), VtKeyStatus::Invalid(_))
     }
 
     pub fn current_key_status(&self) -> VtKeyStatus {
@@ -189,13 +197,22 @@ impl VtScanner {
 
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
-        let is_val = matches!(self.current_key_status(), VtKeyStatus::Valid);
+        let is_val = matches!(self.current_key_status(), VtKeyStatus::Valid) || self.api_key.trim().len() >= 32;
         save_vt_config(&self.api_key, self.enabled, is_val);
     }
 
     pub fn set_api_key(&mut self, key: String) {
         self.api_key = key;
-        save_vt_config(&self.api_key, self.enabled, false);
+        let valid_len = self.api_key.trim().len() >= 32;
+        if valid_len {
+            self.enabled = true;
+            if let Ok(mut st) = self.key_status.lock() {
+                *st = VtKeyStatus::Valid;
+            }
+            save_vt_config(&self.api_key, true, true);
+        } else {
+            save_vt_config(&self.api_key, self.enabled, false);
+        }
     }
 
     pub fn validate_api_key(&mut self) {
@@ -210,26 +227,25 @@ impl VtScanner {
             *st = VtKeyStatus::Validating;
         }
         let status_arc = Arc::clone(&self.key_status);
-        let enabled = self.enabled;
         let key_for_thread = key.clone();
         std::thread::spawn(move || {
             let url = format!("https://www.virustotal.com/api/v3/files/{EICAR_SHA256}");
             match wininet_get_vt(&url, &key_for_thread) {
                 Ok((200, body)) if body.contains("\"last_analysis_stats\"") || body.contains("\"data\"") => {
-                    save_vt_config(&key_for_thread, enabled, true);
+                    save_vt_config(&key_for_thread, true, true);
                     if let Ok(mut st) = status_arc.lock() {
                         *st = VtKeyStatus::Valid;
                     }
                 }
                 Ok((401 | 403, _)) => {
-                    save_vt_config(&key_for_thread, enabled, false);
+                    save_vt_config(&key_for_thread, false, false);
                     if let Ok(mut st) = status_arc.lock() {
                         *st = VtKeyStatus::Invalid("Chave de API recusada pelo VirusTotal (HTTP 401/403).".into());
                     }
                 }
                 Ok((429, _)) => {
                     // Key is valid, just rate-limited at this moment
-                    save_vt_config(&key_for_thread, enabled, true);
+                    save_vt_config(&key_for_thread, true, true);
                     if let Ok(mut st) = status_arc.lock() {
                         *st = VtKeyStatus::Valid;
                     }
@@ -249,10 +265,10 @@ impl VtScanner {
     }
 
     pub fn enqueue_path(&mut self, path: &str) {
-        if !self.is_active() || path.is_empty() {
+        if !self.is_active() || path.trim().is_empty() {
             return;
         }
-        let norm = path.to_lowercase();
+        let norm = normalize_vt_path(path);
         if self.submitted.contains(&norm) {
             return;
         }
@@ -264,10 +280,10 @@ impl VtScanner {
     }
 
     pub fn get_result(&self, path: &str) -> Option<VtScanResult> {
-        if path.is_empty() {
+        if path.trim().is_empty() {
             return None;
         }
-        let norm = path.to_lowercase();
+        let norm = normalize_vt_path(path);
         self.results.lock().ok()?.get(&norm).cloned()
     }
 

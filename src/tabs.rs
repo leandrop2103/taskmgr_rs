@@ -1917,7 +1917,10 @@ pub fn settings_ui(
                         ui.add_space(8.0);
                         let mut enabled = vt.enabled;
                         if ui
-                            .checkbox(&mut enabled, "Habilitar verificação com VirusTotal na guia Processos")
+                            .checkbox(
+                                &mut enabled,
+                                "Habilitar verificação com VirusTotal (Processos, Logon e Tarefas Agendadas)",
+                            )
                             .changed()
                         {
                             vt.set_enabled(enabled);
@@ -1943,6 +1946,7 @@ pub fn settings_ui(
                             )
                             .clicked()
                             {
+                                vt.set_enabled(true);
                                 vt.validate_api_key();
                             }
                         });

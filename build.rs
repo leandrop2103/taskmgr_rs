@@ -61,7 +61,7 @@ fn main() {
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
-        <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>
+        <requestedExecutionLevel level="highestAvailable" uiAccess="false"/>
       </requestedPrivileges>
     </security>
   </trustInfo>
@@ -83,5 +83,14 @@ fn main() {
         );
 
         let _ = res.compile();
+        if let Ok(out_dir) = std::env::var("OUT_DIR") {
+            let obj = Path::new(&out_dir).join("resource.o");
+            if obj.exists() {
+                println!(
+                    "cargo:rustc-link-arg-bins={}",
+                    obj.to_string_lossy().replace('\\', "/")
+                );
+            }
+        }
     }
 }

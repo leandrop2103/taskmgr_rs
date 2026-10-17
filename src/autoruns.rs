@@ -28,6 +28,8 @@ use crate::virustotal::VtScanner;
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Stroke};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use winreg::enums::*;
 use winreg::{HKEY, RegKey};
@@ -152,10 +154,27 @@ fn inspect_file(
         );
     }
 
-    let p = Path::new(&image_path);
+    let mut resolved_path = image_path.clone();
+    let mut p = PathBuf::from(&resolved_path);
+    if !p.exists() {
+        if let Ok(sysroot) = std::env::var("SystemRoot") {
+            let s1 = Path::new(&sysroot).join("System32").join(&image_path);
+            if s1.exists() {
+                resolved_path = s1.to_string_lossy().to_string();
+                p = s1;
+            } else {
+                let s2 = Path::new(&sysroot).join(&image_path);
+                if s2.exists() {
+                    resolved_path = s2.to_string_lossy().to_string();
+                    p = s2;
+                }
+            }
+        }
+    }
+
     if !p.exists() {
         return (
-            image_path.clone(),
+            resolved_path,
             String::new(),
             "(Não verificado)".to_string(),
             false,
@@ -166,8 +185,8 @@ fn inspect_file(
         );
     }
 
-    let (desc, company, ver) = query_pe_version_info(&image_path, fallback_name);
-    let is_verified = native::verify_file_signature(&image_path);
+    let (desc, company, ver) = query_pe_version_info(&resolved_path, fallback_name);
+    let is_verified = native::verify_file_signature(&resolved_path);
 
     let pub_str = if is_verified {
         if company.trim().is_empty() {
@@ -181,7 +200,7 @@ fn inspect_file(
         format!("(Não verificado) {}", company.trim())
     };
 
-    let meta = std::fs::metadata(&image_path).ok();
+    let meta = std::fs::metadata(&resolved_path).ok();
     let size_str = meta
         .as_ref()
         .map(|m| format_file_size(m.len()))
@@ -192,7 +211,7 @@ fn inspect_file(
         .unwrap_or_else(|| "-".to_string());
 
     (
-        image_path,
+        resolved_path,
         desc,
         pub_str,
         is_verified,
@@ -223,7 +242,10 @@ pub struct LogonState {
     pub filter: String,
     pub selected_id: Option<String>,
     pub icon_cache: HashMap<String, Option<egui::TextureHandle>>,
+    pub col_widths: [f32; 6],
     pub loaded: bool,
+    pub is_loading: Arc<AtomicBool>,
+    pub pending_groups: Arc<Mutex<Option<Vec<AutorunGroup>>>>,
     pub last_reload: Option<std::time::Instant>,
 }
 
@@ -234,7 +256,10 @@ impl Default for LogonState {
             filter: String::new(),
             selected_id: None,
             icon_cache: HashMap::new(),
+            col_widths: [340.0, 260.0, 200.0, 360.0, 170.0, 110.0],
             loaded: false,
+            is_loading: Arc::new(AtomicBool::new(false)),
+            pending_groups: Arc::new(Mutex::new(None)),
             last_reload: None,
         }
     }
@@ -242,9 +267,19 @@ impl Default for LogonState {
 
 impl LogonState {
     pub fn reload(&mut self) {
-        self.groups = load_logon_groups();
-        self.loaded = true;
-        self.last_reload = Some(std::time::Instant::now());
+        if self.is_loading.load(Ordering::SeqCst) {
+            return;
+        }
+        self.is_loading.store(true, Ordering::SeqCst);
+        let is_loading = Arc::clone(&self.is_loading);
+        let pending = Arc::clone(&self.pending_groups);
+        std::thread::spawn(move || {
+            let groups = load_logon_groups();
+            if let Ok(mut lock) = pending.lock() {
+                *lock = Some(groups);
+            }
+            is_loading.store(false, Ordering::SeqCst);
+        });
     }
 
     pub fn toggle_item_enabled(&mut self, item_id: &str) -> Result<(), String> {
@@ -367,7 +402,403 @@ impl LogonState {
             Err("Item não encontrado".into())
         }
     }
+}
 
+fn calc_col_xs(widths: &[f32; 6]) -> [f32; 7] {
+    let mut xs = [0.0f32; 7];
+    let mut acc = 0.0;
+    for (i, &w) in widths.iter().enumerate() {
+        xs[i] = acc;
+        acc += w;
+    }
+    xs[6] = acc;
+    xs
+}
+
+fn render_autoruns_header(
+    ui: &mut egui::Ui,
+    titles: [&str; 6],
+    col_widths: &mut [f32; 6],
+    table_w: f32,
+    xs: &[f32; 7],
+) {
+    let header_h = 28.0;
+    let (hdr_rect, _) = ui.allocate_exact_size(
+        egui::vec2(table_w, header_h),
+        Sense::hover(),
+    );
+    ui.painter().rect_filled(hdr_rect, 0.0, theme::TITLE_BG);
+    ui.painter().line_segment(
+        [hdr_rect.left_bottom(), hdr_rect.right_bottom()],
+        Stroke::new(1.0, theme::GRID_LINE),
+    );
+
+    let default_widths = [340.0, 260.0, 200.0, 360.0, 170.0, 110.0];
+
+    for i in 0..6 {
+        let col_x = hdr_rect.left() + xs[i];
+        let col_w = col_widths[i];
+        let cell_rect = Rect::from_min_max(
+            Pos2::new(col_x, hdr_rect.top()),
+            Pos2::new(col_x + col_w, hdr_rect.bottom()),
+        );
+
+        let p_hdr = ui.painter().with_clip_rect(cell_rect.shrink2(egui::vec2(4.0, 0.0)));
+        p_hdr.text(
+            Pos2::new(col_x + 8.0, hdr_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            titles[i],
+            FontId::proportional(12.0),
+            theme::TEXT_DIM,
+        );
+
+        if i < 5 {
+            let div_x = col_x + col_w;
+            let sep_rect = Rect::from_min_max(
+                Pos2::new(div_x - 4.0, hdr_rect.top()),
+                Pos2::new(div_x + 4.0, hdr_rect.bottom()),
+            );
+            let handle_resp = ui.allocate_rect(sep_rect, Sense::click_and_drag());
+            if handle_resp.hovered() || handle_resp.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                ui.painter().line_segment(
+                    [Pos2::new(div_x, hdr_rect.top()), Pos2::new(div_x, hdr_rect.bottom())],
+                    Stroke::new(2.0, theme::ACCENT),
+                );
+            } else {
+                ui.painter().line_segment(
+                    [Pos2::new(div_x, hdr_rect.top() + 4.0), Pos2::new(div_x, hdr_rect.bottom() - 4.0)],
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+                );
+            }
+
+            if handle_resp.dragged() {
+                col_widths[i] = (col_widths[i] + handle_resp.drag_delta().x).max(60.0);
+            }
+            if handle_resp.double_clicked() {
+                col_widths[i] = default_widths[i];
+            }
+        }
+    }
+}
+
+fn render_autorun_item_row(
+    ui: &mut egui::Ui,
+    item: &AutorunItem,
+    is_selected: bool,
+    table_w: f32,
+    xs: &[f32; 7],
+    icon_tex: Option<&egui::TextureHandle>,
+    vt: &mut VtScanner,
+    toggle_target: &mut Option<String>,
+    run_cmd_target: &mut Option<String>,
+    open_loc_target: &mut Option<String>,
+    open_reg_target: &mut Option<String>,
+    delete_target: &mut Option<String>,
+    is_scheduled_task: bool,
+) -> (bool, egui::Response) {
+    let row_h = 24.0;
+    let (row_rect, row_resp) = ui.allocate_exact_size(
+        egui::vec2(table_w, row_h),
+        Sense::click(),
+    );
+
+    let row_bg = if is_selected {
+        Color32::from_rgba_unmultiplied(0, 120, 212, 110)
+    } else if item.file_missing {
+        Color32::from_rgba_unmultiplied(120, 100, 10, 100)
+    } else if !item.is_verified {
+        Color32::from_rgba_unmultiplied(110, 25, 25, 100)
+    } else if row_resp.hovered() {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 15)
+    } else {
+        Color32::TRANSPARENT
+    };
+
+    if row_bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(row_rect, 2.0, row_bg);
+    }
+    if is_selected {
+        ui.painter().rect_stroke(
+            row_rect,
+            2.0,
+            Stroke::new(1.0, theme::ACCENT),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    // Context menu on right click
+    row_resp.context_menu(|ui| {
+        if is_scheduled_task {
+            if ui.button("Executar tarefa agora").clicked() {
+                *run_cmd_target = Some(item.id.clone());
+                ui.close();
+            }
+            let en_label = if item.enabled { "Desativar tarefa" } else { "Ativar tarefa" };
+            if ui.button(en_label).clicked() {
+                *toggle_target = Some(item.id.clone());
+                ui.close();
+            }
+            if !item.image_path.is_empty() && ui.button("Abrir local do arquivo").clicked() {
+                *open_loc_target = Some(item.image_path.clone());
+                ui.close();
+            }
+            if vt.is_active() && !item.image_path.is_empty() && ui.button("Verificar no VirusTotal").clicked() {
+                vt.enqueue_path(&item.image_path);
+                ui.close();
+            }
+            if !item.raw_command.is_empty() && ui.button("Copiar comando").clicked() {
+                ui.ctx().copy_text(item.raw_command.clone());
+                ui.close();
+            }
+        } else {
+            let en_label = if item.enabled { "Desativar" } else { "Ativar" };
+            if ui.button(en_label).clicked() {
+                *toggle_target = Some(item.id.clone());
+                ui.close();
+            }
+            if !item.raw_command.is_empty() && ui.button("Executar").clicked() {
+                *run_cmd_target = Some(item.raw_command.clone());
+                ui.close();
+            }
+            if !item.image_path.is_empty() && ui.button("Abrir local do arquivo").clicked() {
+                *open_loc_target = Some(item.image_path.clone());
+                ui.close();
+            }
+            if matches!(
+                item.location_type,
+                EntryLocationType::RegistryHkcu | EntryLocationType::RegistryHklm
+            ) && ui.button("Abrir no Editor do Registro").clicked()
+            {
+                *open_reg_target = Some(item.location_path.clone());
+                ui.close();
+            }
+            if vt.is_active() && !item.image_path.is_empty() && ui.button("Verificar no VirusTotal").clicked() {
+                vt.enqueue_path(&item.image_path);
+                ui.close();
+            }
+            if !item.image_path.is_empty() && ui.button("Copiar caminho").clicked() {
+                ui.ctx().copy_text(item.image_path.clone());
+                ui.close();
+            }
+            if delete_target.is_some() {
+                ui.separator();
+                if ui.button("Excluir entrada").clicked() {
+                    *delete_target = Some(item.id.clone());
+                    ui.close();
+                }
+            }
+        }
+    });
+
+    // Checkbox at left of Col 0
+    let chk_rect = Rect::from_min_size(
+        Pos2::new(row_rect.left() + xs[0] + 14.0, row_rect.center().y - 7.0),
+        egui::vec2(14.0, 14.0),
+    );
+    let chk_resp = ui.allocate_rect(chk_rect, Sense::click());
+    ui.painter().rect_stroke(
+        chk_rect,
+        2.0,
+        Stroke::new(1.0, theme::TEXT_DIM),
+        egui::StrokeKind::Inside,
+    );
+    if item.enabled {
+        ui.painter().rect_filled(chk_rect.shrink(2.0), 1.0, theme::ACCENT);
+        ui.painter().text(
+            chk_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "\u{E73E}",
+            FontId::proportional(11.0),
+            Color32::WHITE,
+        );
+    }
+    if chk_resp.clicked() {
+        *toggle_target = Some(item.id.clone());
+    }
+
+    // App Icon at Col 0
+    let icon_rect = Rect::from_min_size(
+        Pos2::new(row_rect.left() + xs[0] + 36.0, row_rect.center().y - 8.0),
+        egui::vec2(16.0, 16.0),
+    );
+    if let Some(tex) = icon_tex {
+        ui.painter().image(
+            tex.id(),
+            icon_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        ui.painter().text(
+            icon_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "\u{E756}",
+            FontId::proportional(13.0),
+            theme::TEXT_DIM,
+        );
+    }
+
+    let (entry_color, desc_color, pub_color, path_color) = if item.file_missing {
+        (
+            Color32::from_rgb(250, 220, 85),
+            Color32::from_rgb(220, 200, 90),
+            Color32::from_rgb(230, 200, 80),
+            Color32::from_rgb(255, 230, 100),
+        )
+    } else if !item.is_verified {
+        (
+            Color32::from_rgb(255, 140, 140),
+            Color32::from_rgb(220, 170, 170),
+            Color32::from_rgb(255, 110, 110),
+            Color32::from_rgb(230, 180, 180),
+        )
+    } else {
+        (
+            theme::TEXT,
+            theme::TEXT_DIM,
+            theme::TEXT,
+            theme::TEXT_DIM,
+        )
+    };
+
+    let font_main = FontId::proportional(12.0);
+    let font_sub = FontId::proportional(11.5);
+
+    // 0. Entry Name (clipped strictly to Col 0)
+    let cr0 = Rect::from_min_max(
+        Pos2::new(row_rect.left() + xs[0], row_rect.top()),
+        Pos2::new(row_rect.left() + xs[1], row_rect.bottom()),
+    );
+    let p0 = ui.painter().with_clip_rect(cr0.shrink2(egui::vec2(2.0, 0.0)));
+    let text0 = crate::procs::ellipsize(ui, &item.entry_name, &font_main, (cr0.width() - 62.0).max(10.0));
+    p0.text(
+        Pos2::new(cr0.left() + 58.0, row_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        &text0,
+        font_main.clone(),
+        entry_color,
+    );
+
+    // 1. Description (clipped strictly to Col 1)
+    let cr1 = Rect::from_min_max(
+        Pos2::new(row_rect.left() + xs[1], row_rect.top()),
+        Pos2::new(row_rect.left() + xs[2], row_rect.bottom()),
+    );
+    let p1 = ui.painter().with_clip_rect(cr1.shrink2(egui::vec2(2.0, 0.0)));
+    let text1 = crate::procs::ellipsize(ui, &item.description, &font_main, (cr1.width() - 14.0).max(10.0));
+    p1.text(
+        Pos2::new(cr1.left() + 8.0, row_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        &text1,
+        font_main.clone(),
+        desc_color,
+    );
+
+    // 2. Publisher (clipped strictly to Col 2)
+    let cr2 = Rect::from_min_max(
+        Pos2::new(row_rect.left() + xs[2], row_rect.top()),
+        Pos2::new(row_rect.left() + xs[3], row_rect.bottom()),
+    );
+    let p2 = ui.painter().with_clip_rect(cr2.shrink2(egui::vec2(2.0, 0.0)));
+    let text2 = crate::procs::ellipsize(ui, &item.publisher, &font_main, (cr2.width() - 14.0).max(10.0));
+    p2.text(
+        Pos2::new(cr2.left() + 8.0, row_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        &text2,
+        font_main.clone(),
+        pub_color,
+    );
+
+    // 3. Image Path (clipped strictly to Col 3)
+    let cr3 = Rect::from_min_max(
+        Pos2::new(row_rect.left() + xs[3], row_rect.top()),
+        Pos2::new(row_rect.left() + xs[4], row_rect.bottom()),
+    );
+    let path_display = if item.file_missing {
+        format!("Arquivo não encontrado: {}", item.image_path)
+    } else {
+        item.image_path.clone()
+    };
+    let p3 = ui.painter().with_clip_rect(cr3.shrink2(egui::vec2(2.0, 0.0)));
+    let text3 = crate::procs::ellipsize(ui, &path_display, &font_sub, (cr3.width() - 14.0).max(10.0));
+    p3.text(
+        Pos2::new(cr3.left() + 8.0, row_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        &text3,
+        font_sub.clone(),
+        path_color,
+    );
+
+    // 4. Timestamp (clipped strictly to Col 4)
+    let cr4 = Rect::from_min_max(
+        Pos2::new(row_rect.left() + xs[4], row_rect.top()),
+        Pos2::new(row_rect.left() + xs[5], row_rect.bottom()),
+    );
+    let p4 = ui.painter().with_clip_rect(cr4.shrink2(egui::vec2(2.0, 0.0)));
+    let text4 = crate::procs::ellipsize(ui, &item.timestamp_str, &font_sub, (cr4.width() - 14.0).max(10.0));
+    p4.text(
+        Pos2::new(cr4.left() + 8.0, row_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        &text4,
+        font_sub.clone(),
+        theme::TEXT_DIM,
+    );
+
+    // 5. VirusTotal (clipped strictly to Col 5)
+    let cr5 = Rect::from_min_max(
+        Pos2::new(row_rect.left() + xs[5], row_rect.top()),
+        Pos2::new(row_rect.left() + xs[6], row_rect.bottom()),
+    );
+    let (vt_text, vt_color) = if !item.image_path.is_empty() && !item.file_missing {
+        if vt.is_active() {
+            vt.enqueue_path(&item.image_path);
+        }
+        if let Some(r) = vt.get_result(&item.image_path) {
+            let color = match &r {
+                crate::virustotal::VtScanResult::Clean { .. } => Color32::from_rgb(46, 204, 113),
+                crate::virustotal::VtScanResult::Detected { .. } => Color32::from_rgb(231, 76, 60),
+                crate::virustotal::VtScanResult::Scanning | crate::virustotal::VtScanResult::Queued => theme::ACCENT,
+                _ => theme::TEXT_DIM,
+            };
+            (r.display_text(), color)
+        } else if vt.is_active() {
+            ("Na fila...".to_string(), theme::ACCENT)
+        } else {
+            ("-".to_string(), theme::TEXT_DIM)
+        }
+    } else {
+        ("-".to_string(), theme::TEXT_DIM)
+    };
+    let p5 = ui.painter().with_clip_rect(cr5.shrink2(egui::vec2(2.0, 0.0)));
+    let text5 = crate::procs::ellipsize(ui, &vt_text, &font_sub, (cr5.width() - 14.0).max(10.0));
+    p5.text(
+        Pos2::new(cr5.left() + 8.0, row_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        &text5,
+        font_sub,
+        vt_color,
+    );
+
+    // Vertical separator gridlines between columns
+    for &x in &xs[1..6] {
+        let div_x = row_rect.left() + x;
+        ui.painter().line_segment(
+            [Pos2::new(div_x, row_rect.top()), Pos2::new(div_x, row_rect.bottom())],
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 10)),
+        );
+    }
+
+    // Horizontal bottom line
+    ui.painter().line_segment(
+        [Pos2::new(row_rect.left(), row_rect.bottom()), Pos2::new(row_rect.left() + table_w, row_rect.bottom())],
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 8)),
+    );
+
+    (row_resp.clicked(), row_resp)
+}
+
+impl LogonState {
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -375,8 +806,29 @@ impl LogonState {
         toast: &mut Option<String>,
         vt: &mut VtScanner,
     ) {
+        if let Ok(mut lock) = self.pending_groups.try_lock() {
+            if let Some(new_groups) = lock.take() {
+                self.groups = new_groups;
+                self.loaded = true;
+                self.last_reload = Some(std::time::Instant::now());
+            }
+        }
+
         if !self.loaded {
-            self.reload();
+            if !self.is_loading.load(Ordering::SeqCst) {
+                self.reload();
+            }
+            ui.vertical_centered(|ui| {
+                ui.add_space(80.0);
+                ui.spinner();
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new("Carregando entradas de Logon...")
+                        .size(14.0)
+                        .color(theme::TEXT_DIM),
+                );
+            });
+            return;
         }
 
         let mut icon_cache = std::mem::take(&mut self.icon_cache);
@@ -417,20 +869,28 @@ impl LogonState {
                 ui,
                 "\u{E895}",
                 "Verificar VirusTotal",
-                vt.is_active(),
+                true,
             )
             .clicked()
             {
-                let mut count = 0;
-                for group in &self.groups {
-                    for item in &group.items {
-                        if !item.image_path.is_empty() && !item.file_missing {
-                            vt.enqueue_path(&item.image_path);
-                            count += 1;
+                if !vt.is_active() && !vt.api_key.trim().is_empty() {
+                    vt.set_enabled(true);
+                    vt.validate_api_key();
+                }
+                if vt.is_active() {
+                    let mut count = 0;
+                    for group in &self.groups {
+                        for item in &group.items {
+                            if !item.image_path.is_empty() && !item.file_missing {
+                                vt.enqueue_path(&item.image_path);
+                                count += 1;
+                            }
                         }
                     }
+                    *toast = Some(format!("{count} arquivos enviados para análise no VirusTotal"));
+                } else {
+                    *toast = Some("Configure sua chave de API nas Configurações para habilitar o VirusTotal".into());
                 }
-                *toast = Some(format!("{count} arquivos enviados para análise no VirusTotal"));
             }
 
             if has_sel {
@@ -459,344 +919,125 @@ impl LogonState {
         let bottom_panel_h = if selected_item_snapshot.is_some() { 96.0 } else { 0.0 };
         let table_h = (available_h - bottom_panel_h - 4.0).max(120.0);
 
-        // Main Table Area
-        egui::ScrollArea::both()
-            .max_height(table_h)
+        let table_w: f32 = self.col_widths.iter().sum::<f32>().max(ui.available_width());
+        let xs = calc_col_xs(&self.col_widths);
+
+        // Fixed Table Header + Synchronized Scrolling
+        egui::ScrollArea::horizontal()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_min_width(1280.0);
+                ui.set_min_width(table_w);
 
-                // Table Header
-                let header_h = 28.0;
-                let (hdr_rect, _) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width().max(1280.0), header_h),
-                    Sense::hover(),
+                // 1. PINNED TABLE HEADER (Stays fixed at the top!)
+                render_autoruns_header(
+                    ui,
+                    [
+                        "Entrada do Autorun",
+                        "Descrição",
+                        "Fornecedor",
+                        "Caminho da Imagem",
+                        "Data/Hora",
+                        "VirusTotal",
+                    ],
+                    &mut self.col_widths,
+                    table_w,
+                    &xs,
                 );
-                ui.painter().rect_filled(hdr_rect, 0.0, theme::TITLE_BG);
-                ui.painter().line_segment(
-                    [hdr_rect.left_bottom(), hdr_rect.right_bottom()],
-                    Stroke::new(1.0, theme::GRID_LINE),
-                );
-
-                let cols = [
-                    (hdr_rect.left() + 8.0, 320.0, "Entrada do Autorun"),
-                    (hdr_rect.left() + 332.0, 240.0, "Descrição"),
-                    (hdr_rect.left() + 576.0, 220.0, "Fornecedor"),
-                    (hdr_rect.left() + 800.0, 360.0, "Caminho da Imagem"),
-                    (hdr_rect.left() + 1164.0, 160.0, "Data/Hora"),
-                    (hdr_rect.left() + 1328.0, 110.0, "VirusTotal"),
-                ];
-
-                for (x, _, title) in cols {
-                    ui.painter().text(
-                        Pos2::new(x, hdr_rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        title,
-                        FontId::proportional(12.0),
-                        theme::TEXT_DIM,
-                    );
-                }
 
                 ui.add_space(2.0);
 
-                // Render Groups
-                for group in &self.groups {
-                    let matching_items: Vec<&AutorunItem> = group
-                        .items
-                        .iter()
-                        .filter(|it| {
-                            if effective_search.is_empty() {
-                                true
-                            } else {
-                                it.entry_name.to_lowercase().contains(&effective_search)
-                                    || it.description.to_lowercase().contains(&effective_search)
-                                    || it.publisher.to_lowercase().contains(&effective_search)
-                                    || it.image_path.to_lowercase().contains(&effective_search)
+                // 2. SCROLLABLE ROWS AREA (Only rows scroll vertically!)
+                let rows_area_h = (table_h - 30.0).max(60.0);
+                egui::ScrollArea::vertical()
+                    .max_height(rows_area_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_min_width(table_w);
+
+                        for group in &self.groups {
+                            let matching_items: Vec<&AutorunItem> = group
+                                .items
+                                .iter()
+                                .filter(|it| {
+                                    if effective_search.is_empty() {
+                                        true
+                                    } else {
+                                        it.entry_name.to_lowercase().contains(&effective_search)
+                                            || it.description.to_lowercase().contains(&effective_search)
+                                            || it.publisher.to_lowercase().contains(&effective_search)
+                                            || it.image_path.to_lowercase().contains(&effective_search)
+                                    }
+                                })
+                                .collect();
+
+                            if matching_items.is_empty() && !effective_search.is_empty() {
+                                continue;
                             }
-                        })
-                        .collect();
 
-                    if matching_items.is_empty() && !effective_search.is_empty() {
-                        continue;
-                    }
-
-                    // Purple/Violet Group Banner Header (Sysinternals Autoruns style)
-                    let banner_h = 24.0;
-                    let (banner_rect, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width().max(1280.0), banner_h),
-                        Sense::hover(),
-                    );
-                    ui.painter().rect_filled(
-                        banner_rect,
-                        2.0,
-                        Color32::from_rgb(52, 38, 76), // Autoruns Purple
-                    );
-                    ui.painter().rect_stroke(
-                        banner_rect,
-                        2.0,
-                        Stroke::new(1.0, Color32::from_rgb(86, 64, 126)),
-                        egui::StrokeKind::Inside,
-                    );
-
-                    let icon_glyph = if group.location.starts_with("HK") {
-                        "\u{E8B7}" // Registry icon
-                    } else {
-                        "\u{ED43}" // Folder icon
-                    };
-
-                    ui.painter().text(
-                        Pos2::new(banner_rect.left() + 8.0, banner_rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        icon_glyph,
-                        FontId::proportional(13.0),
-                        Color32::from_rgb(200, 185, 235),
-                    );
-                    ui.painter().text(
-                        Pos2::new(banner_rect.left() + 26.0, banner_rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        &group.location,
-                        FontId::proportional(12.0),
-                        Color32::from_rgb(240, 235, 255),
-                    );
-
-                    // Items under this group
-                    for item in matching_items {
-                        let row_h = 24.0;
-                        let (row_rect, row_resp) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width().max(1280.0), row_h),
-                            Sense::click(),
-                        );
-
-                        let is_selected = self.selected_id.as_deref() == Some(&item.id);
-
-                        // Row background color: Yellow if missing, Red/Wine if unverified, Normal otherwise
-                        let row_bg = if is_selected {
-                            Color32::from_rgba_unmultiplied(0, 120, 212, 110)
-                        } else if item.file_missing {
-                            Color32::from_rgba_unmultiplied(120, 100, 10, 100) // Yellow/Olive
-                        } else if !item.is_verified {
-                            Color32::from_rgba_unmultiplied(110, 25, 25, 100) // Crimson/Wine
-                        } else if row_resp.hovered() {
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 15)
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-
-                        if row_bg != Color32::TRANSPARENT {
-                            ui.painter().rect_filled(row_rect, 2.0, row_bg);
-                        }
-                        if is_selected {
-                            ui.painter().rect_stroke(
-                                row_rect,
+                            // Purple Group Banner Header (Sysinternals Autoruns style)
+                            let banner_h = 24.0;
+                            let (banner_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(table_w, banner_h),
+                                Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                banner_rect,
                                 2.0,
-                                Stroke::new(1.0, theme::ACCENT),
+                                Color32::from_rgb(52, 38, 76),
+                            );
+                            ui.painter().rect_stroke(
+                                banner_rect,
+                                2.0,
+                                Stroke::new(1.0, Color32::from_rgb(86, 64, 126)),
                                 egui::StrokeKind::Inside,
                             );
-                        }
 
-                        if row_resp.clicked() {
-                            self.selected_id = Some(item.id.clone());
-                        }
-
-                        // Context menu on right click
-                        row_resp.context_menu(|ui| {
-                            let en_label = if item.enabled {
-                                "Desativar"
+                            let icon_glyph = if group.location.starts_with("HK") {
+                                "\u{E8B7}" // Registry icon
                             } else {
-                                "Ativar"
+                                "\u{ED43}" // Folder icon
                             };
-                            if ui.button(en_label).clicked() {
-                                toggle_target = Some(item.id.clone());
-                                ui.close();
-                            }
-                            if !item.raw_command.is_empty() && ui.button("Executar").clicked() {
-                                run_cmd_target = Some(item.raw_command.clone());
-                                ui.close();
-                            }
-                            if !item.image_path.is_empty()
-                                && ui.button("Abrir local do arquivo").clicked()
-                            {
-                                open_loc_target = Some(item.image_path.clone());
-                                ui.close();
-                            }
-                            if matches!(
-                                item.location_type,
-                                EntryLocationType::RegistryHkcu | EntryLocationType::RegistryHklm
-                            ) && ui.button("Abrir no Editor do Registro").clicked()
-                            {
-                                open_reg_target = Some(item.location_path.clone());
-                                ui.close();
-                            }
-                            if vt.is_active()
-                                && !item.image_path.is_empty()
-                                && ui.button("Verificar no VirusTotal").clicked()
-                            {
-                                vt.enqueue_path(&item.image_path);
-                                ui.close();
-                            }
-                            if !item.image_path.is_empty()
-                                && ui.button("Copiar caminho").clicked()
-                            {
-                                ui.ctx().copy_text(item.image_path.clone());
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui.button("Excluir entrada").clicked() {
-                                delete_target = Some(item.id.clone());
-                                ui.close();
-                            }
-                        });
 
-                        // Checkbox at left
-                        let chk_rect = Rect::from_min_size(
-                            Pos2::new(row_rect.left() + 16.0, row_rect.center().y - 7.0),
-                            egui::vec2(14.0, 14.0),
-                        );
-                        let chk_resp = ui.allocate_rect(chk_rect, Sense::click());
-                        ui.painter().rect_stroke(
-                            chk_rect,
-                            2.0,
-                            Stroke::new(1.0, theme::TEXT_DIM),
-                            egui::StrokeKind::Inside,
-                        );
-                        if item.enabled {
-                            ui.painter().rect_filled(chk_rect.shrink(2.0), 1.0, theme::ACCENT);
                             ui.painter().text(
-                                chk_rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                "\u{E73E}",
-                                FontId::proportional(11.0),
-                                Color32::WHITE,
-                            );
-                        }
-                        if chk_resp.clicked() {
-                            toggle_target = Some(item.id.clone());
-                        }
-
-                        // App Icon
-                        let icon_tex = get_cached_icon(&mut icon_cache, &item.image_path, ui.ctx());
-                        let icon_rect = Rect::from_min_size(
-                            Pos2::new(row_rect.left() + 38.0, row_rect.center().y - 8.0),
-                            egui::vec2(16.0, 16.0),
-                        );
-                        if let Some(tex) = icon_tex {
-                            ui.painter().image(
-                                tex.id(),
-                                icon_rect,
-                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                        } else {
-                            ui.painter().text(
-                                icon_rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                "\u{E756}",
+                                Pos2::new(banner_rect.left() + 8.0, banner_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                icon_glyph,
                                 FontId::proportional(13.0),
-                                theme::TEXT_DIM,
+                                Color32::from_rgb(200, 185, 235),
                             );
-                        }
+                            ui.painter().text(
+                                Pos2::new(banner_rect.left() + 26.0, banner_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                &group.location,
+                                FontId::proportional(12.0),
+                                Color32::from_rgb(240, 235, 255),
+                            );
 
-                        // Text Colors
-                        let (entry_color, desc_color, pub_color, path_color) = if item.file_missing {
-                            (
-                                Color32::from_rgb(250, 220, 85),
-                                Color32::from_rgb(220, 200, 90),
-                                Color32::from_rgb(230, 200, 80),
-                                Color32::from_rgb(255, 230, 100),
-                            )
-                        } else if !item.is_verified {
-                            (
-                                Color32::from_rgb(255, 140, 140),
-                                Color32::from_rgb(220, 170, 170),
-                                Color32::from_rgb(255, 110, 110),
-                                Color32::from_rgb(230, 180, 180),
-                            )
-                        } else {
-                            (
-                                theme::TEXT,
-                                theme::TEXT_DIM,
-                                theme::TEXT,
-                                theme::TEXT_DIM,
-                            )
-                        };
-
-                        // 1. Entry Name
-                        let entry_x = row_rect.left() + 60.0;
-                        ui.painter().text(
-                            Pos2::new(entry_x, row_rect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            &item.entry_name,
-                            FontId::proportional(12.0),
-                            entry_color,
-                        );
-
-                        // 2. Description
-                        ui.painter().text(
-                            Pos2::new(row_rect.left() + 332.0, row_rect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            &item.description,
-                            FontId::proportional(12.0),
-                            desc_color,
-                        );
-
-                        // 3. Publisher
-                        ui.painter().text(
-                            Pos2::new(row_rect.left() + 576.0, row_rect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            &item.publisher,
-                            FontId::proportional(12.0),
-                            pub_color,
-                        );
-
-                        // 4. Image Path (highlights 'File not found:' in yellow)
-                        let path_display = if item.file_missing {
-                            format!("Arquivo não encontrado: {}", item.image_path)
-                        } else {
-                            item.image_path.clone()
-                        };
-                        ui.painter().text(
-                            Pos2::new(row_rect.left() + 800.0, row_rect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            &path_display,
-                            FontId::proportional(11.5),
-                            path_color,
-                        );
-
-                        // 5. Timestamp
-                        ui.painter().text(
-                            Pos2::new(row_rect.left() + 1164.0, row_rect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            &item.timestamp_str,
-                            FontId::proportional(11.5),
-                            theme::TEXT_DIM,
-                        );
-
-                        // 6. VirusTotal
-                        let vt_text = if !item.image_path.is_empty() && !item.file_missing {
-                            if let Some(r) = vt.get_result(&item.image_path) {
-                                r.display_text()
-                            } else {
-                                "-".to_string()
+                            // Items under this group
+                            for item in matching_items {
+                                let is_selected = self.selected_id.as_deref() == Some(&item.id);
+                                let icon_tex = get_cached_icon(&mut icon_cache, &item.image_path, ui.ctx());
+                                let (clicked, _) = render_autorun_item_row(
+                                    ui,
+                                    item,
+                                    is_selected,
+                                    table_w,
+                                    &xs,
+                                    icon_tex.as_ref(),
+                                    vt,
+                                    &mut toggle_target,
+                                    &mut run_cmd_target,
+                                    &mut open_loc_target,
+                                    &mut open_reg_target,
+                                    &mut delete_target,
+                                    false,
+                                );
+                                if clicked {
+                                    self.selected_id = Some(item.id.clone());
+                                }
                             }
-                        } else {
-                            "-".to_string()
-                        };
-                        let vt_color = if vt_text.starts_with("0/") {
-                            Color32::from_rgb(46, 204, 113)
-                        } else if vt_text.contains("Malicioso") || vt_text.contains("Ameaça") {
-                            Color32::from_rgb(231, 76, 60)
-                        } else {
-                            theme::TEXT_DIM
-                        };
-                        ui.painter().text(
-                            Pos2::new(row_rect.left() + 1328.0, row_rect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            &vt_text,
-                            FontId::proportional(11.5),
-                            vt_color,
-                        );
-                    }
-                }
+                        }
+                    });
             });
 
         // Handle context actions outside of borrow
@@ -859,7 +1100,10 @@ pub struct ScheduledTasksState {
     pub filter: String,
     pub selected_id: Option<String>,
     pub icon_cache: HashMap<String, Option<egui::TextureHandle>>,
+    pub col_widths: [f32; 6],
     pub loaded: bool,
+    pub is_loading: Arc<AtomicBool>,
+    pub pending_tasks: Arc<Mutex<Option<Vec<AutorunItem>>>>,
     pub last_reload: Option<std::time::Instant>,
 }
 
@@ -870,7 +1114,10 @@ impl Default for ScheduledTasksState {
             filter: String::new(),
             selected_id: None,
             icon_cache: HashMap::new(),
+            col_widths: [340.0, 260.0, 200.0, 360.0, 170.0, 110.0],
             loaded: false,
+            is_loading: Arc::new(AtomicBool::new(false)),
+            pending_tasks: Arc::new(Mutex::new(None)),
             last_reload: None,
         }
     }
@@ -878,9 +1125,19 @@ impl Default for ScheduledTasksState {
 
 impl ScheduledTasksState {
     pub fn reload(&mut self) {
-        self.tasks = load_scheduled_tasks();
-        self.loaded = true;
-        self.last_reload = Some(std::time::Instant::now());
+        if self.is_loading.load(Ordering::SeqCst) {
+            return;
+        }
+        self.is_loading.store(true, Ordering::SeqCst);
+        let is_loading = Arc::clone(&self.is_loading);
+        let pending = Arc::clone(&self.pending_tasks);
+        std::thread::spawn(move || {
+            let tasks = load_scheduled_tasks();
+            if let Ok(mut lock) = pending.lock() {
+                *lock = Some(tasks);
+            }
+            is_loading.store(false, Ordering::SeqCst);
+        });
     }
 
     pub fn toggle_task_enabled(&mut self, item_id: &str) -> Result<(), String> {
@@ -928,8 +1185,29 @@ impl ScheduledTasksState {
         toast: &mut Option<String>,
         vt: &mut VtScanner,
     ) {
+        if let Ok(mut lock) = self.pending_tasks.try_lock() {
+            if let Some(new_tasks) = lock.take() {
+                self.tasks = new_tasks;
+                self.loaded = true;
+                self.last_reload = Some(std::time::Instant::now());
+            }
+        }
+
         if !self.loaded {
-            self.reload();
+            if !self.is_loading.load(Ordering::SeqCst) {
+                self.reload();
+            }
+            ui.vertical_centered(|ui| {
+                ui.add_space(80.0);
+                ui.spinner();
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new("Carregando tarefas agendadas...")
+                        .size(14.0)
+                        .color(theme::TEXT_DIM),
+                );
+            });
+            return;
         }
 
         let mut icon_cache = std::mem::take(&mut self.icon_cache);
@@ -973,18 +1251,26 @@ impl ScheduledTasksState {
                 ui,
                 "\u{E895}",
                 "Verificar VirusTotal",
-                vt.is_active(),
+                true,
             )
             .clicked()
             {
-                let mut count = 0;
-                for t in &self.tasks {
-                    if !t.image_path.is_empty() && !t.file_missing {
-                        vt.enqueue_path(&t.image_path);
-                        count += 1;
-                    }
+                if !vt.is_active() && !vt.api_key.trim().is_empty() {
+                    vt.set_enabled(true);
+                    vt.validate_api_key();
                 }
-                *toast = Some(format!("{count} executáveis de tarefas enviados para o VirusTotal"));
+                if vt.is_active() {
+                    let mut count = 0;
+                    for t in &self.tasks {
+                        if !t.image_path.is_empty() && !t.file_missing {
+                            vt.enqueue_path(&t.image_path);
+                            count += 1;
+                        }
+                    }
+                    *toast = Some(format!("{count} executáveis de tarefas enviados para o VirusTotal"));
+                } else {
+                    *toast = Some("Configure sua chave de API nas Configurações para habilitar o VirusTotal".into());
+                }
             }
 
             if has_sel {
@@ -1005,311 +1291,108 @@ impl ScheduledTasksState {
         let bottom_panel_h = if selected_item_snapshot.is_some() { 96.0 } else { 0.0 };
         let table_h = (available_h - bottom_panel_h - 4.0).max(120.0);
 
-        // Main Table Area
-        egui::ScrollArea::both()
-            .max_height(table_h)
+        let table_w: f32 = self.col_widths.iter().sum::<f32>().max(ui.available_width());
+        let xs = calc_col_xs(&self.col_widths);
+
+        // Fixed Table Header + Synchronized Scrolling
+        egui::ScrollArea::horizontal()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_min_width(1280.0);
+                ui.set_min_width(table_w);
 
-                // Table Header
-                let header_h = 28.0;
-                let (hdr_rect, _) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width().max(1280.0), header_h),
-                    Sense::hover(),
+                // 1. PINNED TABLE HEADER (Stays fixed at the top!)
+                render_autoruns_header(
+                    ui,
+                    [
+                        "Entrada do Agendador (Task Scheduler)",
+                        "Descrição",
+                        "Fornecedor",
+                        "Caminho da Imagem",
+                        "Data/Hora",
+                        "VirusTotal",
+                    ],
+                    &mut self.col_widths,
+                    table_w,
+                    &xs,
                 );
-                ui.painter().rect_filled(hdr_rect, 0.0, theme::TITLE_BG);
-                ui.painter().line_segment(
-                    [hdr_rect.left_bottom(), hdr_rect.right_bottom()],
-                    Stroke::new(1.0, theme::GRID_LINE),
-                );
-
-                let cols = [
-                    (hdr_rect.left() + 8.0, 360.0, "Entrada do Agendador (Task Scheduler)"),
-                    (hdr_rect.left() + 372.0, 240.0, "Descrição"),
-                    (hdr_rect.left() + 616.0, 220.0, "Fornecedor"),
-                    (hdr_rect.left() + 840.0, 360.0, "Caminho da Imagem"),
-                    (hdr_rect.left() + 1204.0, 160.0, "Data/Hora"),
-                    (hdr_rect.left() + 1368.0, 110.0, "VirusTotal"),
-                ];
-
-                for (x, _, title) in cols {
-                    ui.painter().text(
-                        Pos2::new(x, hdr_rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        title,
-                        FontId::proportional(12.0),
-                        theme::TEXT_DIM,
-                    );
-                }
 
                 ui.add_space(2.0);
 
-                // Purple Group Banner (Autoruns style)
-                let banner_h = 24.0;
-                let (banner_rect, _) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width().max(1280.0), banner_h),
-                    Sense::hover(),
-                );
-                ui.painter().rect_filled(banner_rect, 2.0, Color32::from_rgb(52, 38, 76));
-                ui.painter().rect_stroke(
-                    banner_rect,
-                    2.0,
-                    Stroke::new(1.0, Color32::from_rgb(86, 64, 126)),
-                    egui::StrokeKind::Inside,
-                );
-                ui.painter().text(
-                    Pos2::new(banner_rect.left() + 8.0, banner_rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    "\u{E787}",
-                    FontId::proportional(13.0),
-                    Color32::from_rgb(200, 185, 235),
-                );
-                ui.painter().text(
-                    Pos2::new(banner_rect.left() + 26.0, banner_rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    "Agendador de Tarefas (Task Scheduler)",
-                    FontId::proportional(12.0),
-                    Color32::from_rgb(240, 235, 255),
-                );
+                // 2. SCROLLABLE ROWS AREA (Only rows scroll vertically!)
+                let rows_area_h = (table_h - 30.0).max(60.0);
+                egui::ScrollArea::vertical()
+                    .max_height(rows_area_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_min_width(table_w);
 
-                // Filter tasks
-                let filtered_tasks: Vec<&AutorunItem> = self
-                    .tasks
-                    .iter()
-                    .filter(|t| {
-                        if effective_search.is_empty() {
-                            true
-                        } else {
-                            t.entry_name.to_lowercase().contains(&effective_search)
-                                || t.description.to_lowercase().contains(&effective_search)
-                                || t.publisher.to_lowercase().contains(&effective_search)
-                                || t.image_path.to_lowercase().contains(&effective_search)
-                        }
-                    })
-                    .collect();
-
-                for item in filtered_tasks {
-                    let row_h = 24.0;
-                    let (row_rect, row_resp) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width().max(1280.0), row_h),
-                        Sense::click(),
-                    );
-
-                    let is_selected = self.selected_id.as_deref() == Some(&item.id);
-
-                    let row_bg = if is_selected {
-                        Color32::from_rgba_unmultiplied(0, 120, 212, 110)
-                    } else if item.file_missing {
-                        Color32::from_rgba_unmultiplied(120, 100, 10, 100)
-                    } else if !item.is_verified {
-                        Color32::from_rgba_unmultiplied(110, 25, 25, 100)
-                    } else if row_resp.hovered() {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 15)
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-
-                    if row_bg != Color32::TRANSPARENT {
-                        ui.painter().rect_filled(row_rect, 2.0, row_bg);
-                    }
-                    if is_selected {
+                        // Purple Group Banner (Autoruns style)
+                        let banner_h = 24.0;
+                        let (banner_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(table_w, banner_h),
+                            Sense::hover(),
+                        );
+                        ui.painter().rect_filled(banner_rect, 2.0, Color32::from_rgb(52, 38, 76));
                         ui.painter().rect_stroke(
-                            row_rect,
+                            banner_rect,
                             2.0,
-                            Stroke::new(1.0, theme::ACCENT),
+                            Stroke::new(1.0, Color32::from_rgb(86, 64, 126)),
                             egui::StrokeKind::Inside,
                         );
-                    }
-
-                    if row_resp.clicked() {
-                        self.selected_id = Some(item.id.clone());
-                    }
-
-                    // Context menu
-                    row_resp.context_menu(|ui| {
-                        if ui.button("Executar tarefa agora").clicked() {
-                            run_task_target = Some(item.id.clone());
-                            ui.close();
-                        }
-                        let en_label = if item.enabled {
-                            "Desativar tarefa"
-                        } else {
-                            "Ativar tarefa"
-                        };
-                        if ui.button(en_label).clicked() {
-                            toggle_target = Some(item.id.clone());
-                            ui.close();
-                        }
-                        if !item.image_path.is_empty()
-                            && ui.button("Abrir local do arquivo").clicked()
-                        {
-                            open_loc_target = Some(item.image_path.clone());
-                            ui.close();
-                        }
-                        if vt.is_active()
-                            && !item.image_path.is_empty()
-                            && ui.button("Verificar no VirusTotal").clicked()
-                        {
-                            vt.enqueue_path(&item.image_path);
-                            ui.close();
-                        }
-                        if !item.raw_command.is_empty()
-                            && ui.button("Copiar comando").clicked()
-                        {
-                            ui.ctx().copy_text(item.raw_command.clone());
-                            ui.close();
-                        }
-                    });
-
-                    // Checkbox
-                    let chk_rect = Rect::from_min_size(
-                        Pos2::new(row_rect.left() + 16.0, row_rect.center().y - 7.0),
-                        egui::vec2(14.0, 14.0),
-                    );
-                    let chk_resp = ui.allocate_rect(chk_rect, Sense::click());
-                    ui.painter().rect_stroke(
-                        chk_rect,
-                        2.0,
-                        Stroke::new(1.0, theme::TEXT_DIM),
-                        egui::StrokeKind::Inside,
-                    );
-                    if item.enabled {
-                        ui.painter().rect_filled(chk_rect.shrink(2.0), 1.0, theme::ACCENT);
                         ui.painter().text(
-                            chk_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "\u{E73E}",
-                            FontId::proportional(11.0),
-                            Color32::WHITE,
-                        );
-                    }
-                    if chk_resp.clicked() {
-                        toggle_target = Some(item.id.clone());
-                    }
-
-                    // Icon
-                    let icon_tex = get_cached_icon(&mut icon_cache, &item.image_path, ui.ctx());
-                    let icon_rect = Rect::from_min_size(
-                        Pos2::new(row_rect.left() + 38.0, row_rect.center().y - 8.0),
-                        egui::vec2(16.0, 16.0),
-                    );
-                    if let Some(tex) = icon_tex {
-                        ui.painter().image(
-                            tex.id(),
-                            icon_rect,
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                    } else {
-                        ui.painter().text(
-                            icon_rect.center(),
-                            egui::Align2::CENTER_CENTER,
+                            Pos2::new(banner_rect.left() + 8.0, banner_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
                             "\u{E787}",
                             FontId::proportional(13.0),
-                            theme::TEXT_DIM,
+                            Color32::from_rgb(200, 185, 235),
                         );
-                    }
+                        ui.painter().text(
+                            Pos2::new(banner_rect.left() + 26.0, banner_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            "Agendador de Tarefas (Task Scheduler)",
+                            FontId::proportional(12.0),
+                            Color32::from_rgb(240, 235, 255),
+                        );
 
-                    let (entry_color, desc_color, pub_color, path_color) = if item.file_missing {
-                        (
-                            Color32::from_rgb(250, 220, 85),
-                            Color32::from_rgb(220, 200, 90),
-                            Color32::from_rgb(230, 200, 80),
-                            Color32::from_rgb(255, 230, 100),
-                        )
-                    } else if !item.is_verified {
-                        (
-                            Color32::from_rgb(255, 140, 140),
-                            Color32::from_rgb(220, 170, 170),
-                            Color32::from_rgb(255, 110, 110),
-                            Color32::from_rgb(230, 180, 180),
-                        )
-                    } else {
-                        (
-                            theme::TEXT,
-                            theme::TEXT_DIM,
-                            theme::TEXT,
-                            theme::TEXT_DIM,
-                        )
-                    };
+                        // Filter tasks
+                        let filtered_tasks: Vec<&AutorunItem> = self
+                            .tasks
+                            .iter()
+                            .filter(|t| {
+                                if effective_search.is_empty() {
+                                    true
+                                } else {
+                                    t.entry_name.to_lowercase().contains(&effective_search)
+                                        || t.description.to_lowercase().contains(&effective_search)
+                                        || t.publisher.to_lowercase().contains(&effective_search)
+                                        || t.image_path.to_lowercase().contains(&effective_search)
+                                }
+                            })
+                            .collect();
 
-                    // 1. Task Name
-                    let entry_x = row_rect.left() + 60.0;
-                    ui.painter().text(
-                        Pos2::new(entry_x, row_rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        &item.entry_name,
-                        FontId::proportional(12.0),
-                        entry_color,
-                    );
-
-                    // 2. Description
-                    ui.painter().text(
-                        Pos2::new(row_rect.left() + 372.0, row_rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        &item.description,
-                        FontId::proportional(12.0),
-                        desc_color,
-                    );
-
-                    // 3. Publisher
-                    ui.painter().text(
-                        Pos2::new(row_rect.left() + 616.0, row_rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        &item.publisher,
-                        FontId::proportional(12.0),
-                        pub_color,
-                    );
-
-                    // 4. Image Path
-                    let path_display = if item.file_missing {
-                        format!("Arquivo não encontrado: {}", item.image_path)
-                    } else {
-                        item.image_path.clone()
-                    };
-                    ui.painter().text(
-                        Pos2::new(row_rect.left() + 840.0, row_rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        &path_display,
-                        FontId::proportional(11.5),
-                        path_color,
-                    );
-
-                    // 5. Timestamp
-                    ui.painter().text(
-                        Pos2::new(row_rect.left() + 1204.0, row_rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        &item.timestamp_str,
-                        FontId::proportional(11.5),
-                        theme::TEXT_DIM,
-                    );
-
-                    // 6. VirusTotal
-                    let vt_text = if !item.image_path.is_empty() && !item.file_missing {
-                        if let Some(r) = vt.get_result(&item.image_path) {
-                            r.display_text()
-                        } else {
-                            "-".to_string()
+                        for item in filtered_tasks {
+                            let is_selected = self.selected_id.as_deref() == Some(&item.id);
+                            let icon_tex = get_cached_icon(&mut icon_cache, &item.image_path, ui.ctx());
+                            let (clicked, _) = render_autorun_item_row(
+                                ui,
+                                item,
+                                is_selected,
+                                table_w,
+                                &xs,
+                                icon_tex.as_ref(),
+                                vt,
+                                &mut toggle_target,
+                                &mut run_task_target,
+                                &mut open_loc_target,
+                                &mut None,
+                                &mut None,
+                                true,
+                            );
+                            if clicked {
+                                self.selected_id = Some(item.id.clone());
+                            }
                         }
-                    } else {
-                        "-".to_string()
-                    };
-                    let vt_color = if vt_text.starts_with("0/") {
-                        Color32::from_rgb(46, 204, 113)
-                    } else if vt_text.contains("Malicioso") || vt_text.contains("Ameaça") {
-                        Color32::from_rgb(231, 76, 60)
-                    } else {
-                        theme::TEXT_DIM
-                    };
-                    ui.painter().text(
-                        Pos2::new(row_rect.left() + 1368.0, row_rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        &vt_text,
-                        FontId::proportional(11.5),
-                        vt_color,
-                    );
-                }
+                    });
             });
 
         if let Some(id) = toggle_target {

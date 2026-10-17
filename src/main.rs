@@ -97,8 +97,10 @@ impl App {
         let mut startup = tabs::StartupState::default();
         startup.reload();
         let gpu = gpu::Gpu::new();
-        let logon = autoruns::LogonState::default();
-        let scheduled_tasks = autoruns::ScheduledTasksState::default();
+        let mut logon = autoruns::LogonState::default();
+        logon.reload();
+        let mut scheduled_tasks = autoruns::ScheduledTasksState::default();
+        scheduled_tasks.reload();
         let mut app = Self {
             tab: Tab::Processes,
             sidebar_open: false,
@@ -326,8 +328,16 @@ impl eframe::App for App {
                         match t {
                             Tab::Startup => self.startup.reload(),
                             Tab::Services => self.services.reload(),
-                            Tab::Logon => self.logon.reload(),
-                            Tab::ScheduledTasks => self.scheduled_tasks.reload(),
+                            Tab::Logon => {
+                                if !self.logon.loaded {
+                                    self.logon.reload();
+                                }
+                            }
+                            Tab::ScheduledTasks => {
+                                if !self.scheduled_tasks.loaded {
+                                    self.scheduled_tasks.reload();
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -460,11 +470,11 @@ impl eframe::App for App {
 
 fn nav_button(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool, wide: bool) -> egui::Response {
     let w = if wide { ui.available_width() } else { 42.0 };
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 36.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 40.0), egui::Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let pill_rect = rect.shrink2(egui::vec2(4.0, 2.0));
+    let pill_rect = rect.shrink2(egui::vec2(3.0, 2.0));
     if selected || resp.hovered() {
         let fill = if selected {
             theme::NAV_SELECTED
@@ -475,24 +485,24 @@ fn nav_button(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool, wide: 
     }
     if selected {
         let bar = egui::Rect::from_min_size(
-            pill_rect.left_center() - egui::vec2(0.0, 8.0),
-            egui::vec2(3.0, 16.0),
+            egui::pos2(pill_rect.left(), pill_rect.center().y - 10.0),
+            egui::vec2(3.5, 20.0),
         );
-        ui.painter().rect_filled(bar, 1.5, theme::ACCENT);
+        ui.painter().rect_filled(bar, 2.0, theme::ACCENT);
     }
     ui.painter().text(
-        egui::pos2(pill_rect.left() + 18.0, pill_rect.center().y),
+        egui::pos2(pill_rect.left() + 20.0, pill_rect.center().y),
         egui::Align2::CENTER_CENTER,
         icon,
-        egui::FontId::proportional(15.0),
+        egui::FontId::proportional(20.0),
         if selected { theme::ACCENT } else { theme::TEXT },
     );
     if wide && !label.is_empty() {
         ui.painter().text(
-            egui::pos2(pill_rect.left() + 40.0, pill_rect.center().y),
+            egui::pos2(pill_rect.left() + 46.0, pill_rect.center().y),
             egui::Align2::LEFT_CENTER,
             label,
-            egui::FontId::proportional(13.0),
+            egui::FontId::proportional(13.5),
             theme::TEXT,
         );
     }
@@ -500,6 +510,11 @@ fn nav_button(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool, wide: 
 }
 
 fn main() -> eframe::Result {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!("PANIC: {info}\nBacktrace: {:?}", std::backtrace::Backtrace::capture());
+        let _ = std::fs::write("d:\\rust\\taskmgr\\crash.log", msg);
+    }));
+
     native::enable_debug_privilege();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1080.0, 680.0])
@@ -518,9 +533,13 @@ fn main() -> eframe::Result {
         viewport,
         ..Default::default()
     };
-    eframe::run_native(
+    let res = eframe::run_native(
         "Gerenciador de Tarefas",
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
-    )
+    );
+    if let Err(ref e) = res {
+        let _ = std::fs::write("d:\\rust\\taskmgr\\crash.log", format!("run_native error: {e:?}"));
+    }
+    res
 }
