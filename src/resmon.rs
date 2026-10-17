@@ -644,7 +644,12 @@ impl ResmonMemoryState {
                 egui::vec2(main_w, ui.available_height()),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    self.ui_main_content(ui, search);
+                    egui::ScrollArea::vertical()
+                        .id_salt("resmon_mem_main_vscroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.ui_main_content(ui, search);
+                        });
                 },
             );
 
@@ -806,7 +811,7 @@ impl ResmonMemoryState {
 
         egui::ScrollArea::horizontal()
             .id_salt("resmon_mem_procs_hscroll")
-            .auto_shrink([false, false])
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.set_min_width(table_w);
 
@@ -829,14 +834,14 @@ impl ResmonMemoryState {
                     }
                 }
 
-                let table_h = 240.0f32;
+                let table_h = 200.0f32;
                 let mut toggle_pid = None;
                 let procs_len = procs_view.len();
 
                 egui::ScrollArea::vertical()
                     .id_salt("resmon_mem_procs_vscroll")
                     .max_height(table_h)
-                    .auto_shrink([false, false])
+                    .auto_shrink([false, true])
                     .show_rows(ui, 24.0, procs_len, |ui, range| {
                         for idx in range {
                             let p = &procs_view[idx];
@@ -1270,7 +1275,12 @@ impl ResmonDiskState {
                 egui::vec2(main_w, ui.available_height()),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    self.ui_main_content(ui, search);
+                    egui::ScrollArea::vertical()
+                        .id_salt("resmon_disk_main_vscroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.ui_main_content(ui, search);
+                        });
                 },
             );
 
@@ -1416,7 +1426,7 @@ impl ResmonDiskState {
 
         egui::ScrollArea::horizontal()
             .id_salt("resmon_disk_procs_hscroll")
-            .auto_shrink([false, false])
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.set_min_width(table_w);
 
@@ -1446,7 +1456,7 @@ impl ResmonDiskState {
                 egui::ScrollArea::vertical()
                     .id_salt("resmon_disk_procs_vscroll")
                     .max_height(table_h)
-                    .auto_shrink([false, false])
+                    .auto_shrink([false, true])
                     .show_rows(ui, 24.0, procs_len, |ui, range| {
                         for idx in range {
                             let p = &procs_view[idx];
@@ -1559,7 +1569,7 @@ impl ResmonDiskState {
 
         egui::ScrollArea::horizontal()
             .id_salt("resmon_disk_act_hscroll")
-            .auto_shrink([false, false])
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.set_min_width(table_w);
 
@@ -1582,13 +1592,13 @@ impl ResmonDiskState {
                     }
                 }
 
-                let table_h = 200.0f32;
+                let table_h = 170.0f32;
                 let files_len = files_view.len();
 
                 egui::ScrollArea::vertical()
                     .id_salt("resmon_disk_act_vscroll")
                     .max_height(table_h)
-                    .auto_shrink([false, false])
+                    .auto_shrink([false, true])
                     .show_rows(ui, 24.0, files_len, |ui, range| {
                         for idx in range {
                             let f = &files_view[idx];
@@ -1653,7 +1663,7 @@ impl ResmonDiskState {
 
         egui::ScrollArea::horizontal()
             .id_salt("resmon_storage_hscroll")
-            .auto_shrink([false, false])
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.set_min_width(table_w);
 
