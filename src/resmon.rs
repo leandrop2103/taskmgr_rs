@@ -246,6 +246,197 @@ fn render_section_banner(
 }
 
 // ============================================================================
+// FIXED-HEADER / FIXED-COLUMN TABLE COMPONENTS
+// ============================================================================
+
+#[derive(Clone, Copy)]
+pub struct ResmonColDef {
+    pub title: &'static str,
+    pub base_width: f32,
+    pub min_width: f32,
+    pub right_align: bool,
+    pub is_flex: bool,
+    pub sort_idx: Option<usize>,
+}
+
+fn compute_col_widths(cols: &[ResmonColDef], avail_w: f32) -> (Vec<f32>, Vec<f32>, f32) {
+    let base_sum: f32 = cols.iter().map(|c| c.base_width).sum();
+    let flex_count = cols.iter().filter(|c| c.is_flex).count().max(1) as f32;
+    let extra = (avail_w - base_sum).max(0.0);
+    let flex_extra = extra / flex_count;
+
+    let widths: Vec<f32> = cols
+        .iter()
+        .map(|c| {
+            let w = if c.is_flex {
+                c.base_width + flex_extra
+            } else {
+                c.base_width
+            };
+            w.max(c.min_width)
+        })
+        .collect();
+
+    let mut xs = Vec::with_capacity(widths.len() + 1);
+    let mut acc = 0.0f32;
+    xs.push(acc);
+    for &w in &widths {
+        acc += w;
+        xs.push(acc);
+    }
+    let total_w = acc.max(avail_w);
+    (widths, xs, total_w)
+}
+
+fn render_table_header(
+    ui: &mut egui::Ui,
+    cols: &[ResmonColDef],
+    xs: &[f32],
+    table_w: f32,
+    current_sort: usize,
+    current_desc: bool,
+    mut on_sort: impl FnMut(usize),
+) {
+    let header_h = 26.0;
+    let (hrect, _) = ui.allocate_exact_size(egui::vec2(table_w, header_h), Sense::hover());
+    let painter = ui.painter_at(hrect);
+
+    painter.rect_filled(hrect, 0.0, Color32::from_rgba_unmultiplied(255, 255, 255, 6));
+
+    let font_hdr = FontId::proportional(11.5);
+
+    for (i, col) in cols.iter().enumerate() {
+        let cell_r = Rect::from_min_max(
+            Pos2::new(hrect.left() + xs[i], hrect.top()),
+            Pos2::new(hrect.left() + xs[i + 1], hrect.bottom()),
+        );
+
+        if let Some(sort_idx) = col.sort_idx {
+            let resp = ui.interact(cell_r, ui.id().with(("resmon_th", col.title, i)), Sense::click());
+            let is_sorted = current_sort == sort_idx;
+
+            if is_sorted {
+                painter.rect_filled(cell_r.shrink2(egui::vec2(1.0, 2.0)), 3.0, Color32::from_rgba_unmultiplied(96, 205, 255, 20));
+                painter.line_segment(
+                    [
+                        Pos2::new(cell_r.left() + 4.0, cell_r.bottom() - 1.0),
+                        Pos2::new(cell_r.right() - 4.0, cell_r.bottom() - 1.0),
+                    ],
+                    Stroke::new(2.0, theme::ACCENT),
+                );
+            } else if resp.hovered() {
+                painter.rect_filled(cell_r.shrink2(egui::vec2(1.0, 2.0)), 3.0, theme::NAV_HOVER);
+            }
+
+            if resp.clicked() {
+                on_sort(sort_idx);
+            }
+
+            let arrow = if is_sorted {
+                if current_desc { " ▾" } else { " ▴" }
+            } else {
+                ""
+            };
+            let title_with_arrow = format!("{}{}", col.title, arrow);
+            let p_clip = ui.painter().with_clip_rect(cell_r.shrink2(egui::vec2(4.0, 0.0)));
+
+            let (pos, al) = if col.right_align {
+                (Pos2::new(cell_r.right() - 8.0, cell_r.center().y), Align2::RIGHT_CENTER)
+            } else {
+                (Pos2::new(cell_r.left() + 8.0, cell_r.center().y), Align2::LEFT_CENTER)
+            };
+
+            p_clip.text(
+                pos,
+                al,
+                title_with_arrow,
+                font_hdr.clone(),
+                if is_sorted { theme::ACCENT } else { theme::TEXT_DIM },
+            );
+        } else if !col.title.is_empty() {
+            let p_clip = ui.painter().with_clip_rect(cell_r.shrink2(egui::vec2(4.0, 0.0)));
+            let (pos, al) = if col.right_align {
+                (Pos2::new(cell_r.right() - 8.0, cell_r.center().y), Align2::RIGHT_CENTER)
+            } else {
+                (Pos2::new(cell_r.left() + 8.0, cell_r.center().y), Align2::LEFT_CENTER)
+            };
+            p_clip.text(pos, al, col.title, font_hdr.clone(), theme::TEXT_DIM);
+        }
+
+        // Column divider line
+        if i + 1 < cols.len() {
+            painter.line_segment(
+                [
+                    Pos2::new(cell_r.right(), hrect.top() + 4.0),
+                    Pos2::new(cell_r.right(), hrect.bottom() - 4.0),
+                ],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+            );
+        }
+    }
+
+    // Bottom border under header
+    painter.line_segment(
+        [Pos2::new(hrect.left(), hrect.bottom()), Pos2::new(hrect.right(), hrect.bottom())],
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
+    );
+}
+
+fn render_cell_text(
+    ui: &mut egui::Ui,
+    cell_r: Rect,
+    text: &str,
+    right_align: bool,
+    color: Color32,
+    strong: bool,
+) {
+    let font = if strong {
+        FontId::new(11.5, egui::FontFamily::Proportional)
+    } else {
+        FontId::proportional(11.5)
+    };
+    let max_w = (cell_r.width() - 14.0).max(10.0);
+    let ellipsized = crate::procs::ellipsize(ui, text, &font, max_w);
+    let p_clip = ui.painter().with_clip_rect(cell_r.shrink2(egui::vec2(2.0, 0.0)));
+    let (pos, al) = if right_align {
+        (Pos2::new(cell_r.right() - 8.0, cell_r.center().y), Align2::RIGHT_CENTER)
+    } else {
+        (Pos2::new(cell_r.left() + 8.0, cell_r.center().y), Align2::LEFT_CENTER)
+    };
+    p_clip.text(pos, al, ellipsized, font, color);
+}
+
+fn render_cell_checkbox(
+    ui: &mut egui::Ui,
+    cell_r: Rect,
+    pid: u32,
+    is_checked: bool,
+) -> bool {
+    let chk_box = Rect::from_center_size(cell_r.center(), egui::vec2(13.0, 13.0));
+    let resp = ui.interact(cell_r, ui.id().with(("resmon_chk", pid)), Sense::click());
+    let painter = ui.painter();
+    if is_checked {
+        painter.rect_filled(chk_box, 2.5, theme::ACCENT);
+        let p1 = Pos2::new(chk_box.left() + 3.0, chk_box.center().y);
+        let p2 = Pos2::new(chk_box.center().x - 0.5, chk_box.bottom() - 3.5);
+        let p3 = Pos2::new(chk_box.right() - 3.0, chk_box.top() + 3.5);
+        painter.line_segment([p1, p2], Stroke::new(1.8, Color32::WHITE));
+        painter.line_segment([p2, p3], Stroke::new(1.8, Color32::WHITE));
+    } else {
+        let border_col = if resp.hovered() {
+            theme::TEXT
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 90)
+        };
+        painter.rect_stroke(chk_box, 2.5, Stroke::new(1.2, border_col), egui::StrokeKind::Inside);
+        if resp.hovered() {
+            painter.rect_filled(chk_box, 2.5, Color32::from_rgba_unmultiplied(255, 255, 255, 20));
+        }
+    }
+    resp.clicked()
+}
+
+// ============================================================================
 // 1. RESMON MEMORY TAB
 // ============================================================================
 
@@ -599,74 +790,114 @@ impl ResmonMemoryState {
             if sort_desc { cmp.reverse() } else { cmp }
         });
 
-        let table_h = 240.0f32;
-        egui::ScrollArea::vertical()
-            .id_salt("resmon_mem_procs_scroll")
-            .max_height(table_h)
+        const MEM_COLS: [ResmonColDef; 8] = [
+            ResmonColDef { title: "", base_width: 32.0, min_width: 32.0, right_align: false, is_flex: false, sort_idx: None },
+            ResmonColDef { title: "Processo", base_width: 190.0, min_width: 140.0, right_align: false, is_flex: true, sort_idx: Some(0) },
+            ResmonColDef { title: "PID", base_width: 65.0, min_width: 55.0, right_align: true, is_flex: false, sort_idx: Some(1) },
+            ResmonColDef { title: "Falhas Graves/s", base_width: 115.0, min_width: 95.0, right_align: true, is_flex: false, sort_idx: Some(2) },
+            ResmonColDef { title: "Confirmar (KB)", base_width: 115.0, min_width: 95.0, right_align: true, is_flex: false, sort_idx: Some(3) },
+            ResmonColDef { title: "Conjunto de Trabalho (KB)", base_width: 165.0, min_width: 135.0, right_align: true, is_flex: false, sort_idx: Some(4) },
+            ResmonColDef { title: "Compartilhável (KB)", base_width: 135.0, min_width: 115.0, right_align: true, is_flex: false, sort_idx: Some(5) },
+            ResmonColDef { title: "Privado (KB)", base_width: 115.0, min_width: 95.0, right_align: true, is_flex: false, sort_idx: Some(6) },
+        ];
+
+        let avail_w = ui.available_width();
+        let (_widths, xs, table_w) = compute_col_widths(&MEM_COLS, avail_w);
+
+        egui::ScrollArea::horizontal()
+            .id_salt("resmon_mem_procs_hscroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                egui::Grid::new("resmon_mem_grid")
-                    .striped(true)
-                    .min_col_width(50.0)
-                    .max_col_width(260.0)
-                    .show(ui, |ui| {
-                        // Headers
-                        ui.label("");
-                        if ui.selectable_label(sort_col == 0, "Processo").clicked() {
-                            self.sort_desc = if sort_col == 0 { !sort_desc } else { false };
-                            self.sort_col = 0;
-                        }
-                        if ui.selectable_label(sort_col == 1, "PID").clicked() {
-                            self.sort_desc = if sort_col == 1 { !sort_desc } else { true };
-                            self.sort_col = 1;
-                        }
-                        if ui.selectable_label(sort_col == 2, "Falhas Graves/s").clicked() {
-                            self.sort_desc = if sort_col == 2 { !sort_desc } else { true };
-                            self.sort_col = 2;
-                        }
-                        if ui.selectable_label(sort_col == 3, "Confirmar (KB)").clicked() {
-                            self.sort_desc = if sort_col == 3 { !sort_desc } else { true };
-                            self.sort_col = 3;
-                        }
-                        if ui.selectable_label(sort_col == 4, "Conjunto de Trabalho (KB)").clicked() {
-                            self.sort_desc = if sort_col == 4 { !sort_desc } else { true };
-                            self.sort_col = 4;
-                        }
-                        if ui.selectable_label(sort_col == 5, "Compartilhável (KB)").clicked() {
-                            self.sort_desc = if sort_col == 5 { !sort_desc } else { true };
-                            self.sort_col = 5;
-                        }
-                        if ui.selectable_label(sort_col == 6, "Privado (KB)").clicked() {
-                            self.sort_desc = if sort_col == 6 { !sort_desc } else { true };
-                            self.sort_col = 6;
-                        }
-                        ui.end_row();
+                ui.set_min_width(table_w);
 
-                        // Rows
-                        let mut toggle_pid = None;
-                        for p in procs_view.iter().take(300) {
-                            let mut is_checked = self.checked_pids.contains(&p.pid);
-                            if ui.checkbox(&mut is_checked, "").changed() {
-                                toggle_pid = Some((p.pid, is_checked));
-                            }
-                            ui.label(egui::RichText::new(&p.name).strong());
-                            ui.label(p.pid.to_string());
-                            ui.label(format!("{:.0}", p.hard_faults_per_sec));
-                            ui.label(fmt_thousands(p.commit_kb));
-                            ui.label(egui::RichText::new(fmt_thousands(p.working_set_kb)).strong());
-                            ui.label(fmt_thousands(p.shareable_kb));
-                            ui.label(fmt_thousands(p.private_kb));
-                            ui.end_row();
-                        }
+                let mut new_sort = None;
+                render_table_header(
+                    ui,
+                    &MEM_COLS,
+                    &xs,
+                    table_w,
+                    self.sort_col,
+                    self.sort_desc,
+                    |col_idx| new_sort = Some(col_idx),
+                );
+                if let Some(col_idx) = new_sort {
+                    if self.sort_col == col_idx {
+                        self.sort_desc = !self.sort_desc;
+                    } else {
+                        self.sort_col = col_idx;
+                        self.sort_desc = col_idx != 0;
+                    }
+                }
 
-                        if let Some((pid, chk)) = toggle_pid {
-                            if chk {
-                                self.checked_pids.insert(pid);
+                let table_h = 240.0f32;
+                let mut toggle_pid = None;
+                let procs_len = procs_view.len();
+
+                egui::ScrollArea::vertical()
+                    .id_salt("resmon_mem_procs_vscroll")
+                    .max_height(table_h)
+                    .auto_shrink([false, false])
+                    .show_rows(ui, 24.0, procs_len, |ui, range| {
+                        for idx in range {
+                            let p = &procs_view[idx];
+                            let is_checked = self.checked_pids.contains(&p.pid);
+                            let (row_rect, resp) = ui.allocate_exact_size(egui::vec2(table_w, 24.0), Sense::click());
+                            let is_hovered = resp.hovered();
+
+                            let row_bg = if is_checked {
+                                Color32::from_rgba_unmultiplied(96, 205, 255, 26)
+                            } else if is_hovered {
+                                theme::NAV_HOVER
+                            } else if idx % 2 == 1 {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 4)
                             } else {
-                                self.checked_pids.remove(&pid);
+                                Color32::TRANSPARENT
+                            };
+                            ui.painter_at(row_rect).rect_filled(row_rect, 0.0, row_bg);
+
+                            // Cell 0: Checkbox
+                            let c0 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[0], row_rect.top()), Pos2::new(row_rect.left() + xs[1], row_rect.bottom()));
+                            if render_cell_checkbox(ui, c0, p.pid, is_checked) {
+                                toggle_pid = Some((p.pid, !is_checked));
                             }
+
+                            // Cell 1: Process Name
+                            let c1 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[1], row_rect.top()), Pos2::new(row_rect.left() + xs[2], row_rect.bottom()));
+                            render_cell_text(ui, c1, &p.name, false, theme::TEXT, true);
+
+                            // Cell 2: PID
+                            let c2 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[2], row_rect.top()), Pos2::new(row_rect.left() + xs[3], row_rect.bottom()));
+                            render_cell_text(ui, c2, &p.pid.to_string(), true, theme::TEXT_DIM, false);
+
+                            // Cell 3: Falhas Graves/s
+                            let c3 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[3], row_rect.top()), Pos2::new(row_rect.left() + xs[4], row_rect.bottom()));
+                            render_cell_text(ui, c3, &format!("{:.0}", p.hard_faults_per_sec), true, theme::TEXT, false);
+
+                            // Cell 4: Confirmar (KB)
+                            let c4 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[4], row_rect.top()), Pos2::new(row_rect.left() + xs[5], row_rect.bottom()));
+                            render_cell_text(ui, c4, &fmt_thousands(p.commit_kb), true, theme::TEXT, false);
+
+                            // Cell 5: Conjunto de Trabalho (KB)
+                            let c5 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[5], row_rect.top()), Pos2::new(row_rect.left() + xs[6], row_rect.bottom()));
+                            render_cell_text(ui, c5, &fmt_thousands(p.working_set_kb), true, theme::TEXT, true);
+
+                            // Cell 6: Compartilhável (KB)
+                            let c6 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[6], row_rect.top()), Pos2::new(row_rect.left() + xs[7], row_rect.bottom()));
+                            render_cell_text(ui, c6, &fmt_thousands(p.shareable_kb), true, theme::TEXT_DIM, false);
+
+                            // Cell 7: Privado (KB)
+                            let c7 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[7], row_rect.top()), Pos2::new(row_rect.left() + xs[8], row_rect.bottom()));
+                            render_cell_text(ui, c7, &fmt_thousands(p.private_kb), true, theme::TEXT, false);
                         }
                     });
+
+                if let Some((pid, chk)) = toggle_pid {
+                    if chk {
+                        self.checked_pids.insert(pid);
+                    } else {
+                        self.checked_pids.remove(&pid);
+                    }
+                }
             });
     }
 
@@ -1171,62 +1402,104 @@ impl ResmonDiskState {
             if sort_desc { cmp.reverse() } else { cmp }
         });
 
-        let table_h = 160.0f32;
-        egui::ScrollArea::vertical()
-            .id_salt("resmon_disk_procs_scroll")
-            .max_height(table_h)
+        const DISK_PROCS_COLS: [ResmonColDef; 6] = [
+            ResmonColDef { title: "", base_width: 32.0, min_width: 32.0, right_align: false, is_flex: false, sort_idx: None },
+            ResmonColDef { title: "Processo", base_width: 220.0, min_width: 150.0, right_align: false, is_flex: true, sort_idx: Some(0) },
+            ResmonColDef { title: "PID", base_width: 70.0, min_width: 55.0, right_align: true, is_flex: false, sort_idx: Some(1) },
+            ResmonColDef { title: "Leitura (B/s)", base_width: 125.0, min_width: 100.0, right_align: true, is_flex: false, sort_idx: Some(2) },
+            ResmonColDef { title: "Gravação (B/s)", base_width: 125.0, min_width: 100.0, right_align: true, is_flex: false, sort_idx: Some(3) },
+            ResmonColDef { title: "Total (B/s)", base_width: 125.0, min_width: 100.0, right_align: true, is_flex: false, sort_idx: Some(4) },
+        ];
+
+        let avail_w = ui.available_width();
+        let (_widths, xs, table_w) = compute_col_widths(&DISK_PROCS_COLS, avail_w);
+
+        egui::ScrollArea::horizontal()
+            .id_salt("resmon_disk_procs_hscroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                egui::Grid::new("resmon_disk_procs_grid")
-                    .striped(true)
-                    .min_col_width(60.0)
-                    .max_col_width(260.0)
-                    .show(ui, |ui| {
-                        ui.label("");
-                        if ui.selectable_label(sort_col == 0, "Processo").clicked() {
-                            self.sort_procs_desc = if sort_col == 0 { !sort_desc } else { false };
-                            self.sort_procs_col = 0;
-                        }
-                        if ui.selectable_label(sort_col == 1, "PID").clicked() {
-                            self.sort_procs_desc = if sort_col == 1 { !sort_desc } else { true };
-                            self.sort_procs_col = 1;
-                        }
-                        if ui.selectable_label(sort_col == 2, "Leitura (B/s)").clicked() {
-                            self.sort_procs_desc = if sort_col == 2 { !sort_desc } else { true };
-                            self.sort_procs_col = 2;
-                        }
-                        if ui.selectable_label(sort_col == 3, "Gravação (B/s)").clicked() {
-                            self.sort_procs_desc = if sort_col == 3 { !sort_desc } else { true };
-                            self.sort_procs_col = 3;
-                        }
-                        if ui.selectable_label(sort_col == 4, "Total (B/s)").clicked() {
-                            self.sort_procs_desc = if sort_col == 4 { !sort_desc } else { true };
-                            self.sort_procs_col = 4;
-                        }
-                        ui.end_row();
+                ui.set_min_width(table_w);
 
-                        let mut toggle_pid = None;
-                        for p in procs_view.iter().take(150) {
-                            let mut is_checked = self.checked_pids.contains(&p.pid);
-                            if ui.checkbox(&mut is_checked, "").changed() {
-                                toggle_pid = Some((p.pid, is_checked));
-                            }
-                            ui.label(egui::RichText::new(&p.name).strong());
-                            ui.label(p.pid.to_string());
-                            ui.label(fmt_thousands(p.read_bps));
-                            ui.label(fmt_thousands(p.write_bps));
-                            ui.label(egui::RichText::new(fmt_thousands(p.total_bps)).strong());
-                            ui.end_row();
-                        }
+                let mut new_sort = None;
+                render_table_header(
+                    ui,
+                    &DISK_PROCS_COLS,
+                    &xs,
+                    table_w,
+                    self.sort_procs_col,
+                    self.sort_procs_desc,
+                    |col_idx| new_sort = Some(col_idx),
+                );
+                if let Some(col_idx) = new_sort {
+                    if self.sort_procs_col == col_idx {
+                        self.sort_procs_desc = !self.sort_procs_desc;
+                    } else {
+                        self.sort_procs_col = col_idx;
+                        self.sort_procs_desc = col_idx != 0;
+                    }
+                }
 
-                        if let Some((pid, chk)) = toggle_pid {
-                            if chk {
-                                self.checked_pids.insert(pid);
+                let table_h = 160.0f32;
+                let mut toggle_pid = None;
+                let procs_len = procs_view.len();
+
+                egui::ScrollArea::vertical()
+                    .id_salt("resmon_disk_procs_vscroll")
+                    .max_height(table_h)
+                    .auto_shrink([false, false])
+                    .show_rows(ui, 24.0, procs_len, |ui, range| {
+                        for idx in range {
+                            let p = &procs_view[idx];
+                            let is_checked = self.checked_pids.contains(&p.pid);
+                            let (row_rect, resp) = ui.allocate_exact_size(egui::vec2(table_w, 24.0), Sense::click());
+                            let is_hovered = resp.hovered();
+
+                            let row_bg = if is_checked {
+                                Color32::from_rgba_unmultiplied(96, 205, 255, 26)
+                            } else if is_hovered {
+                                theme::NAV_HOVER
+                            } else if idx % 2 == 1 {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 4)
                             } else {
-                                self.checked_pids.remove(&pid);
+                                Color32::TRANSPARENT
+                            };
+                            ui.painter_at(row_rect).rect_filled(row_rect, 0.0, row_bg);
+
+                            // Cell 0: Checkbox
+                            let c0 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[0], row_rect.top()), Pos2::new(row_rect.left() + xs[1], row_rect.bottom()));
+                            if render_cell_checkbox(ui, c0, p.pid, is_checked) {
+                                toggle_pid = Some((p.pid, !is_checked));
                             }
+
+                            // Cell 1: Process Name
+                            let c1 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[1], row_rect.top()), Pos2::new(row_rect.left() + xs[2], row_rect.bottom()));
+                            render_cell_text(ui, c1, &p.name, false, theme::TEXT, true);
+
+                            // Cell 2: PID
+                            let c2 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[2], row_rect.top()), Pos2::new(row_rect.left() + xs[3], row_rect.bottom()));
+                            render_cell_text(ui, c2, &p.pid.to_string(), true, theme::TEXT_DIM, false);
+
+                            // Cell 3: Leitura (B/s)
+                            let c3 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[3], row_rect.top()), Pos2::new(row_rect.left() + xs[4], row_rect.bottom()));
+                            render_cell_text(ui, c3, &fmt_thousands(p.read_bps), true, theme::TEXT, false);
+
+                            // Cell 4: Gravação (B/s)
+                            let c4 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[4], row_rect.top()), Pos2::new(row_rect.left() + xs[5], row_rect.bottom()));
+                            render_cell_text(ui, c4, &fmt_thousands(p.write_bps), true, theme::TEXT, false);
+
+                            // Cell 5: Total (B/s)
+                            let c5 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[5], row_rect.top()), Pos2::new(row_rect.left() + xs[6], row_rect.bottom()));
+                            render_cell_text(ui, c5, &fmt_thousands(p.total_bps), true, theme::TEXT, true);
                         }
                     });
+
+                if let Some((pid, chk)) = toggle_pid {
+                    if chk {
+                        self.checked_pids.insert(pid);
+                    } else {
+                        self.checked_pids.remove(&pid);
+                    }
+                }
             });
     }
 
@@ -1270,81 +1543,154 @@ impl ResmonDiskState {
             if sort_desc { cmp.reverse() } else { cmp }
         });
 
-        let table_h = 200.0f32;
-        egui::ScrollArea::vertical()
-            .id_salt("resmon_disk_act_scroll")
-            .max_height(table_h)
+        const DISK_ACT_COLS: [ResmonColDef; 8] = [
+            ResmonColDef { title: "Processo", base_width: 130.0, min_width: 100.0, right_align: false, is_flex: false, sort_idx: Some(0) },
+            ResmonColDef { title: "PID", base_width: 65.0, min_width: 50.0, right_align: true, is_flex: false, sort_idx: Some(1) },
+            ResmonColDef { title: "Arquivo", base_width: 280.0, min_width: 180.0, right_align: false, is_flex: true, sort_idx: Some(2) },
+            ResmonColDef { title: "Leitura (B/s)", base_width: 105.0, min_width: 85.0, right_align: true, is_flex: false, sort_idx: Some(3) },
+            ResmonColDef { title: "Gravação (B/s)", base_width: 105.0, min_width: 85.0, right_align: true, is_flex: false, sort_idx: Some(4) },
+            ResmonColDef { title: "Total (B/s)", base_width: 105.0, min_width: 85.0, right_align: true, is_flex: false, sort_idx: Some(5) },
+            ResmonColDef { title: "Prioridade de E/S", base_width: 105.0, min_width: 85.0, right_align: false, is_flex: false, sort_idx: None },
+            ResmonColDef { title: "Tempo de resposta (ms)", base_width: 140.0, min_width: 120.0, right_align: true, is_flex: false, sort_idx: Some(6) },
+        ];
+
+        let avail_w = ui.available_width();
+        let (_widths, xs, table_w) = compute_col_widths(&DISK_ACT_COLS, avail_w);
+
+        egui::ScrollArea::horizontal()
+            .id_salt("resmon_disk_act_hscroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                egui::Grid::new("resmon_disk_act_grid")
-                    .striped(true)
-                    .min_col_width(55.0)
-                    .max_col_width(320.0)
-                    .show(ui, |ui| {
-                        if ui.selectable_label(sort_col == 0, "Processo").clicked() {
-                            self.sort_files_desc = if sort_col == 0 { !sort_desc } else { false };
-                            self.sort_files_col = 0;
-                        }
-                        if ui.selectable_label(sort_col == 1, "PID").clicked() {
-                            self.sort_files_desc = if sort_col == 1 { !sort_desc } else { true };
-                            self.sort_files_col = 1;
-                        }
-                        if ui.selectable_label(sort_col == 2, "Arquivo").clicked() {
-                            self.sort_files_desc = if sort_col == 2 { !sort_desc } else { false };
-                            self.sort_files_col = 2;
-                        }
-                        if ui.selectable_label(sort_col == 3, "Leitura (B/s)").clicked() {
-                            self.sort_files_desc = if sort_col == 3 { !sort_desc } else { true };
-                            self.sort_files_col = 3;
-                        }
-                        if ui.selectable_label(sort_col == 4, "Gravação (B/s)").clicked() {
-                            self.sort_files_desc = if sort_col == 4 { !sort_desc } else { true };
-                            self.sort_files_col = 4;
-                        }
-                        if ui.selectable_label(sort_col == 5, "Total (B/s)").clicked() {
-                            self.sort_files_desc = if sort_col == 5 { !sort_desc } else { true };
-                            self.sort_files_col = 5;
-                        }
-                        ui.label("Prioridade");
-                        if ui.selectable_label(sort_col == 6, "Tempo de resposta (ms)").clicked() {
-                            self.sort_files_desc = if sort_col == 6 { !sort_desc } else { true };
-                            self.sort_files_col = 6;
-                        }
-                        ui.end_row();
+                ui.set_min_width(table_w);
 
-                        for f in files_view.iter().take(150) {
-                            ui.label(egui::RichText::new(&f.name).strong());
-                            ui.label(f.pid.to_string());
-                            ui.label(egui::RichText::new(&f.file_path).color(theme::TEXT_DIM));
-                            ui.label(fmt_thousands(f.read_bps));
-                            ui.label(fmt_thousands(f.write_bps));
-                            ui.label(egui::RichText::new(fmt_thousands(f.total_bps)).strong());
-                            ui.label(&f.priority);
-                            ui.label(f.response_time_ms.to_string());
-                            ui.end_row();
+                let mut new_sort = None;
+                render_table_header(
+                    ui,
+                    &DISK_ACT_COLS,
+                    &xs,
+                    table_w,
+                    self.sort_files_col,
+                    self.sort_files_desc,
+                    |col_idx| new_sort = Some(col_idx),
+                );
+                if let Some(col_idx) = new_sort {
+                    if self.sort_files_col == col_idx {
+                        self.sort_files_desc = !self.sort_files_desc;
+                    } else {
+                        self.sort_files_col = col_idx;
+                        self.sort_files_desc = col_idx != 0 && col_idx != 2;
+                    }
+                }
+
+                let table_h = 200.0f32;
+                let files_len = files_view.len();
+
+                egui::ScrollArea::vertical()
+                    .id_salt("resmon_disk_act_vscroll")
+                    .max_height(table_h)
+                    .auto_shrink([false, false])
+                    .show_rows(ui, 24.0, files_len, |ui, range| {
+                        for idx in range {
+                            let f = &files_view[idx];
+                            let (row_rect, resp) = ui.allocate_exact_size(egui::vec2(table_w, 24.0), Sense::click());
+                            let is_hovered = resp.hovered();
+
+                            let row_bg = if is_hovered {
+                                theme::NAV_HOVER
+                            } else if idx % 2 == 1 {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 4)
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            ui.painter_at(row_rect).rect_filled(row_rect, 0.0, row_bg);
+
+                            // Cell 0: Process Name
+                            let c0 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[0], row_rect.top()), Pos2::new(row_rect.left() + xs[1], row_rect.bottom()));
+                            render_cell_text(ui, c0, &f.name, false, theme::TEXT, true);
+
+                            // Cell 1: PID
+                            let c1 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[1], row_rect.top()), Pos2::new(row_rect.left() + xs[2], row_rect.bottom()));
+                            render_cell_text(ui, c1, &f.pid.to_string(), true, theme::TEXT_DIM, false);
+
+                            // Cell 2: File Path
+                            let c2 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[2], row_rect.top()), Pos2::new(row_rect.left() + xs[3], row_rect.bottom()));
+                            render_cell_text(ui, c2, &f.file_path, false, theme::TEXT_DIM, false);
+
+                            // Cell 3: Read B/s
+                            let c3 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[3], row_rect.top()), Pos2::new(row_rect.left() + xs[4], row_rect.bottom()));
+                            render_cell_text(ui, c3, &fmt_thousands(f.read_bps), true, theme::TEXT, false);
+
+                            // Cell 4: Write B/s
+                            let c4 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[4], row_rect.top()), Pos2::new(row_rect.left() + xs[5], row_rect.bottom()));
+                            render_cell_text(ui, c4, &fmt_thousands(f.write_bps), true, theme::TEXT, false);
+
+                            // Cell 5: Total B/s
+                            let c5 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[5], row_rect.top()), Pos2::new(row_rect.left() + xs[6], row_rect.bottom()));
+                            render_cell_text(ui, c5, &fmt_thousands(f.total_bps), true, theme::TEXT, true);
+
+                            // Cell 6: Priority
+                            let c6 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[6], row_rect.top()), Pos2::new(row_rect.left() + xs[7], row_rect.bottom()));
+                            render_cell_text(ui, c6, &f.priority, false, theme::TEXT_DIM, false);
+
+                            // Cell 7: Response Time
+                            let c7 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[7], row_rect.top()), Pos2::new(row_rect.left() + xs[8], row_rect.bottom()));
+                            render_cell_text(ui, c7, &f.response_time_ms.to_string(), true, theme::TEXT, false);
                         }
                     });
             });
     }
 
     fn ui_storage_table(&self, ui: &mut egui::Ui) {
-        egui::Grid::new("resmon_storage_grid")
-            .striped(true)
-            .min_col_width(90.0)
-            .max_col_width(220.0)
-            .show(ui, |ui| {
-                ui.label(egui::RichText::new("Disco Lógico").strong());
-                ui.label(egui::RichText::new("Espaço Livre (MB)").strong());
-                ui.label(egui::RichText::new("Espaço Total (MB)").strong());
-                ui.label(egui::RichText::new("% de Espaço Livre").strong());
-                ui.end_row();
+        const STORAGE_COLS: [ResmonColDef; 4] = [
+            ResmonColDef { title: "Disco Lógico", base_width: 120.0, min_width: 100.0, right_align: false, is_flex: false, sort_idx: None },
+            ResmonColDef { title: "Espaço Livre (MB)", base_width: 150.0, min_width: 110.0, right_align: true, is_flex: false, sort_idx: None },
+            ResmonColDef { title: "Espaço Total (MB)", base_width: 150.0, min_width: 110.0, right_align: true, is_flex: false, sort_idx: None },
+            ResmonColDef { title: "% de Espaço Livre", base_width: 150.0, min_width: 110.0, right_align: true, is_flex: true, sort_idx: None },
+        ];
 
-                for it in &self.storage_items {
-                    ui.label(egui::RichText::new(&it.logical_disk).strong());
-                    ui.label(fmt_thousands(it.free_space_mb));
-                    ui.label(fmt_thousands(it.total_space_mb));
-                    ui.label(format!("{:.1}%", it.free_pct));
-                    ui.end_row();
+        let avail_w = ui.available_width();
+        let (_widths, xs, table_w) = compute_col_widths(&STORAGE_COLS, avail_w);
+
+        egui::ScrollArea::horizontal()
+            .id_salt("resmon_storage_hscroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_min_width(table_w);
+
+                render_table_header(
+                    ui,
+                    &STORAGE_COLS,
+                    &xs,
+                    table_w,
+                    usize::MAX,
+                    false,
+                    |_| {},
+                );
+
+                for (idx, it) in self.storage_items.iter().enumerate() {
+                    let (row_rect, resp) = ui.allocate_exact_size(egui::vec2(table_w, 24.0), Sense::hover());
+                    let is_hovered = resp.hovered();
+
+                    let row_bg = if is_hovered {
+                        theme::NAV_HOVER
+                    } else if idx % 2 == 1 {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 4)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    ui.painter_at(row_rect).rect_filled(row_rect, 0.0, row_bg);
+
+                    let c0 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[0], row_rect.top()), Pos2::new(row_rect.left() + xs[1], row_rect.bottom()));
+                    render_cell_text(ui, c0, &it.logical_disk, false, theme::TEXT, true);
+
+                    let c1 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[1], row_rect.top()), Pos2::new(row_rect.left() + xs[2], row_rect.bottom()));
+                    render_cell_text(ui, c1, &fmt_thousands(it.free_space_mb), true, theme::TEXT, false);
+
+                    let c2 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[2], row_rect.top()), Pos2::new(row_rect.left() + xs[3], row_rect.bottom()));
+                    render_cell_text(ui, c2, &fmt_thousands(it.total_space_mb), true, theme::TEXT, false);
+
+                    let c3 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[3], row_rect.top()), Pos2::new(row_rect.left() + xs[4], row_rect.bottom()));
+                    render_cell_text(ui, c3, &format!("{:.1}%", it.free_pct), true, theme::TEXT, true);
                 }
             });
     }
