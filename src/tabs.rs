@@ -494,6 +494,7 @@ impl HistoryState {
 pub enum StartupKind {
     Registry {
         hive: isize, // 0 = HKCU, 1 = HKLM
+        subkey: &'static str,
         approved: &'static str,
         value_name: String,
     },
@@ -776,6 +777,7 @@ pub fn load_startup() -> Vec<StartupItem> {
                     scope: scope_lbl,
                     kind: StartupKind::Registry {
                         hive: h,
+                        subkey: subkey_path,
                         approved: approved_path,
                         value_name: val_name,
                     },
@@ -884,6 +886,7 @@ fn set_startup_enabled(item: &StartupItem, enable: bool) -> Result<(), String> {
             hive: h,
             approved,
             value_name,
+            ..
         } => {
             if value_name.trim().is_empty() {
                 return Err("Nome do item de inicialização inválido.".into());
@@ -934,6 +937,45 @@ fn set_startup_enabled(item: &StartupItem, enable: bool) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             let user_enabled: u32 = if enable { 1 } else { 0 };
             let _ = key.set_value("UserEnabledStartupOnce", &user_enabled);
+            Ok(())
+        }
+    }
+}
+
+fn delete_startup_item(item: &StartupItem) -> Result<(), String> {
+    match &item.kind {
+        StartupKind::Registry {
+            hive: h,
+            subkey,
+            approved,
+            value_name,
+        } => {
+            let k = hive(*h)
+                .open_subkey_with_flags(subkey, winreg::enums::KEY_SET_VALUE)
+                .map_err(|e| e.to_string())?;
+            let _ = k.delete_value(value_name);
+            if let Ok(appr_key) = hive(*h).open_subkey_with_flags(approved, winreg::enums::KEY_SET_VALUE) {
+                let _ = appr_key.delete_value(value_name);
+            }
+            Ok(())
+        }
+        StartupKind::Folder { .. } => {
+            if !item.command.is_empty() && std::path::Path::new(&item.command).exists() {
+                std::fs::remove_file(&item.command)
+                    .map_err(|e| format!("Falha ao remover arquivo de inicialização: {e}"))?;
+            }
+            Ok(())
+        }
+        StartupKind::UwpTask {
+            pkg_family,
+            task_id,
+        } => {
+            let subkey_path = format!(r"{UWP_SYS_APPDATA}\{pkg_family}\{task_id}");
+            let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+            if let Ok(key) = hkcu.open_subkey_with_flags(&subkey_path, winreg::enums::KEY_SET_VALUE | winreg::enums::KEY_READ) {
+                let _ = key.set_value("State", &1u32);
+                let _ = key.set_value("UserEnabledStartupOnce", &0u32);
+            }
             Ok(())
         }
     }
@@ -1000,6 +1042,14 @@ impl StartupState {
             .clone()
             .and_then(|id| self.items.iter().find(|i| i.id == id).cloned());
         let mut toggle_action: Option<StartupItem> = None;
+        let mut delete_action: Option<StartupItem> = None;
+
+        // Shortcut Delete or Ctrl+D to delete selected startup application
+        if let Some(s) = &sel {
+            if ui.input(|i| i.key_pressed(egui::Key::Delete) || (i.modifiers.command && i.key_pressed(egui::Key::D))) {
+                delete_action = Some(s.clone());
+            }
+        }
 
         page_header(ui, "Aplicativos de inicialização", |ui| {
             let (icon, label, kind) = match &sel {
@@ -1010,6 +1060,18 @@ impl StartupState {
                 toggle_action = sel.clone();
             }
             if let Some(s) = &sel {
+                if theme::fluent_button_ex(
+                    ui,
+                    "\u{E74D}",
+                    Some(Color32::from_rgb(0xff, 0x7b, 0x82)),
+                    "Excluir [Del]",
+                    true,
+                    BtnKind::Danger,
+                )
+                .clicked()
+                {
+                    delete_action = Some(s.clone());
+                }
                 let exe_p = if !s.icon_path.is_empty() {
                     s.icon_path.clone()
                 } else {
@@ -1110,6 +1172,11 @@ impl StartupState {
                         native::open_file_properties(&exe_p);
                         ui.close();
                     }
+                    ui.separator();
+                    if ui.button("\u{E74D}  Excluir da inicialização  (Del / Ctrl+D)").clicked() {
+                        delete_action = Some(it.clone());
+                        ui.close();
+                    }
                 }
             },
         );
@@ -1124,6 +1191,17 @@ impl StartupState {
                     ))
                 }
                 Err(e) => *toast = Some(format!("Falha: {e}")),
+            }
+            self.reload();
+        }
+
+        if let Some(i) = delete_action {
+            match delete_startup_item(&i) {
+                Ok(()) => {
+                    *toast = Some(format!("'{}' removido da inicialização com sucesso.", i.name));
+                    self.table.selected = None;
+                }
+                Err(e) => *toast = Some(format!("Falha ao excluir da inicialização: {e}")),
             }
             self.reload();
         }
@@ -2232,8 +2310,9 @@ pub fn shortcuts_modal_dialog(ctx: &egui::Context, open: &mut bool) {
                         ],
                     ),
                     (
-                        "Logon e Tarefas Agendadas (Autoruns)",
+                        "Inicialização e Tarefas Agendadas",
                         &[
+                            ("Delete / Ctrl + D", "Excluir tarefa agendada ou aplicativo de inicialização selecionado"),
                             ("Ctrl + M", "Alternar filtro 'Ocultar Entradas da Microsoft'"),
                         ],
                     ),

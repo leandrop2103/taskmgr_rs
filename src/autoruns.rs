@@ -564,6 +564,13 @@ fn render_autorun_item_row(
                 ui.ctx().copy_text(item.raw_command.clone());
                 ui.close();
             }
+            if delete_target.is_some() {
+                ui.separator();
+                if ui.button("\u{E74D}  Excluir tarefa agendada  (Del / Ctrl+D)").clicked() {
+                    *delete_target = Some(item.id.clone());
+                    ui.close();
+                }
+            }
         } else {
             let en_label = if item.enabled { "Desativar" } else { "Ativar" };
             if ui.button(en_label).clicked() {
@@ -596,7 +603,7 @@ fn render_autorun_item_row(
             }
             if delete_target.is_some() {
                 ui.separator();
-                if ui.button("Excluir entrada").clicked() {
+                if ui.button("\u{E74D}  Excluir entrada  (Del / Ctrl+D)").clicked() {
                     *delete_target = Some(item.id.clone());
                     ui.close();
                 }
@@ -868,6 +875,13 @@ impl LogonState {
             });
         }
 
+        // Shortcut Delete or Ctrl+D to delete selected logon entry
+        if let Some(it) = self.selected_item() {
+            if ui.input(|i| i.key_pressed(egui::Key::Delete) || (i.modifiers.command && i.key_pressed(egui::Key::D))) {
+                delete_target = Some(it.id.clone());
+            }
+        }
+
         // Top Toolbar
         ui.horizontal(|ui| {
             ui.add_space(4.0);
@@ -930,6 +944,18 @@ impl LogonState {
 
             if has_sel {
                 let it = sel_item.unwrap();
+                if theme::fluent_button_ex(
+                    ui,
+                    "\u{E74D}",
+                    Some(Color32::from_rgb(0xff, 0x7b, 0x82)),
+                    "Excluir [Del]",
+                    true,
+                    theme::BtnKind::Danger,
+                )
+                .clicked()
+                {
+                    delete_target = Some(it.id.clone());
+                }
                 let is_reg = matches!(
                     it.location_type,
                     EntryLocationType::RegistryHkcu | EntryLocationType::RegistryHklm
@@ -1218,6 +1244,27 @@ impl ScheduledTasksState {
         }
     }
 
+    pub fn delete_task(&mut self, item_id: &str) -> Result<(), String> {
+        let Some(it) = self.tasks.iter().find(|t| t.id == item_id) else {
+            return Err("Tarefa não encontrada".into());
+        };
+        let out = std::process::Command::new("schtasks.exe")
+            .args(["/Delete", "/TN", &it.entry_name, "/F"])
+            .output()
+            .map_err(|e| format!("Falha ao executar schtasks /Delete: {e}"))?;
+
+        if out.status.success() {
+            self.tasks.retain(|t| t.id != item_id);
+            if self.selected_id.as_deref() == Some(item_id) {
+                self.selected_id = None;
+            }
+            Ok(())
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr);
+            Err(format!("Acesso negado ou erro ao excluir tarefa: {err}"))
+        }
+    }
+
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -1261,6 +1308,7 @@ impl ScheduledTasksState {
         let mut toggle_target: Option<String> = None;
         let mut run_task_target: Option<String> = None;
         let mut open_loc_target: Option<String> = None;
+        let mut delete_target: Option<String> = None;
 
         // Shortcut Ctrl+M toggles hide Microsoft entries
         if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::M)) {
@@ -1270,6 +1318,13 @@ impl ScheduledTasksState {
             } else {
                 "Ocultar Microsoft: Desativado".into()
             });
+        }
+
+        // Shortcut Delete or Ctrl+D to delete selected scheduled task
+        if let Some(it) = self.selected_item() {
+            if ui.input(|i| i.key_pressed(egui::Key::Delete) || (i.modifiers.command && i.key_pressed(egui::Key::D))) {
+                delete_target = Some(it.id.clone());
+            }
         }
 
         // Top Toolbar
@@ -1307,6 +1362,22 @@ impl ScheduledTasksState {
             if has_sel && theme::fluent_button(ui, "\u{E768}", "Executar Agora", true).clicked() {
                 let it = sel_task.unwrap();
                 run_task_target = Some(it.id.clone());
+            }
+
+            if has_sel {
+                let it = sel_task.unwrap();
+                if theme::fluent_button_ex(
+                    ui,
+                    "\u{E74D}",
+                    Some(Color32::from_rgb(0xff, 0x7b, 0x82)),
+                    "Excluir Tarefa [Del]",
+                    true,
+                    theme::BtnKind::Danger,
+                )
+                .clicked()
+                {
+                    delete_target = Some(it.id.clone());
+                }
             }
 
             if theme::fluent_button(
@@ -1450,7 +1521,7 @@ impl ScheduledTasksState {
                                 &mut run_task_target,
                                 &mut open_loc_target,
                                 &mut None,
-                                &mut None,
+                                &mut delete_target,
                                 true,
                             );
                             if clicked {
@@ -1476,6 +1547,13 @@ impl ScheduledTasksState {
         }
         if let Some(loc) = open_loc_target {
             native::open_location(&loc);
+        }
+        if let Some(id) = delete_target {
+            if let Err(e) = self.delete_task(&id) {
+                *toast = Some(format!("Erro ao excluir tarefa agendada: {e}"));
+            } else {
+                *toast = Some("Tarefa agendada excluída com sucesso".into());
+            }
         }
 
         // Bottom Detail Panel
