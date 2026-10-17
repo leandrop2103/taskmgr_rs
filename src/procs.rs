@@ -312,6 +312,7 @@ pub struct ProcState {
     pub procexp_colors: bool,
     pub jump_to_pid: Option<u32>,
     pub open_props_pid: Option<u32>,
+    pub open_dll_props: Option<native::ProcessModule>,
     service_pids: HashSet<u32>,
     last_svc_refresh: Option<std::time::Instant>,
     visible_pids: HashSet<u32>,
@@ -381,6 +382,7 @@ impl Default for ProcState {
             procexp_colors: true,
             jump_to_pid: None,
             open_props_pid: None,
+            open_dll_props: None,
             service_pids: HashSet::new(),
             last_svc_refresh: None,
             visible_pids: HashSet::new(),
@@ -2409,11 +2411,11 @@ impl ProcState {
                                 ui.painter().with_clip_rect(clip4).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, &m.path, font.clone(), theme::TEXT_DIM);
 
                                 if row_resp.double_clicked() && !m.path.is_empty() {
-                                    native::open_file_properties(&m.path);
+                                    self.open_dll_props = Some(m.clone());
                                 }
                                 row_resp.context_menu(|ui| {
                                     if !m.path.is_empty() && ui.button("\u{E946}  Propriedades").clicked() {
-                                        native::open_file_properties(&m.path);
+                                        self.open_dll_props = Some(m.clone());
                                         ui.close();
                                     }
                                     if !m.path.is_empty() && ui.button("\u{E8DA}  Abrir local do arquivo").clicked() {
@@ -2633,7 +2635,17 @@ impl ProcState {
                                     actions.push(Action::Select(Sel::Pid(r.pid)));
                                 }
                                 if path_resp.double_clicked() && !r.path.is_empty() && std::path::Path::new(&r.path).exists() {
-                                    native::open_file_properties(&r.path);
+                                    if r.item_type == "Módulo (DLL)" {
+                                        let name = std::path::Path::new(&r.path).file_name().and_then(|n| n.to_str()).unwrap_or(&r.name).to_string();
+                                        self.open_dll_props = Some(native::ProcessModule {
+                                            name,
+                                            path: r.path.clone(),
+                                            base_addr: 0,
+                                            size_bytes: std::fs::metadata(&r.path).map(|md| md.len() as u32).unwrap_or(0),
+                                        });
+                                    } else {
+                                        native::open_file_properties(&r.path);
+                                    }
                                 }
                                 path_resp.context_menu(|ui| {
                                     if let Some(hval) = r.handle_val {
@@ -2649,7 +2661,17 @@ impl ProcState {
                                     ui.separator();
                                     if !r.path.is_empty() && std::path::Path::new(&r.path).exists() {
                                         if ui.button("\u{E946}  Propriedades").clicked() {
-                                            native::open_file_properties(&r.path);
+                                            if r.item_type == "Módulo (DLL)" {
+                                                let name = std::path::Path::new(&r.path).file_name().and_then(|n| n.to_str()).unwrap_or(&r.name).to_string();
+                                                self.open_dll_props = Some(native::ProcessModule {
+                                                    name,
+                                                    path: r.path.clone(),
+                                                    base_addr: 0,
+                                                    size_bytes: std::fs::metadata(&r.path).map(|md| md.len() as u32).unwrap_or(0),
+                                                });
+                                            } else {
+                                                native::open_file_properties(&r.path);
+                                            }
                                             ui.close();
                                         }
                                         if ui.button("\u{E8DA}  Abrir local do arquivo").clicked() {

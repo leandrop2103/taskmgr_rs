@@ -2163,3 +2163,645 @@ fn bring_pid_to_front(pid: u32) -> bool {
         }
     }
 }
+
+// ============================================================================
+// DllPropsWindow - Process Explorer style Module Properties window
+// ============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DllPropTab {
+    Image,
+    VirusTotal,
+    Strings,
+    Sections,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PeSectionInfo {
+    pub name: String,
+    pub virtual_addr: u32,
+    pub virtual_size: u32,
+    pub raw_size: u32,
+    pub characteristics: u32,
+    pub permissions_str: String,
+}
+
+pub struct DllPropsWindow {
+    pub open: bool,
+    pub name: String,
+    pub path: String,
+    pub base_addr: usize,
+    pub size_bytes: usize,
+    pub tab: DllPropTab,
+    pub icon_tex: Option<egui::TextureHandle>,
+
+    // Image / VersionInfo
+    pub file_desc: String,
+    pub company_name: String,
+    pub file_version: String,
+    pub product_version: String,
+    pub build_time: String,
+    pub is_64bit: bool,
+    pub is_signed: bool,
+    pub verified_label: String,
+    pub aslr_status: String,
+    pub dep_status: String,
+    pub cfg_status: String,
+    pub sha256_hash: String,
+    pub vt_status: String,
+
+    // Strings
+    pub strings_list: Vec<String>,
+    pub strings_filter: String,
+    pub strings_loaded: bool,
+
+    // PE Sections
+    pub sections: Vec<PeSectionInfo>,
+}
+
+impl DllPropsWindow {
+    pub fn open_for(module: &crate::native::ProcessModule, ctx: &egui::Context) -> Self {
+        let (desc, company, ver) = query_pe_version_info(&module.path, &module.name);
+        let (build_time, is_64) = query_pe_header_info(&module.path);
+        let (aslr, dep, cfg) = parse_pe_dll_mitigations(&module.path);
+        let is_signed = crate::native::verify_file_signature(&module.path);
+        let verified_label = if is_signed {
+            if !company.is_empty() {
+                format!("(Verificado) {company}")
+            } else {
+                "(Verificado)".to_string()
+            }
+        } else if !company.is_empty() {
+            format!("{company} (Não verificado)")
+        } else {
+            "Não verificado".to_string()
+        };
+
+        let sha256_hash = crate::virustotal::sha256_file(&module.path).unwrap_or_else(|| "n/d".to_string());
+        let sections = parse_pe_sections(&module.path);
+
+        let icon_tex = if !module.path.is_empty() {
+            crate::native::extract_icon_rgba(&module.path).map(|(w, h, rgba)| {
+                let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                ctx.load_texture(
+                    format!("dll_ico_{}", module.name),
+                    img,
+                    egui::TextureOptions::LINEAR,
+                )
+            })
+        } else {
+            None
+        };
+
+        Self {
+            open: true,
+            name: module.name.clone(),
+            path: module.path.clone(),
+            base_addr: module.base_addr,
+            size_bytes: module.size_bytes as usize,
+            tab: DllPropTab::Image,
+            icon_tex,
+            file_desc: desc,
+            company_name: company,
+            file_version: ver.clone(),
+            product_version: ver,
+            build_time,
+            is_64bit: is_64,
+            is_signed,
+            verified_label,
+            aslr_status: aslr,
+            dep_status: dep,
+            cfg_status: cfg,
+            sha256_hash,
+            vt_status: "Não consultado".to_string(),
+            strings_list: Vec::new(),
+            strings_filter: String::new(),
+            strings_loaded: false,
+            sections,
+        }
+    }
+
+    pub fn ui(
+        &mut self,
+        ctx: &egui::Context,
+        vt: &mut crate::virustotal::VtScanner,
+        toast: &mut Option<String>,
+    ) {
+        if !self.open {
+            return;
+        }
+
+        if vt.is_active() && !self.path.is_empty() {
+            vt.enqueue_path(&self.path);
+            if let Some(res) = vt.get_result(&self.path) {
+                self.vt_status = res.display_text();
+            }
+        } else if !vt.is_active() {
+            self.vt_status = "Desabilitado (ative em Configurações)".to_string();
+        }
+
+        let mut open_flag = self.open;
+        let mut close_clicked = false;
+        let title = if self.base_addr > 0 {
+            format!("{}:0x{:08X} Propriedades do Módulo", self.name, self.base_addr)
+        } else {
+            format!("{} Propriedades do Módulo", self.name)
+        };
+
+        egui::Window::new(title)
+            .open(&mut open_flag)
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size([590.0, 620.0])
+            .show(ctx, |ui| {
+                ui.set_min_size(egui::vec2(574.0, 590.0));
+                ui.set_max_size(egui::vec2(574.0, 590.0));
+
+                let tabs = [
+                    (DllPropTab::Image, "Imagem"),
+                    (DllPropTab::VirusTotal, "VirusTotal"),
+                    (DllPropTab::Strings, "Strings"),
+                    (DllPropTab::Sections, "Seções PE"),
+                ];
+
+                ui.horizontal(|ui| {
+                    for (t, label) in tabs {
+                        let is_sel = self.tab == t;
+                        let resp = ui.selectable_label(is_sel, label);
+                        if resp.clicked() {
+                            self.tab = t;
+                        }
+                    }
+                });
+                ui.separator();
+
+                egui::ScrollArea::vertical()
+                    .id_salt("dll_props_body_scroll")
+                    .max_height(500.0)
+                    .show(ui, |ui| match self.tab {
+                        DllPropTab::Image => self.ui_image_tab(ui, toast),
+                        DllPropTab::VirusTotal => self.ui_virustotal_tab(ui, vt),
+                        DllPropTab::Strings => self.ui_strings_tab(ui),
+                        DllPropTab::Sections => self.ui_sections_tab(ui),
+                    });
+
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if procexp_action_btn(ui, "Fechar", 80.0).clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+
+        if !open_flag || close_clicked {
+            self.open = false;
+        }
+    }
+
+    fn ui_image_tab(&mut self, ui: &mut egui::Ui, toast: &mut Option<String>) {
+        group_box(ui, &self.name, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(tex) = &self.icon_tex {
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), Sense::hover());
+                    ui.painter().image(
+                        tex.id(),
+                        r,
+                        Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    ui.add_space(32.0);
+                }
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new(&self.file_desc).size(13.0).strong());
+                    ui.label(egui::RichText::new(&self.verified_label).size(12.5));
+                });
+            });
+
+            ui.add_space(4.0);
+            kv_row(ui, "Versão:", &self.file_version, 100.0);
+            if !self.product_version.is_empty() && self.product_version != self.file_version {
+                kv_row(ui, "Versão Produto:", &self.product_version, 100.0);
+            }
+            kv_row(ui, "Empresa:", &self.company_name, 100.0);
+            kv_row(ui, "Compilação:", &self.build_time, 100.0);
+
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Caminho no disco:").size(12.0));
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 82.0).max(120.0);
+                let mut p = self.path.clone();
+                ui.add_sized([w, 22.0], egui::TextEdit::singleline(&mut p));
+                if procexp_action_btn(ui, "Explorar", 72.0).clicked() && !self.path.is_empty() {
+                    crate::native::open_location(&self.path);
+                }
+            });
+
+            if self.base_addr > 0 {
+                ui.label(egui::RichText::new("Endereço Base na memória:").size(12.0));
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 82.0).max(120.0);
+                    let mut b = format!("0x{:016X}", self.base_addr);
+                    ui.add_sized([w, 22.0], egui::TextEdit::singleline(&mut b));
+                    if procexp_action_btn(ui, "Copiar", 72.0).clicked() {
+                        ui.ctx().copy_text(b);
+                        *toast = Some("Endereço base copiado!".into());
+                    }
+                });
+            }
+
+            ui.label(egui::RichText::new("Tamanho mapeado:").size(12.0));
+            let sz_str = if self.size_bytes >= 1024 * 1024 {
+                format!(
+                    "{} bytes ({:.2} MB)",
+                    fmt_thousands(self.size_bytes as u64),
+                    self.size_bytes as f64 / 1_048_576.0
+                )
+            } else {
+                format!(
+                    "{} bytes ({:.0} KB)",
+                    fmt_thousands(self.size_bytes as u64),
+                    self.size_bytes as f64 / 1024.0
+                )
+            };
+            ui.label(egui::RichText::new(sz_str).size(12.0));
+        });
+
+        ui.add_space(6.0);
+
+        group_box(ui, "Segurança e Integridade do Módulo", |ui| {
+            kv_row(
+                ui,
+                "Arquitetura:",
+                if self.is_64bit { "64 bits (x64)" } else { "32 bits (x86)" },
+                120.0,
+            );
+            kv_row(ui, "DEP:", &self.dep_status, 120.0);
+            kv_row(ui, "ASLR:", &self.aslr_status, 120.0);
+            kv_row(ui, "Control Flow Guard:", &self.cfg_status, 120.0);
+            kv_row(
+                ui,
+                "Assinatura Digital:",
+                if self.is_signed {
+                    "Válida (Authenticode)"
+                } else {
+                    "Não assinada / Auto-assinada"
+                },
+                120.0,
+            );
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Hash SHA-256:").size(12.0));
+                let w = (ui.available_width() - 82.0).max(120.0);
+                let mut h = self.sha256_hash.clone();
+                ui.add_sized([w, 20.0], egui::TextEdit::singleline(&mut h));
+                if procexp_action_btn(ui, "Copiar", 72.0).clicked() && !self.sha256_hash.is_empty() {
+                    ui.ctx().copy_text(self.sha256_hash.clone());
+                    *toast = Some("Hash SHA-256 copiado!".into());
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if procexp_action_btn(ui, "Verificar Assinatura", 140.0).clicked() && !self.path.is_empty() {
+                self.is_signed = crate::native::verify_file_signature(&self.path);
+                self.verified_label = if self.is_signed {
+                    if !self.company_name.is_empty() {
+                        format!("(Verificado) {}", self.company_name)
+                    } else {
+                        "(Verificado)".to_string()
+                    }
+                } else {
+                    "Não verificado".to_string()
+                };
+                *toast = Some(
+                    if self.is_signed {
+                        "Assinatura digital válida!"
+                    } else {
+                        "Arquivo não possui assinatura digital válida."
+                    }
+                    .into(),
+                );
+            }
+            if procexp_action_btn(ui, "Pesquisar Online", 130.0).clicked() {
+                let url = format!("https://www.google.com/search?q={}", self.name);
+                let _ = std::process::Command::new("cmd")
+                    .args(["/c", "start", "", &url])
+                    .spawn();
+            }
+        });
+    }
+
+    fn ui_virustotal_tab(&self, ui: &mut egui::Ui, vt: &crate::virustotal::VtScanner) {
+        group_box(ui, "VirusTotal Scan", |ui| {
+            kv_row(ui, "Arquivo:", &self.name, 120.0);
+            kv_row(ui, "Hash SHA-256:", &self.sha256_hash, 120.0);
+            ui.add_space(6.0);
+
+            let (vt_color, vt_icon) = if self.vt_status.starts_with("0/") || self.vt_status.contains("limpo") {
+                (Color32::from_rgb(0x58, 0xd6, 0x8d), "🛡")
+            } else if self.vt_status.contains("detectado") || self.vt_status.contains("malicioso") {
+                (Color32::from_rgb(0xff, 0x6b, 0x6b), "⚠")
+            } else {
+                (theme::TEXT_DIM, "🔍")
+            };
+
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Status VT:").strong().size(12.5));
+                ui.label(
+                    egui::RichText::new(format!("{vt_icon}  {}", self.vt_status))
+                        .color(vt_color)
+                        .strong()
+                        .size(12.5),
+                );
+            });
+
+            if !self.sha256_hash.is_empty() && self.sha256_hash != "n/d" {
+                ui.add_space(8.0);
+                if procexp_action_btn(ui, "Ver Análise Completa no VirusTotal", 240.0).clicked() {
+                    let url = format!("https://www.virustotal.com/gui/file/{}", self.sha256_hash);
+                    let _ = std::process::Command::new("cmd")
+                        .args(["/c", "start", "", &url])
+                        .spawn();
+                }
+            }
+        });
+
+        if !vt.is_active() {
+            ui.add_space(12.0);
+            ui.label(
+                egui::RichText::new(
+                    "Dica: Para habilitar a consulta automática no VirusTotal, adicione sua chave de API gratuita na aba Configurações.",
+                )
+                .color(theme::TEXT_DIM)
+                .size(11.5),
+            );
+        }
+    }
+
+    fn ui_strings_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Filtro:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.strings_filter)
+                    .hint_text("Filtrar strings...")
+                    .desired_width(200.0),
+            );
+            ui.add_space(4.0);
+            if procexp_action_btn(ui, "Atualizar", 72.0).clicked() {
+                self.strings_loaded = false;
+            }
+            ui.label(
+                egui::RichText::new(format!("({} strings)", self.strings_list.len()))
+                    .size(11.5)
+                    .color(theme::TEXT_DIM),
+            );
+        });
+        ui.separator();
+
+        if !self.strings_loaded {
+            self.strings_list = extract_image_strings(&self.path);
+            self.strings_loaded = true;
+        }
+
+        if self.strings_list.is_empty() {
+            ui.add_space(30.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    egui::RichText::new("Nenhuma string encontrada ou arquivo indisponível.")
+                        .color(theme::TEXT_DIM),
+                );
+            });
+            return;
+        }
+
+        let q = self.strings_filter.trim().to_lowercase();
+        let font = FontId::monospace(11.0);
+
+        egui::ScrollArea::vertical()
+            .id_salt("dll_strings_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let filtered: Vec<&String> = self
+                    .strings_list
+                    .iter()
+                    .filter(|s| q.is_empty() || s.to_lowercase().contains(&q))
+                    .collect();
+
+                ui.label(
+                    egui::RichText::new(format!("Exibindo {} strings filtradas", filtered.len()))
+                        .size(11.0)
+                        .color(theme::TEXT_DIM),
+                );
+                ui.add_space(4.0);
+
+                for s in filtered.iter().take(2000) {
+                    let row_resp =
+                        ui.selectable_label(false, egui::RichText::new(*s).font(font.clone()));
+                    if row_resp.clicked() {
+                        ui.ctx().copy_text(s.to_string());
+                    }
+                }
+            });
+    }
+
+    fn ui_sections_tab(&self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("Seções PE Encontradas: {}", self.sections.len()))
+                    .strong()
+                    .size(12.5),
+            );
+        });
+        ui.separator();
+
+        if self.sections.is_empty() {
+            ui.add_space(30.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    egui::RichText::new("Nenhuma seção PE legível no cabeçalho deste arquivo.")
+                        .color(theme::TEXT_DIM),
+                );
+            });
+            return;
+        }
+
+        let font = FontId::monospace(11.5);
+        egui::ScrollArea::vertical()
+            .id_salt("dll_sections_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("dll_sections_grid")
+                    .striped(true)
+                    .min_col_width(70.0)
+                    .max_col_width(240.0)
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new("Seção").strong());
+                        ui.label(egui::RichText::new("Endereço RVA").strong());
+                        ui.label(egui::RichText::new("Tamanho Virtual").strong());
+                        ui.label(egui::RichText::new("Tamanho no Disco").strong());
+                        ui.label(egui::RichText::new("Características").strong());
+                        ui.end_row();
+
+                        for sec in &self.sections {
+                            let sec_col = match sec.name.as_str() {
+                                ".text" => Color32::from_rgb(0x40, 0xaa, 0xff),
+                                ".rdata" => Color32::from_rgb(0x50, 0xc8, 0x78),
+                                ".data" => Color32::from_rgb(0xff, 0xa5, 0x00),
+                                ".reloc" => Color32::from_rgb(0xbb, 0x66, 0xff),
+                                _ => theme::TEXT,
+                            };
+                            ui.label(
+                                egui::RichText::new(&sec.name)
+                                    .color(sec_col)
+                                    .font(font.clone()),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("0x{:08X}", sec.virtual_addr))
+                                    .font(font.clone()),
+                            );
+                            ui.label(egui::RichText::new(fmt_kb(sec.virtual_size)).font(font.clone()));
+                            ui.label(egui::RichText::new(fmt_kb(sec.raw_size)).font(font.clone()));
+                            ui.label(
+                                egui::RichText::new(&sec.permissions_str).font(font.clone()),
+                            )
+                            .on_hover_text(format!("Características PE: 0x{:08X}", sec.characteristics));
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+}
+
+fn fmt_kb(bytes: u32) -> String {
+    let kb = bytes as f32 / 1024.0;
+    if kb >= 1024.0 {
+        format!("{:.1} MB", kb / 1024.0)
+    } else {
+        format!("{:.0} KB", kb)
+    }
+}
+
+pub fn parse_pe_sections(path: &str) -> Vec<PeSectionInfo> {
+    use std::io::Read;
+    let mut sections = Vec::new();
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return sections;
+    };
+    let mut buf = vec![0u8; 4096];
+    let Ok(n) = f.read(&mut buf) else {
+        return sections;
+    };
+    if n < 64 || &buf[0..2] != b"MZ" {
+        return sections;
+    }
+    let e_lfanew = u32::from_le_bytes([buf[60], buf[61], buf[62], buf[63]]) as usize;
+    if e_lfanew + 24 > n || &buf[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
+        return sections;
+    }
+    let num_sections = u16::from_le_bytes([buf[e_lfanew + 6], buf[e_lfanew + 7]]) as usize;
+    let size_of_opt_hdr = u16::from_le_bytes([buf[e_lfanew + 20], buf[e_lfanew + 21]]) as usize;
+    let mut sec_offset = e_lfanew + 24 + size_of_opt_hdr;
+
+    for _ in 0..num_sections {
+        if sec_offset + 40 > n {
+            break;
+        }
+        let raw_name = &buf[sec_offset..sec_offset + 8];
+        let end = raw_name.iter().position(|&b| b == 0).unwrap_or(8);
+        let name = String::from_utf8_lossy(&raw_name[..end]).trim().to_string();
+
+        let virt_size = u32::from_le_bytes([
+            buf[sec_offset + 8],
+            buf[sec_offset + 9],
+            buf[sec_offset + 10],
+            buf[sec_offset + 11],
+        ]);
+        let virt_addr = u32::from_le_bytes([
+            buf[sec_offset + 12],
+            buf[sec_offset + 13],
+            buf[sec_offset + 14],
+            buf[sec_offset + 15],
+        ]);
+        let raw_size = u32::from_le_bytes([
+            buf[sec_offset + 16],
+            buf[sec_offset + 17],
+            buf[sec_offset + 18],
+            buf[sec_offset + 19],
+        ]);
+        let chars = u32::from_le_bytes([
+            buf[sec_offset + 36],
+            buf[sec_offset + 37],
+            buf[sec_offset + 38],
+            buf[sec_offset + 39],
+        ]);
+
+        let mut perms = Vec::new();
+        if (chars & 0x20000000) != 0 { perms.push("Executável"); }
+        if (chars & 0x40000000) != 0 { perms.push("Leitura"); }
+        if (chars & 0x80000000) != 0 { perms.push("Gravação"); }
+        if (chars & 0x00000020) != 0 { perms.push("Código"); }
+        if (chars & 0x00000040) != 0 { perms.push("Dados"); }
+        let perms_str = if perms.is_empty() { "-".to_string() } else { perms.join(" | ") };
+
+        sections.push(PeSectionInfo {
+            name,
+            virtual_addr: virt_addr,
+            virtual_size: virt_size,
+            raw_size,
+            characteristics: chars,
+            permissions_str: perms_str,
+        });
+
+        sec_offset += 40;
+    }
+
+    sections
+}
+
+fn parse_pe_dll_mitigations(path: &str) -> (String, String, String) {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return ("n/a".into(), "n/a".into(), "n/a".into());
+    };
+    let mut buf = vec![0u8; 1024];
+    let Ok(n) = f.read(&mut buf) else {
+        return ("n/a".into(), "n/a".into(), "n/a".into());
+    };
+    if n < 64 || &buf[0..2] != b"MZ" {
+        return ("n/a".into(), "n/a".into(), "n/a".into());
+    }
+    let e_lfanew = u32::from_le_bytes([buf[60], buf[61], buf[62], buf[63]]) as usize;
+    if e_lfanew + 24 > n || &buf[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
+        return ("n/a".into(), "n/a".into(), "n/a".into());
+    }
+    let opt_hdr_offset = e_lfanew + 24;
+    let dll_chars_offset = opt_hdr_offset + 70;
+    if dll_chars_offset + 2 <= n {
+        let chars = u16::from_le_bytes([buf[dll_chars_offset], buf[dll_chars_offset + 1]]);
+        let aslr = if (chars & 0x0040) != 0 {
+            if (chars & 0x0020) != 0 {
+                "Habilitado (High Entropy 64-bit)".to_string()
+            } else {
+                "Habilitado (Dinâmico)".to_string()
+            }
+        } else {
+            "Desabilitado".to_string()
+        };
+        let dep = if (chars & 0x0100) != 0 {
+            "Habilitado (NX Compatível)".to_string()
+        } else {
+            "Desabilitado".to_string()
+        };
+        let cfg = if (chars & 0x4000) != 0 {
+            "Habilitado (CFG)".to_string()
+        } else {
+            "Desabilitado".to_string()
+        };
+        (aslr, dep, cfg)
+    } else {
+        ("Habilitado".into(), "Habilitado".into(), "Desabilitado".into())
+    }
+}

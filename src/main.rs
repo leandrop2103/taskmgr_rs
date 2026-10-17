@@ -77,6 +77,7 @@ pub struct App {
     new_task: Option<String>,
     new_task_admin: bool,
     props_win: Option<procexp_props::ProcPropsWindow>,
+    dll_props_win: Option<procexp_props::DllPropsWindow>,
 }
 
 impl App {
@@ -131,6 +132,7 @@ impl App {
             new_task: None,
             new_task_admin: true,
             props_win: None,
+            dll_props_win: None,
         };
         app.refresh();
         app
@@ -427,6 +429,11 @@ impl eframe::App for App {
                             pid, &self.sys, &ctx,
                         ));
                     }
+                    if let Some(m) = self.procs.open_dll_props.take() {
+                        self.dll_props_win = Some(procexp_props::DllPropsWindow::open_for(
+                            &m, &ctx,
+                        ));
+                    }
                 }
                 Tab::Performance => self.perf.ui(ui, &self.sys, &self.gpu, &mut want_new_task),
                 Tab::History => self.history.ui(ui, &self.search),
@@ -460,6 +467,13 @@ impl eframe::App for App {
             w.ui(&ctx, &self.sys, &self.gpu, &mut self.vt, &mut toast);
             if !w.open {
                 self.props_win = None;
+            }
+        }
+
+        if let Some(w) = &mut self.dll_props_win {
+            w.ui(&ctx, &mut self.vt, &mut toast);
+            if !w.open {
+                self.dll_props_win = None;
             }
         }
 
