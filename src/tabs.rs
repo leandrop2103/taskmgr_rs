@@ -117,7 +117,8 @@ impl Table {
 
         let avail_w = ui.available_width();
         let sum: f32 = cols.iter().map(|c| c.w).sum::<f32>().max(1.0);
-        if self.col_widths.len() != cols.len() {
+        let curr_total: f32 = self.col_widths.iter().sum();
+        if self.col_widths.len() != cols.len() || (curr_total - avail_w).abs() > 25.0 {
             let total = if avail_w > 100.0 { avail_w } else { 800.0 };
             self.col_widths = cols
                 .iter()
@@ -366,16 +367,29 @@ impl Table {
 }
 
 pub fn page_header(ui: &mut egui::Ui, title: &str, right: impl FnOnce(&mut egui::Ui)) {
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.add_space(16.0);
-        ui.label(egui::RichText::new(title).size(18.0).strong());
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_space(16.0);
+    ui.add_space(6.0);
+    let avail_w = ui.available_width();
+    if avail_w < 820.0 {
+        ui.horizontal(|ui| {
+            ui.add_space(14.0);
+            ui.label(egui::RichText::new(title).size(18.0).strong());
+        });
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(14.0);
             right(ui);
         });
-    });
-    ui.add_space(8.0);
+    } else {
+        ui.horizontal(|ui| {
+            ui.add_space(16.0);
+            ui.label(egui::RichText::new(title).size(18.0).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(16.0);
+                right(ui);
+            });
+        });
+    }
+    ui.add_space(6.0);
 }
 
 fn fmt_mem(b: u64) -> String {

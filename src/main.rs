@@ -359,14 +359,16 @@ impl eframe::App for App {
                 });
         }
 
+        let mut toggle_sidebar = false;
         let sidebar_w = if self.sidebar_open { 240.0 } else { 48.0 };
-        egui::Panel::left("nav")
+        let nav_id = if self.sidebar_open { "nav_expanded" } else { "nav_collapsed" };
+        egui::Panel::left(nav_id)
             .exact_size(sidebar_w)
             .resizable(false)
             .frame(egui::Frame::new().fill(theme::TITLE_BG).inner_margin(4.0))
             .show(ui, |ui| {
                 if nav_button(ui, "\u{E700}", "", false, self.sidebar_open).clicked() {
-                    self.sidebar_open = !self.sidebar_open;
+                    toggle_sidebar = true;
                 }
                 ui.add_space(4.0);
                 for (t, icon, label) in Tab::ALL {
@@ -403,6 +405,11 @@ impl eframe::App for App {
                     }
                 });
             });
+
+        if toggle_sidebar {
+            self.sidebar_open = !self.sidebar_open;
+            ui.ctx().request_repaint();
+        }
 
         let mut toast: Option<String> = None;
         let mut want_new_task = false;

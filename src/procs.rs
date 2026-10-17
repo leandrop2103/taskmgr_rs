@@ -696,7 +696,7 @@ impl ProcState {
                 ui,
                 "\u{E7C4}",
                 if mod_active { Some(theme::ACCENT) } else { None },
-                if mod_active { "Ocultar DLLs" } else { "Módulos (DLLs) [Ctrl+D]" },
+                if mod_active { "Ocultar DLLs" } else { "Módulos [Ctrl+D]" },
                 true,
                 if mod_active { BtnKind::Primary } else { BtnKind::Normal },
             )
@@ -716,7 +716,7 @@ impl ProcState {
                 ui,
                 "\u{E8B7}",
                 if hnd_active { Some(theme::ACCENT) } else { None },
-                if hnd_active { "Ocultar Handles" } else { "Handles Abertos [Ctrl+H]" },
+                if hnd_active { "Ocultar Handles" } else { "Handles [Ctrl+H]" },
                 true,
                 if hnd_active { BtnKind::Primary } else { BtnKind::Normal },
             )
@@ -735,7 +735,7 @@ impl ProcState {
                 ui,
                 "\u{E721}",
                 None,
-                "Localizar Handle / DLL [Ctrl+F]",
+                "Localizar [Ctrl+F]",
                 true,
                 BtnKind::Normal,
             )
@@ -834,8 +834,9 @@ impl ProcState {
         // while process info (Nome, Nome do processo, PID) remains on the left side,
         // and VirusTotal sits right before the values.
         if (self.last_avail_w - avail_w).abs() > 1.0 || self.last_ncols != ncols {
-            if avail_w > total_cols_w {
-                self.col_widths[3] += avail_w - total_cols_w;
+            let delta = avail_w - total_cols_w;
+            if delta != 0.0 {
+                self.col_widths[3] = (self.col_widths[3] + delta).max(85.0);
                 self.w_cmd = self.col_widths[3];
             }
             self.last_avail_w = avail_w;
