@@ -187,12 +187,59 @@ impl eframe::App for App {
             ctx.request_repaint_after(next_in);
         }
 
-        // Global keyboard shortcuts: F5 refreshes, Ctrl+N opens New Task
+        // Global keyboard shortcuts: F1 (Help/Shortcuts), F5 (Refresh), Ctrl+N (New Task), Ctrl+1..9 (Tabs)
+        if ui.input(|i| i.key_pressed(egui::Key::F1)) {
+            self.settings.show_shortcuts_dialog = true;
+        }
         if ui.input(|i| i.key_pressed(egui::Key::F5)) {
             self.refresh();
+            match self.tab {
+                Tab::Startup => self.startup.reload(),
+                Tab::Services => self.services.reload(),
+                Tab::Logon => self.logon.reload(),
+                Tab::ScheduledTasks => self.scheduled_tasks.reload(),
+                _ => {}
+            }
+            self.set_toast(Some("Dados atualizados com sucesso (F5)".into()));
         }
-        if ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::N)) {
+        if ui.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::N)) {
             self.new_task = Some(String::new());
+        }
+
+        let tab_num = ui.input(|i| {
+            if !(i.modifiers.ctrl || i.modifiers.command) {
+                return None;
+            }
+            if i.key_pressed(egui::Key::Num1) { Some(Tab::Processes) }
+            else if i.key_pressed(egui::Key::Num2) { Some(Tab::Performance) }
+            else if i.key_pressed(egui::Key::Num3) { Some(Tab::History) }
+            else if i.key_pressed(egui::Key::Num4) { Some(Tab::Startup) }
+            else if i.key_pressed(egui::Key::Num5) { Some(Tab::Users) }
+            else if i.key_pressed(egui::Key::Num6) { Some(Tab::Details) }
+            else if i.key_pressed(egui::Key::Num7) { Some(Tab::Services) }
+            else if i.key_pressed(egui::Key::Num8) { Some(Tab::Logon) }
+            else if i.key_pressed(egui::Key::Num9) { Some(Tab::ScheduledTasks) }
+            else if i.key_pressed(egui::Key::Num0) || i.key_pressed(egui::Key::Comma) { Some(Tab::Settings) }
+            else { None }
+        });
+
+        if let Some(new_tab) = tab_num {
+            self.tab = new_tab;
+            match new_tab {
+                Tab::Startup => self.startup.reload(),
+                Tab::Services => self.services.reload(),
+                Tab::Logon => {
+                    if !self.logon.loaded {
+                        self.logon.reload();
+                    }
+                }
+                Tab::ScheduledTasks => {
+                    if !self.scheduled_tasks.loaded {
+                        self.scheduled_tasks.reload();
+                    }
+                }
+                _ => {}
+            }
         }
 
         if self.settings.always_on_top != self.on_top_applied {
@@ -407,6 +454,10 @@ impl eframe::App for App {
             if !w.open {
                 self.props_win = None;
             }
+        }
+
+        if self.settings.show_shortcuts_dialog {
+            tabs::shortcuts_modal_dialog(&ctx, &mut self.settings.show_shortcuts_dialog);
         }
 
         self.set_toast(toast);

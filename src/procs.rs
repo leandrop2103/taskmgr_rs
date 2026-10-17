@@ -3,7 +3,61 @@ use crate::native;
 use crate::tabs::page_header;
 use crate::theme::{self, BtnKind};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LowerPaneMode {
+    None,
+    Modules,
+    Handles,
+}
+
+pub fn draw_mini_sparkline(
+    painter: &egui::Painter,
+    rect: Rect,
+    history: &std::collections::VecDeque<f32>,
+    color: Color32,
+) {
+    if history.is_empty() {
+        return;
+    }
+    let n = history.len();
+    let step_x = rect.width() / (n.saturating_sub(1).max(1) as f32);
+    let mut points: Vec<Pos2> = Vec::with_capacity(n);
+    let mut max_val = 15.0f32;
+    for &v in history {
+        if v > max_val {
+            max_val = v;
+        }
+    }
+
+    for (idx, &val) in history.iter().enumerate() {
+        let x = rect.left() + (idx as f32) * step_x;
+        let frac = (val / max_val).clamp(0.0, 1.0);
+        let y = rect.bottom() - frac * (rect.height() - 3.0) - 1.5;
+        points.push(Pos2::new(x, y));
+    }
+
+    if points.len() >= 2 {
+        let mut poly = points.clone();
+        poly.push(Pos2::new(rect.right(), rect.bottom()));
+        poly.push(Pos2::new(rect.left(), rect.bottom()));
+        painter.add(egui::Shape::convex_polygon(
+            poly,
+            color.linear_multiply(0.20),
+            Stroke::NONE,
+        ));
+    }
+
+    for pair in points.windows(2) {
+        painter.line_segment([pair[0], pair[1]], Stroke::new(1.2, color));
+    }
+
+    painter.line_segment(
+        [Pos2::new(rect.left(), rect.bottom()), Pos2::new(rect.right(), rect.bottom())],
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 30)),
+    );
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum MetricDisplay {
@@ -273,15 +327,20 @@ pub struct ProcState {
     pub tree_mode: bool,
     pub tree_collapsed: HashSet<u32>,
     pub suspended_pids: HashSet<u32>,
+    pub lower_pane_mode: LowerPaneMode,
     pub show_modules_pane: bool,
     pub modules_pane_h: f32,
     pub table_scroll_x: f32,
     pub selected_proc_modules: Vec<native::ProcessModule>,
     pub last_module_fetch_pid: Option<u32>,
+    pub selected_proc_handles: Vec<native::ProcessHandleItem>,
+    pub last_handle_fetch_pid: Option<u32>,
     pub find_handle_dialog_open: bool,
     pub find_handle_query: String,
-    pub find_handle_results: Vec<native::ModuleSearchResult>,
+    pub find_unified_results: Vec<native::UnifiedSearchResult>,
     pub all_raw_procs: Vec<Proc>,
+    pub proc_cpu_histories: HashMap<u32, VecDeque<f32>>,
+    pub group_cpu_histories: HashMap<String, VecDeque<f32>>,
 }
 
 impl Default for ProcState {
@@ -336,15 +395,20 @@ impl Default for ProcState {
             tree_mode: false,
             tree_collapsed: HashSet::new(),
             suspended_pids: HashSet::new(),
+            lower_pane_mode: LowerPaneMode::None,
             show_modules_pane: false,
             modules_pane_h: 220.0,
             table_scroll_x: 0.0,
             selected_proc_modules: Vec::new(),
             last_module_fetch_pid: None,
+            selected_proc_handles: Vec::new(),
+            last_handle_fetch_pid: None,
             find_handle_dialog_open: false,
             find_handle_query: String::new(),
-            find_handle_results: Vec::new(),
+            find_unified_results: Vec::new(),
             all_raw_procs: Vec::new(),
+            proc_cpu_histories: HashMap::new(),
+            group_cpu_histories: HashMap::new(),
         }
     }
 }
@@ -421,6 +485,34 @@ impl ProcState {
         }
         self.prev_other_io = new_prev_io;
         self.all_raw_procs = raw_procs;
+
+        // Real-time CPU sparkline ring buffers (last 16 samples)
+        for p in &self.all_raw_procs {
+            let hist = self.proc_cpu_histories.entry(p.pid).or_insert_with(|| {
+                let mut d = VecDeque::with_capacity(16);
+                for _ in 0..16 { d.push_back(0.0); }
+                d
+            });
+            if hist.len() >= 16 {
+                hist.pop_front();
+            }
+            hist.push_back(p.cpu);
+        }
+        for g in map.values() {
+            let hist = self.group_cpu_histories.entry(g.exe.clone()).or_insert_with(|| {
+                let mut d = VecDeque::with_capacity(16);
+                for _ in 0..16 { d.push_back(0.0); }
+                d
+            });
+            if hist.len() >= 16 {
+                hist.pop_front();
+            }
+            hist.push_back(g.cpu);
+        }
+        if self.proc_cpu_histories.len() > self.all_raw_procs.len() + 100 {
+            let active_pids: HashSet<u32> = self.all_raw_procs.iter().map(|p| p.pid).collect();
+            self.proc_cpu_histories.retain(|pid, _| active_pids.contains(pid));
+        }
 
         let mut groups: Vec<Group> = map.into_values().collect();
         for g in &mut groups {
@@ -517,7 +609,29 @@ impl ProcState {
             actions.push(Action::Kill(sel_pids.clone()));
         }
 
-        // Keyboard shortcut: Ctrl + F opens Find DLL / Module dialog
+        // Keyboard shortcut: Ctrl + D toggles DLL Modules pane
+        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::D)) {
+            if self.lower_pane_mode == LowerPaneMode::Modules {
+                self.lower_pane_mode = LowerPaneMode::None;
+                self.show_modules_pane = false;
+            } else {
+                self.lower_pane_mode = LowerPaneMode::Modules;
+                self.show_modules_pane = true;
+            }
+        }
+
+        // Keyboard shortcut: Ctrl + H toggles Open Handles pane
+        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::H)) {
+            if self.lower_pane_mode == LowerPaneMode::Handles {
+                self.lower_pane_mode = LowerPaneMode::None;
+                self.show_modules_pane = false;
+            } else {
+                self.lower_pane_mode = LowerPaneMode::Handles;
+                self.show_modules_pane = true;
+            }
+        }
+
+        // Keyboard shortcut: Ctrl + F opens Find Handle / File Lock / DLL dialog
         if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
             self.find_handle_dialog_open = true;
         }
@@ -577,25 +691,51 @@ impl ProcState {
                 self.tree_mode = !self.tree_mode;
             }
 
-            let mod_label = if self.show_modules_pane { "Ocultar DLLs" } else { "Módulos (DLLs)" };
+            let mod_active = self.lower_pane_mode == LowerPaneMode::Modules;
             if theme::fluent_button_ex(
                 ui,
                 "\u{E7C4}",
-                if self.show_modules_pane { Some(theme::ACCENT) } else { None },
-                mod_label,
+                if mod_active { Some(theme::ACCENT) } else { None },
+                if mod_active { "Ocultar DLLs" } else { "Módulos (DLLs) [Ctrl+D]" },
                 true,
-                if self.show_modules_pane { BtnKind::Primary } else { BtnKind::Normal },
+                if mod_active { BtnKind::Primary } else { BtnKind::Normal },
             )
             .clicked()
             {
-                self.show_modules_pane = !self.show_modules_pane;
+                if mod_active {
+                    self.lower_pane_mode = LowerPaneMode::None;
+                    self.show_modules_pane = false;
+                } else {
+                    self.lower_pane_mode = LowerPaneMode::Modules;
+                    self.show_modules_pane = true;
+                }
+            }
+
+            let hnd_active = self.lower_pane_mode == LowerPaneMode::Handles;
+            if theme::fluent_button_ex(
+                ui,
+                "\u{E8B7}",
+                if hnd_active { Some(theme::ACCENT) } else { None },
+                if hnd_active { "Ocultar Handles" } else { "Handles Abertos [Ctrl+H]" },
+                true,
+                if hnd_active { BtnKind::Primary } else { BtnKind::Normal },
+            )
+            .clicked()
+            {
+                if hnd_active {
+                    self.lower_pane_mode = LowerPaneMode::None;
+                    self.show_modules_pane = false;
+                } else {
+                    self.lower_pane_mode = LowerPaneMode::Handles;
+                    self.show_modules_pane = true;
+                }
             }
 
             if theme::fluent_button_ex(
                 ui,
                 "\u{E721}",
                 None,
-                "Localizar DLL",
+                "Localizar Handle / DLL [Ctrl+F]",
                 true,
                 BtnKind::Normal,
             )
@@ -1893,6 +2033,25 @@ impl ProcState {
                         }
                         let clip_cell = cell.shrink2(egui::vec2(3.0, 1.0));
                         let p_cell = p.with_clip_rect(clip_cell);
+
+                        // Real-time mini CPU sparkline (Windows 11 Fluent style)
+                        if m == 0 && cell.width() >= 64.0 {
+                            let hist_opt = if target_pid > 0 {
+                                self.proc_cpu_histories.get(&target_pid)
+                            } else {
+                                self.group_cpu_histories.get(&g_exe)
+                            };
+                            if let Some(hist) = hist_opt {
+                                let spark_w = 26.0f32;
+                                let spark_h = 13.0f32;
+                                let spark_rect = Rect::from_min_size(
+                                    Pos2::new(cell.left() + 5.0, y - spark_h * 0.5),
+                                    egui::vec2(spark_w, spark_h),
+                                );
+                                draw_mini_sparkline(&p_cell, spark_rect, hist, theme::ACCENT);
+                            }
+                        }
+
                         let max_val_w = (cell.width() - 12.0).max(10.0);
                         let val_trunc = ellipsize(ui, text, &font_normal, max_val_w);
                         p_cell.text(
@@ -2012,7 +2171,8 @@ impl ProcState {
     });
     self.table_scroll_x = scroll_out.state.offset.x;
         // Splitter / Resize Bar (draggable separator)
-        if self.show_modules_pane {
+        let is_lower_pane_open = self.lower_pane_mode != LowerPaneMode::None || self.show_modules_pane;
+        if is_lower_pane_open {
             let (splitter_rect, splitter_resp) = ui.allocate_exact_size(
                 egui::vec2(ui.available_width(), 6.0),
                 Sense::click_and_drag(),
@@ -2035,8 +2195,8 @@ impl ProcState {
             }
         }
 
-        // Lower Pane: Process Modules (DLLs)
-        if self.show_modules_pane {
+        // Lower Pane: Process Modules (DLLs) and Open Handles
+        if is_lower_pane_open {
             if let Some(c_pid) = clicked_pid {
                 self.sel = Some(Sel::Pid(c_pid));
             }
@@ -2044,28 +2204,42 @@ impl ProcState {
             let sel_pid = current_sel_pids.first().copied();
 
             if let Some(spid) = sel_pid {
-                if self.last_module_fetch_pid != Some(spid) {
-                    self.selected_proc_modules = native::get_process_modules(spid);
-                    self.last_module_fetch_pid = Some(spid);
+                if self.lower_pane_mode == LowerPaneMode::Modules || (self.lower_pane_mode == LowerPaneMode::None && self.show_modules_pane) {
+                    if self.last_module_fetch_pid != Some(spid) {
+                        self.selected_proc_modules = native::get_process_modules(spid);
+                        self.last_module_fetch_pid = Some(spid);
+                    }
+                } else if self.lower_pane_mode == LowerPaneMode::Handles {
+                    if self.last_handle_fetch_pid != Some(spid) {
+                        self.selected_proc_handles = native::get_process_handles(spid);
+                        self.last_handle_fetch_pid = Some(spid);
+                    }
                 }
-            } else if self.last_module_fetch_pid.is_some() {
-                self.selected_proc_modules.clear();
-                self.last_module_fetch_pid = None;
+            } else {
+                if self.last_module_fetch_pid.is_some() {
+                    self.selected_proc_modules.clear();
+                    self.last_module_fetch_pid = None;
+                }
+                if self.last_handle_fetch_pid.is_some() {
+                    self.selected_proc_handles.clear();
+                    self.last_handle_fetch_pid = None;
+                }
             }
 
             let left_pad = 14.0f32;
 
-            // Top title bar of modules pane
-            let (hdr_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::hover());
+            // Top title bar of lower pane
+            let (hdr_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), Sense::hover());
             let p_mhdr = ui.painter_at(hdr_rect);
             p_mhdr.rect_filled(hdr_rect, 4.0, Color32::from_rgba_unmultiplied(255, 255, 255, 12));
 
+            let proc_name = sel_pid.and_then(|pid| {
+                self.all_raw_procs.iter().find(|p| p.pid == pid).map(|p| p.exe.clone())
+            }).unwrap_or_else(|| "Nenhum processo selecionado".to_string());
+
             let title = match sel_pid {
-                Some(pid) => {
-                    let proc_name = self.all_raw_procs.iter().find(|p| p.pid == pid).map(|p| p.exe.as_str()).unwrap_or("Processo");
-                    format!("Módulos (DLLs) de {} — PID {} ({} carregados)", proc_name, pid, self.selected_proc_modules.len())
-                }
-                None => "Módulos (DLLs) carregados — Selecione um processo acima para inspecionar os módulos".to_string(),
+                Some(pid) => format!("Inspeção de {} — PID {}", proc_name, pid),
+                None => "Selecione um processo acima para inspecionar módulos e handles".to_string(),
             };
             p_mhdr.text(
                 Pos2::new(hdr_rect.left() + left_pad, hdr_rect.center().y),
@@ -2075,12 +2249,70 @@ impl ProcState {
                 theme::TEXT,
             );
 
+            // Tab Buttons in the Header (Modules vs Handles)
+            let tab_modules_rect = Rect::from_min_size(
+                Pos2::new(hdr_rect.left() + 320.0, hdr_rect.top() + 3.0),
+                egui::vec2(140.0, 24.0),
+            );
+            let tab_handles_rect = Rect::from_min_size(
+                Pos2::new(hdr_rect.left() + 466.0, hdr_rect.top() + 3.0),
+                egui::vec2(146.0, 24.0),
+            );
+
+            let is_mod = self.lower_pane_mode == LowerPaneMode::Modules || (self.lower_pane_mode == LowerPaneMode::None && self.show_modules_pane);
+            let is_hnd = self.lower_pane_mode == LowerPaneMode::Handles;
+
+            let mod_resp = ui.interact(tab_modules_rect, ui.id().with("tab_lower_mod"), Sense::click());
+            let hnd_resp = ui.interact(tab_handles_rect, ui.id().with("tab_lower_hnd"), Sense::click());
+
+            if mod_resp.clicked() {
+                self.lower_pane_mode = LowerPaneMode::Modules;
+                self.show_modules_pane = true;
+                if let Some(spid) = sel_pid {
+                    self.selected_proc_modules = native::get_process_modules(spid);
+                    self.last_module_fetch_pid = Some(spid);
+                }
+            }
+            if hnd_resp.clicked() {
+                self.lower_pane_mode = LowerPaneMode::Handles;
+                self.show_modules_pane = true;
+                if let Some(spid) = sel_pid {
+                    self.selected_proc_handles = native::get_process_handles(spid);
+                    self.last_handle_fetch_pid = Some(spid);
+                }
+            }
+
+            let p_ui = ui.painter();
+            if is_mod {
+                p_ui.rect_filled(tab_modules_rect, 4.0, theme::ACCENT.linear_multiply(0.25));
+                p_ui.rect_stroke(tab_modules_rect, 4.0, Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
+            }
+            p_ui.text(
+                tab_modules_rect.center(),
+                Align2::CENTER_CENTER,
+                format!("\u{E7C4} DLLs ({})", self.selected_proc_modules.len()),
+                FontId::proportional(11.5),
+                if is_mod { theme::ACCENT } else { theme::TEXT_DIM },
+            );
+
+            if is_hnd {
+                p_ui.rect_filled(tab_handles_rect, 4.0, theme::ACCENT.linear_multiply(0.25));
+                p_ui.rect_stroke(tab_handles_rect, 4.0, Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
+            }
+            p_ui.text(
+                tab_handles_rect.center(),
+                Align2::CENTER_CENTER,
+                format!("\u{E8B7} Handles ({})", self.selected_proc_handles.len()),
+                FontId::proportional(11.5),
+                if is_hnd { theme::ACCENT } else { theme::TEXT_DIM },
+            );
+
             // Close button on right side of header
             let close_rect = Rect::from_min_size(
-                Pos2::new(hdr_rect.right() - 26.0, hdr_rect.top() + 2.0),
+                Pos2::new(hdr_rect.right() - 26.0, hdr_rect.top() + 3.0),
                 egui::vec2(24.0, 24.0),
             );
-            let close_resp = ui.interact(close_rect, ui.id().with("close_modules_pane"), Sense::click());
+            let close_resp = ui.interact(close_rect, ui.id().with("close_lower_pane"), Sense::click());
             if close_resp.hovered() {
                 ui.painter().rect_filled(close_rect, 4.0, Color32::from_rgba_unmultiplied(255, 255, 255, 25));
             }
@@ -2092,6 +2324,7 @@ impl ProcState {
                 theme::TEXT_DIM,
             );
             if close_resp.clicked() {
+                self.lower_pane_mode = LowerPaneMode::None;
                 self.show_modules_pane = false;
             }
 
@@ -2099,259 +2332,331 @@ impl ProcState {
                 ui.add_space(16.0);
                 ui.vertical_centered(|ui| {
                     ui.label(egui::RichText::new("Nenhum processo selecionado.").size(12.5).color(theme::TEXT_DIM));
-                    ui.label(egui::RichText::new("Clique em uma linha de processo acima para ver todos os seus módulos e DLLs.").size(11.5).color(theme::TEXT_DIM));
+                    ui.label(egui::RichText::new("Clique em uma linha de processo acima para ver todos os seus módulos e handles abertos.").size(11.5).color(theme::TEXT_DIM));
                 });
-            } else if self.selected_proc_modules.is_empty() {
-                ui.add_space(16.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(egui::RichText::new("Nenhum módulo acessível para este processo (pode requerer privilégios de administrador ou ser um processo protegido do sistema).").size(12.0).color(theme::TEXT_DIM));
-                });
-            } else {
-                let col_w_name = 220.0f32;
-                let col_w_base = 170.0f32;
-                let col_w_size = 100.0f32;
-
-                // Fixed Header Row for Modules Table (does not scroll with the rows!)
-                let (cols_hdr_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::hover());
-                let p_chdr = ui.painter_at(cols_hdr_rect);
-                p_chdr.rect_filled(cols_hdr_rect, 0.0, Color32::from_rgba_unmultiplied(255, 255, 255, 6));
-                p_chdr.line_segment(
-                    [
-                        Pos2::new(cols_hdr_rect.left(), cols_hdr_rect.bottom()),
-                        Pos2::new(cols_hdr_rect.right(), cols_hdr_rect.bottom()),
-                    ],
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
-                );
-
-                let mut cx = cols_hdr_rect.left() + left_pad;
-                // Col 1: Nome do Módulo
-                p_chdr.text(
-                    Pos2::new(cx, cols_hdr_rect.center().y),
-                    Align2::LEFT_CENTER,
-                    "Nome do Módulo",
-                    FontId::proportional(11.5),
-                    theme::TEXT_DIM,
-                );
-                cx += col_w_name;
-                p_chdr.line_segment(
-                    [Pos2::new(cx - 8.0, cols_hdr_rect.top() + 4.0), Pos2::new(cx - 8.0, cols_hdr_rect.bottom() - 4.0)],
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15)),
-                );
-
-                // Col 2: Endereço Base
-                p_chdr.text(
-                    Pos2::new(cx, cols_hdr_rect.center().y),
-                    Align2::LEFT_CENTER,
-                    "Endereço Base",
-                    FontId::proportional(11.5),
-                    theme::TEXT_DIM,
-                );
-                cx += col_w_base;
-                p_chdr.line_segment(
-                    [Pos2::new(cx - 8.0, cols_hdr_rect.top() + 4.0), Pos2::new(cx - 8.0, cols_hdr_rect.bottom() - 4.0)],
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15)),
-                );
-
-                // Col 3: Tamanho
-                p_chdr.text(
-                    Pos2::new(cx, cols_hdr_rect.center().y),
-                    Align2::LEFT_CENTER,
-                    "Tamanho",
-                    FontId::proportional(11.5),
-                    theme::TEXT_DIM,
-                );
-                cx += col_w_size;
-                p_chdr.line_segment(
-                    [Pos2::new(cx - 8.0, cols_hdr_rect.top() + 4.0), Pos2::new(cx - 8.0, cols_hdr_rect.bottom() - 4.0)],
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15)),
-                );
-
-                // Col 4: Caminho Completo
-                p_chdr.text(
-                    Pos2::new(cx, cols_hdr_rect.center().y),
-                    Align2::LEFT_CENTER,
-                    "Caminho Completo",
-                    FontId::proportional(11.5),
-                    theme::TEXT_DIM,
-                );
-
-                // ScrollArea for the module rows only!
-                let modules_scroll_h = (modules_pane_h - 28.0 - 26.0 - 10.0).max(60.0);
-                egui::ScrollArea::both()
-                    .id_salt("modules_table_scroll")
-                    .max_height(modules_scroll_h)
-                    .auto_shrink([false, false])
-                    .show_rows(ui, 24.0, self.selected_proc_modules.len(), |ui, range| {
-                        for idx in range {
-                            let m = &self.selected_proc_modules[idx];
-                            let (row_rect, row_resp) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), 24.0),
-                                Sense::click(),
-                            );
-                            let p_row = ui.painter_at(row_rect);
-
-                            if row_resp.hovered() {
-                                p_row.rect_filled(row_rect, 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15));
-                            } else if idx % 2 == 1 {
-                                p_row.rect_filled(row_rect, 0.0, Color32::from_rgba_unmultiplied(255, 255, 255, 4));
-                            }
-
-                            let mut rx = row_rect.left() + left_pad;
-                            let font = FontId::proportional(11.5);
-
-                            // Col 1: Nome do Módulo
-                            let clip1 = Rect::from_min_max(
-                                Pos2::new(rx, row_rect.top()),
-                                Pos2::new(rx + col_w_name - 12.0, row_rect.bottom()),
-                            );
-                            ui.painter().with_clip_rect(clip1).text(
-                                Pos2::new(rx, row_rect.center().y),
-                                Align2::LEFT_CENTER,
-                                &m.name,
-                                font.clone(),
-                                theme::TEXT,
-                            );
-                            rx += col_w_name;
-
-                            // Col 2: Endereço Base
-                            let base_str = format!("0x{:016X}", m.base_addr);
-                            let clip2 = Rect::from_min_max(
-                                Pos2::new(rx, row_rect.top()),
-                                Pos2::new(rx + col_w_base - 12.0, row_rect.bottom()),
-                            );
-                            ui.painter().with_clip_rect(clip2).text(
-                                Pos2::new(rx, row_rect.center().y),
-                                Align2::LEFT_CENTER,
-                                base_str,
-                                font.clone(),
-                                theme::TEXT_DIM,
-                            );
-                            rx += col_w_base;
-
-                            // Col 3: Tamanho
-                            let kb = m.size_bytes as f32 / 1024.0;
-                            let size_str = if kb >= 1024.0 {
-                                format!("{:.1} MB", kb / 1024.0)
-                            } else {
-                                format!("{:.0} KB", kb)
-                            };
-                            let clip3 = Rect::from_min_max(
-                                Pos2::new(rx, row_rect.top()),
-                                Pos2::new(rx + col_w_size - 12.0, row_rect.bottom()),
-                            );
-                            ui.painter().with_clip_rect(clip3).text(
-                                Pos2::new(rx, row_rect.center().y),
-                                Align2::LEFT_CENTER,
-                                size_str,
-                                font.clone(),
-                                theme::TEXT,
-                            );
-                            rx += col_w_size;
-
-                            // Col 4: Caminho Completo
-                            let clip4 = Rect::from_min_max(
-                                Pos2::new(rx, row_rect.top()),
-                                Pos2::new(row_rect.right() - 8.0, row_rect.bottom()),
-                            );
-                            ui.painter().with_clip_rect(clip4).text(
-                                Pos2::new(rx, row_rect.center().y),
-                                Align2::LEFT_CENTER,
-                                &m.path,
-                                font.clone(),
-                                theme::TEXT_DIM,
-                            );
-
-                            if row_resp.double_clicked() && !m.path.is_empty() {
-                                native::open_file_properties(&m.path);
-                            }
-
-                            row_resp.context_menu(|ui| {
-                                if !m.path.is_empty() && ui.button("\u{E946}  Propriedades").clicked() {
-                                    native::open_file_properties(&m.path);
-                                    ui.close();
-                                }
-                                if !m.path.is_empty() && ui.button("\u{E8DA}  Abrir local do arquivo").clicked() {
-                                    native::open_location(&m.path);
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if ui.button("📋  Copiar caminho").clicked() {
-                                    ui.ctx().copy_text(m.path.clone());
-                                    ui.close();
-                                }
-                                if ui.button("📋  Copiar nome do módulo").clicked() {
-                                    ui.ctx().copy_text(m.name.clone());
-                                    ui.close();
-                                }
-                                if ui.button("\u{E721}  Pesquisar online").clicked() {
-                                    let url = format!("https://www.google.com/search?q={}", m.name);
-                                    let _ = std::process::Command::new("cmd")
-                                        .args(["/c", "start", "", &url])
-                                        .spawn();
-                                    ui.close();
-                                }
-                            });
-                        }
+            } else if is_mod {
+                // RENDER MODULES TABLE
+                if self.selected_proc_modules.is_empty() {
+                    ui.add_space(16.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(egui::RichText::new("Nenhum módulo acessível para este processo (pode requerer privilégios de administrador ou ser um processo protegido).").size(12.0).color(theme::TEXT_DIM));
                     });
+                } else {
+                    let col_w_name = 220.0f32;
+                    let col_w_base = 170.0f32;
+                    let col_w_size = 100.0f32;
+
+                    let (cols_hdr_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::hover());
+                    let p_chdr = ui.painter_at(cols_hdr_rect);
+                    p_chdr.rect_filled(cols_hdr_rect, 0.0, Color32::from_rgba_unmultiplied(255, 255, 255, 6));
+                    p_chdr.line_segment(
+                        [Pos2::new(cols_hdr_rect.left(), cols_hdr_rect.bottom()), Pos2::new(cols_hdr_rect.right(), cols_hdr_rect.bottom())],
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+                    );
+
+                    let mut cx = cols_hdr_rect.left() + left_pad;
+                    p_chdr.text(Pos2::new(cx, cols_hdr_rect.center().y), Align2::LEFT_CENTER, "Nome do Módulo", FontId::proportional(11.5), theme::TEXT_DIM);
+                    cx += col_w_name;
+                    p_chdr.line_segment([Pos2::new(cx - 8.0, cols_hdr_rect.top() + 4.0), Pos2::new(cx - 8.0, cols_hdr_rect.bottom() - 4.0)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15)));
+
+                    p_chdr.text(Pos2::new(cx, cols_hdr_rect.center().y), Align2::LEFT_CENTER, "Endereço Base", FontId::proportional(11.5), theme::TEXT_DIM);
+                    cx += col_w_base;
+                    p_chdr.line_segment([Pos2::new(cx - 8.0, cols_hdr_rect.top() + 4.0), Pos2::new(cx - 8.0, cols_hdr_rect.bottom() - 4.0)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15)));
+
+                    p_chdr.text(Pos2::new(cx, cols_hdr_rect.center().y), Align2::LEFT_CENTER, "Tamanho", FontId::proportional(11.5), theme::TEXT_DIM);
+                    cx += col_w_size;
+                    p_chdr.line_segment([Pos2::new(cx - 8.0, cols_hdr_rect.top() + 4.0), Pos2::new(cx - 8.0, cols_hdr_rect.bottom() - 4.0)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15)));
+
+                    p_chdr.text(Pos2::new(cx, cols_hdr_rect.center().y), Align2::LEFT_CENTER, "Caminho Completo", FontId::proportional(11.5), theme::TEXT_DIM);
+
+                    let modules_scroll_h = (modules_pane_h - 30.0 - 26.0 - 10.0).max(60.0);
+                    egui::ScrollArea::both()
+                        .id_salt("modules_table_scroll")
+                        .max_height(modules_scroll_h)
+                        .auto_shrink([false, false])
+                        .show_rows(ui, 24.0, self.selected_proc_modules.len(), |ui, range| {
+                            for idx in range {
+                                let m = &self.selected_proc_modules[idx];
+                                let (row_rect, row_resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::click());
+                                let p_row = ui.painter_at(row_rect);
+
+                                if row_resp.hovered() {
+                                    p_row.rect_filled(row_rect, 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15));
+                                } else if idx % 2 == 1 {
+                                    p_row.rect_filled(row_rect, 0.0, Color32::from_rgba_unmultiplied(255, 255, 255, 4));
+                                }
+
+                                let mut rx = row_rect.left() + left_pad;
+                                let font = FontId::proportional(11.5);
+
+                                let clip1 = Rect::from_min_max(Pos2::new(rx, row_rect.top()), Pos2::new(rx + col_w_name - 12.0, row_rect.bottom()));
+                                ui.painter().with_clip_rect(clip1).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, &m.name, font.clone(), theme::TEXT);
+                                rx += col_w_name;
+
+                                let base_str = format!("0x{:016X}", m.base_addr);
+                                let clip2 = Rect::from_min_max(Pos2::new(rx, row_rect.top()), Pos2::new(rx + col_w_base - 12.0, row_rect.bottom()));
+                                ui.painter().with_clip_rect(clip2).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, base_str, font.clone(), theme::TEXT_DIM);
+                                rx += col_w_base;
+
+                                let kb = m.size_bytes as f32 / 1024.0;
+                                let size_str = if kb >= 1024.0 { format!("{:.1} MB", kb / 1024.0) } else { format!("{:.0} KB", kb) };
+                                let clip3 = Rect::from_min_max(Pos2::new(rx, row_rect.top()), Pos2::new(rx + col_w_size - 12.0, row_rect.bottom()));
+                                ui.painter().with_clip_rect(clip3).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, size_str, font.clone(), theme::TEXT);
+                                rx += col_w_size;
+
+                                let clip4 = Rect::from_min_max(Pos2::new(rx, row_rect.top()), Pos2::new(row_rect.right() - 8.0, row_rect.bottom()));
+                                ui.painter().with_clip_rect(clip4).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, &m.path, font.clone(), theme::TEXT_DIM);
+
+                                if row_resp.double_clicked() && !m.path.is_empty() {
+                                    native::open_file_properties(&m.path);
+                                }
+                                row_resp.context_menu(|ui| {
+                                    if !m.path.is_empty() && ui.button("\u{E946}  Propriedades").clicked() {
+                                        native::open_file_properties(&m.path);
+                                        ui.close();
+                                    }
+                                    if !m.path.is_empty() && ui.button("\u{E8DA}  Abrir local do arquivo").clicked() {
+                                        native::open_location(&m.path);
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui.button("📋  Copiar caminho").clicked() {
+                                        ui.ctx().copy_text(m.path.clone());
+                                        ui.close();
+                                    }
+                                    if ui.button("📋  Copiar nome do módulo").clicked() {
+                                        ui.ctx().copy_text(m.name.clone());
+                                        ui.close();
+                                    }
+                                    if ui.button("\u{E721}  Pesquisar online").clicked() {
+                                        let url = format!("https://www.google.com/search?q={}", m.name);
+                                        let _ = std::process::Command::new("cmd").args(["/c", "start", "", &url]).spawn();
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        });
+                }
+            } else {
+                // RENDER HANDLES TABLE
+                if self.selected_proc_handles.is_empty() {
+                    ui.add_space(16.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(egui::RichText::new("Nenhum handle acessível para este processo (pode requerer privilégios de administrador ou ser um processo protegido).").size(12.0).color(theme::TEXT_DIM));
+                    });
+                } else {
+                    let col_w_type = 160.0f32;
+                    let col_w_hval = 110.0f32;
+
+                    let (cols_hdr_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::hover());
+                    let p_chdr = ui.painter_at(cols_hdr_rect);
+                    p_chdr.rect_filled(cols_hdr_rect, 0.0, Color32::from_rgba_unmultiplied(255, 255, 255, 6));
+                    p_chdr.line_segment(
+                        [Pos2::new(cols_hdr_rect.left(), cols_hdr_rect.bottom()), Pos2::new(cols_hdr_rect.right(), cols_hdr_rect.bottom())],
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+                    );
+
+                    let mut cx = cols_hdr_rect.left() + left_pad;
+                    p_chdr.text(Pos2::new(cx, cols_hdr_rect.center().y), Align2::LEFT_CENTER, "Tipo de Objeto", FontId::proportional(11.5), theme::TEXT_DIM);
+                    cx += col_w_type;
+                    p_chdr.line_segment([Pos2::new(cx - 8.0, cols_hdr_rect.top() + 4.0), Pos2::new(cx - 8.0, cols_hdr_rect.bottom() - 4.0)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15)));
+
+                    p_chdr.text(Pos2::new(cx, cols_hdr_rect.center().y), Align2::LEFT_CENTER, "Handle", FontId::proportional(11.5), theme::TEXT_DIM);
+                    cx += col_w_hval;
+                    p_chdr.line_segment([Pos2::new(cx - 8.0, cols_hdr_rect.top() + 4.0), Pos2::new(cx - 8.0, cols_hdr_rect.bottom() - 4.0)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15)));
+
+                    p_chdr.text(Pos2::new(cx, cols_hdr_rect.center().y), Align2::LEFT_CENTER, "Nome / Caminho do Objeto", FontId::proportional(11.5), theme::TEXT_DIM);
+
+                    let handles_scroll_h = (modules_pane_h - 30.0 - 26.0 - 10.0).max(60.0);
+                    let mut close_handle_req: Option<usize> = None;
+
+                    egui::ScrollArea::both()
+                        .id_salt("handles_table_scroll")
+                        .max_height(handles_scroll_h)
+                        .auto_shrink([false, false])
+                        .show_rows(ui, 24.0, self.selected_proc_handles.len(), |ui, range| {
+                            for idx in range {
+                                let h = &self.selected_proc_handles[idx];
+                                let (row_rect, row_resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::click());
+                                let p_row = ui.painter_at(row_rect);
+
+                                if row_resp.hovered() {
+                                    p_row.rect_filled(row_rect, 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15));
+                                } else if idx % 2 == 1 {
+                                    p_row.rect_filled(row_rect, 0.0, Color32::from_rgba_unmultiplied(255, 255, 255, 4));
+                                }
+
+                                let mut rx = row_rect.left() + left_pad;
+                                let font = FontId::proportional(11.5);
+
+                                // Col 1: Tipo
+                                let clip1 = Rect::from_min_max(Pos2::new(rx, row_rect.top()), Pos2::new(rx + col_w_type - 12.0, row_rect.bottom()));
+                                let type_color = match h.type_name.as_str() {
+                                    "File" => Color32::from_rgb(0x40, 0xaa, 0xff),
+                                    "Key" => Color32::from_rgb(0x50, 0xc8, 0x78),
+                                    "Mutant" => Color32::from_rgb(0xff, 0xa5, 0x00),
+                                    "Event" => Color32::from_rgb(0xbb, 0x66, 0xff),
+                                    "Section" => Color32::from_rgb(0x20, 0xdb, 0xb8),
+                                    _ => theme::TEXT_DIM,
+                                };
+                                ui.painter().with_clip_rect(clip1).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, &h.type_name, font.clone(), type_color);
+                                rx += col_w_type;
+
+                                // Col 2: Handle
+                                let hval_str = format!("0x{:08X}", h.handle_val);
+                                let clip2 = Rect::from_min_max(Pos2::new(rx, row_rect.top()), Pos2::new(rx + col_w_hval - 12.0, row_rect.bottom()));
+                                ui.painter().with_clip_rect(clip2).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, hval_str, font.clone(), theme::TEXT_DIM);
+                                rx += col_w_hval;
+
+                                // Col 3: Nome / Caminho
+                                let clip3 = Rect::from_min_max(Pos2::new(rx, row_rect.top()), Pos2::new(row_rect.right() - 8.0, row_rect.bottom()));
+                                ui.painter().with_clip_rect(clip3).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, &h.name, font.clone(), theme::TEXT);
+
+                                if row_resp.double_clicked() && !h.name.is_empty() && std::path::Path::new(&h.name).exists() {
+                                    native::open_file_properties(&h.name);
+                                }
+
+                                row_resp.context_menu(|ui| {
+                                    if ui.button("\u{E711}  Fechar Handle").clicked() {
+                                        close_handle_req = Some(h.handle_val);
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if !h.name.is_empty() && std::path::Path::new(&h.name).exists() {
+                                        if ui.button("\u{E946}  Propriedades").clicked() {
+                                            native::open_file_properties(&h.name);
+                                            ui.close();
+                                        }
+                                        if ui.button("\u{E8DA}  Abrir local do arquivo").clicked() {
+                                            native::open_location(&h.name);
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                    }
+                                    if ui.button("📋  Copiar nome / caminho").clicked() {
+                                        ui.ctx().copy_text(h.name.clone());
+                                        ui.close();
+                                    }
+                                    if ui.button("📋  Copiar valor do Handle").clicked() {
+                                        ui.ctx().copy_text(format!("0x{:X}", h.handle_val));
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        });
+
+                    if let Some(hval) = close_handle_req {
+                        if let Some(spid) = sel_pid {
+                            match native::close_remote_handle(spid, hval) {
+                                Ok(()) => {
+                                    self.selected_proc_handles.retain(|h| h.handle_val != hval);
+                                    *toast = Some(format!("Handle 0x{:X} fechado com sucesso", hval));
+                                }
+                                Err(e) => {
+                                    *toast = Some(format!("Erro ao fechar handle: {e}"));
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        // Modal Window: Localizar DLL ou Módulo (Ctrl + F)
+        // Modal Window: Localizar Handle, Arquivo Bloqueado ou DLL (Ctrl + F)
         if self.find_handle_dialog_open {
             let mut open = self.find_handle_dialog_open;
-            egui::Window::new("Localizar DLL ou Módulo (Ctrl + F)")
+            egui::Window::new("Localizar Handle, Arquivo Bloqueado ou DLL (Ctrl + F)")
                 .open(&mut open)
-                .default_size([720.0, 420.0])
+                .default_size([820.0, 480.0])
                 .resizable(true)
                 .show(ui.ctx(), |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("DLL ou Substring:");
-                        let re = ui.text_edit_singleline(&mut self.find_handle_query);
-                        if (re.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                            || ui.button("🔍 Pesquisar").clicked()
-                        {
+                        ui.label(egui::RichText::new("Pesquisar:").strong());
+                        let re = ui.add(
+                            egui::TextEdit::singleline(&mut self.find_handle_query)
+                                .hint_text("Nome do arquivo bloqueado, DLL, chave ou caminho (ex: lock.txt, kernel32, C:\\...)")
+                                .desired_width(440.0)
+                        );
+                        let enter = re.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if enter || ui.button("🔍 Pesquisar").clicked() {
                             if !self.find_handle_query.trim().is_empty() {
                                 let sys_pids: Vec<(u32, String)> = self.all_raw_procs.iter().map(|p| (p.pid, p.exe.clone())).collect();
-                                self.find_handle_results = native::search_modules_across_processes(&self.find_handle_query.trim(), &sys_pids);
+                                self.find_unified_results = native::search_handles_and_modules(&self.find_handle_query.trim(), &sys_pids);
                             }
                         }
                         if ui.button("Limpar").clicked() {
                             self.find_handle_query.clear();
-                            self.find_handle_results.clear();
+                            self.find_unified_results.clear();
                         }
                     });
+                    ui.add_space(4.0);
                     ui.separator();
-                    ui.label(format!("Resultados encontrados: {}", self.find_handle_results.len()));
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(format!("Resultados encontrados: {}", self.find_unified_results.len())).strong());
+                        if !self.find_unified_results.is_empty() {
+                            ui.label(egui::RichText::new("• Clique com botão direito para Fechar Handle, Finalizar Processo ou Abrir Arquivo").size(11.0).color(theme::TEXT_DIM));
+                        }
+                    });
+                    ui.add_space(4.0);
+
+                    let mut handle_to_close: Option<(u32, usize)> = None;
+
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        egui::Grid::new("find_dll_grid").striped(true).show(ui, |ui| {
+                        egui::Grid::new("find_handles_grid").striped(true).min_col_width(70.0).show(ui, |ui| {
                             ui.label(egui::RichText::new("Processo").strong());
                             ui.label(egui::RichText::new("PID").strong());
-                            ui.label(egui::RichText::new("Módulo").strong());
-                            ui.label(egui::RichText::new("Caminho").strong());
+                            ui.label(egui::RichText::new("Tipo").strong());
+                            ui.label(egui::RichText::new("Handle").strong());
+                            ui.label(egui::RichText::new("Nome / Caminho do Objeto").strong());
                             ui.end_row();
-                            for r in &self.find_handle_results {
+
+                            for r in &self.find_unified_results {
                                 if ui.selectable_label(false, &r.proc_name).clicked() {
                                     actions.push(Action::Select(Sel::Pid(r.pid)));
                                 }
                                 ui.label(r.pid.to_string());
-                                ui.label(&r.module_name);
+                                let type_color = match r.item_type.as_str() {
+                                    "Bloqueio de Arquivo (Lock)" => Color32::from_rgb(0xff, 0x6b, 0x6b),
+                                    "Módulo (DLL)" => Color32::from_rgb(0x40, 0xaa, 0xff),
+                                    "Arquivo" => Color32::from_rgb(0x58, 0xd6, 0x8d),
+                                    "Chave do Registro" => Color32::from_rgb(0xff, 0xa5, 0x00),
+                                    _ => theme::TEXT_DIM,
+                                };
+                                ui.colored_label(type_color, &r.item_type);
+
+                                let h_str = r.handle_val.map(|h| format!("0x{:X}", h)).unwrap_or_else(|| "-".to_string());
+                                ui.label(h_str);
+
                                 let path_resp = ui.selectable_label(false, &r.path);
                                 if path_resp.clicked() {
                                     actions.push(Action::Select(Sel::Pid(r.pid)));
                                 }
-                                if path_resp.double_clicked() && !r.path.is_empty() {
+                                if path_resp.double_clicked() && !r.path.is_empty() && std::path::Path::new(&r.path).exists() {
                                     native::open_file_properties(&r.path);
                                 }
                                 path_resp.context_menu(|ui| {
-                                    if !r.path.is_empty() && ui.button("\u{E946}  Propriedades").clicked() {
-                                        native::open_file_properties(&r.path);
-                                        ui.close();
+                                    if let Some(hval) = r.handle_val {
+                                        if ui.button("\u{E711}  Fechar Handle").clicked() {
+                                            handle_to_close = Some((r.pid, hval));
+                                            ui.close();
+                                        }
                                     }
-                                    if !r.path.is_empty() && ui.button("\u{E8DA}  Abrir local do arquivo").clicked() {
-                                        native::open_location(&r.path);
+                                    if ui.button("❌  Finalizar Processo").clicked() {
+                                        actions.push(Action::Kill(vec![r.pid]));
                                         ui.close();
                                     }
                                     ui.separator();
+                                    if !r.path.is_empty() && std::path::Path::new(&r.path).exists() {
+                                        if ui.button("\u{E946}  Propriedades").clicked() {
+                                            native::open_file_properties(&r.path);
+                                            ui.close();
+                                        }
+                                        if ui.button("\u{E8DA}  Abrir local do arquivo").clicked() {
+                                            native::open_location(&r.path);
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                    }
                                     if ui.button("📋  Copiar caminho").clicked() {
                                         ui.ctx().copy_text(r.path.clone());
                                         ui.close();
@@ -2365,6 +2670,18 @@ impl ProcState {
                             }
                         });
                     });
+
+                    if let Some((target_pid, hval)) = handle_to_close {
+                        match native::close_remote_handle(target_pid, hval) {
+                            Ok(()) => {
+                                self.find_unified_results.retain(|item| item.handle_val != Some(hval));
+                                *toast = Some(format!("Handle 0x{:X} no PID {} fechado com sucesso", hval, target_pid));
+                            }
+                            Err(e) => {
+                                *toast = Some(format!("Erro ao fechar handle: {e}"));
+                            }
+                        }
+                    }
                 });
             self.find_handle_dialog_open = open;
         }

@@ -237,6 +237,17 @@ fn open_regedit_at_key(key_path: &str) {
 // 1. LOGON TAB
 // ============================================================================
 
+pub fn is_microsoft_entry(publisher: &str, image_path: &str) -> bool {
+    let pub_lower = publisher.to_lowercase();
+    let img_lower = image_path.to_lowercase();
+    pub_lower.contains("microsoft")
+        || pub_lower.contains("windows")
+        || img_lower.contains(r"\windows\system32")
+        || img_lower.contains(r"\windows\syswow64")
+        || img_lower.contains(r"\microsoft shared")
+        || img_lower.contains(r"\windows defender")
+}
+
 pub struct LogonState {
     pub groups: Vec<AutorunGroup>,
     pub filter: String,
@@ -247,6 +258,7 @@ pub struct LogonState {
     pub is_loading: Arc<AtomicBool>,
     pub pending_groups: Arc<Mutex<Option<Vec<AutorunGroup>>>>,
     pub last_reload: Option<std::time::Instant>,
+    pub hide_microsoft: bool,
 }
 
 impl Default for LogonState {
@@ -261,6 +273,7 @@ impl Default for LogonState {
             is_loading: Arc::new(AtomicBool::new(false)),
             pending_groups: Arc::new(Mutex::new(None)),
             last_reload: None,
+            hide_microsoft: false,
         }
     }
 }
@@ -845,12 +858,22 @@ impl LogonState {
         let mut open_loc_target: Option<String> = None;
         let mut open_reg_target: Option<String> = None;
 
+        // Shortcut Ctrl+M toggles hide Microsoft entries
+        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::M)) {
+            self.hide_microsoft = !self.hide_microsoft;
+            *toast = Some(if self.hide_microsoft {
+                "Ocultar Microsoft: Ativado".into()
+            } else {
+                "Ocultar Microsoft: Desativado".into()
+            });
+        }
+
         // Top Toolbar
         ui.horizontal(|ui| {
             ui.add_space(4.0);
             let search_edit = egui::TextEdit::singleline(&mut self.filter)
                 .hint_text("Filtrar entradas de logon...")
-                .desired_width(260.0);
+                .desired_width(240.0);
             ui.add(search_edit);
             if !self.filter.is_empty() && theme::fluent_button(ui, "\u{E711}", "", true).clicked() {
                 self.filter.clear();
@@ -860,6 +883,18 @@ impl LogonState {
             if theme::fluent_button(ui, "\u{E72C}", "Atualizar", true).clicked() {
                 self.reload();
                 *toast = Some("Entradas de logon atualizadas".into());
+            }
+
+            let ms_btn = theme::fluent_button_ex(
+                ui,
+                "\u{E71E}",
+                if self.hide_microsoft { Some(theme::ACCENT) } else { None },
+                if self.hide_microsoft { "Ocultar Microsoft [Ativo]" } else { "Ocultar Microsoft [Ctrl+M]" },
+                true,
+                if self.hide_microsoft { theme::BtnKind::Primary } else { theme::BtnKind::Normal },
+            );
+            if ms_btn.clicked() {
+                self.hide_microsoft = !self.hide_microsoft;
             }
 
             let sel_item = self.selected_item();
@@ -959,6 +994,9 @@ impl LogonState {
                                 .items
                                 .iter()
                                 .filter(|it| {
+                                    if self.hide_microsoft && is_microsoft_entry(&it.publisher, &it.image_path) {
+                                        return false;
+                                    }
                                     if effective_search.is_empty() {
                                         true
                                     } else {
@@ -1105,6 +1143,7 @@ pub struct ScheduledTasksState {
     pub is_loading: Arc<AtomicBool>,
     pub pending_tasks: Arc<Mutex<Option<Vec<AutorunItem>>>>,
     pub last_reload: Option<std::time::Instant>,
+    pub hide_microsoft: bool,
 }
 
 impl Default for ScheduledTasksState {
@@ -1119,6 +1158,7 @@ impl Default for ScheduledTasksState {
             is_loading: Arc::new(AtomicBool::new(false)),
             pending_tasks: Arc::new(Mutex::new(None)),
             last_reload: None,
+            hide_microsoft: false,
         }
     }
 }
@@ -1222,12 +1262,22 @@ impl ScheduledTasksState {
         let mut run_task_target: Option<String> = None;
         let mut open_loc_target: Option<String> = None;
 
+        // Shortcut Ctrl+M toggles hide Microsoft entries
+        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::M)) {
+            self.hide_microsoft = !self.hide_microsoft;
+            *toast = Some(if self.hide_microsoft {
+                "Ocultar Microsoft: Ativado".into()
+            } else {
+                "Ocultar Microsoft: Desativado".into()
+            });
+        }
+
         // Top Toolbar
         ui.horizontal(|ui| {
             ui.add_space(4.0);
             let search_edit = egui::TextEdit::singleline(&mut self.filter)
                 .hint_text("Filtrar tarefas agendadas...")
-                .desired_width(260.0);
+                .desired_width(240.0);
             ui.add(search_edit);
             if !self.filter.is_empty() && theme::fluent_button(ui, "\u{E711}", "", true).clicked() {
                 self.filter.clear();
@@ -1237,6 +1287,18 @@ impl ScheduledTasksState {
             if theme::fluent_button(ui, "\u{E72C}", "Atualizar", true).clicked() {
                 self.reload();
                 *toast = Some("Tarefas agendadas atualizadas".into());
+            }
+
+            let ms_btn = theme::fluent_button_ex(
+                ui,
+                "\u{E71E}",
+                if self.hide_microsoft { Some(theme::ACCENT) } else { None },
+                if self.hide_microsoft { "Ocultar Microsoft [Ativo]" } else { "Ocultar Microsoft [Ctrl+M]" },
+                true,
+                if self.hide_microsoft { theme::BtnKind::Primary } else { theme::BtnKind::Normal },
+            );
+            if ms_btn.clicked() {
+                self.hide_microsoft = !self.hide_microsoft;
             }
 
             let sel_task = self.selected_item();
@@ -1359,6 +1421,9 @@ impl ScheduledTasksState {
                             .tasks
                             .iter()
                             .filter(|t| {
+                                if self.hide_microsoft && is_microsoft_entry(&t.publisher, &t.image_path) {
+                                    return false;
+                                }
                                 if effective_search.is_empty() {
                                     true
                                 } else {

@@ -519,9 +519,48 @@ impl PerfState {
         self.sel = new_sel;
     }
 
+    pub fn toggle_logical_view(&mut self) {
+        self.cpu_logical_view = !self.cpu_logical_view;
+    }
+
     fn cpu_detail(&mut self, ui: &mut egui::Ui, sys: &System, freq: f32) {
         let brand = sys.cpus().first().map(|c| c.brand().to_string()).unwrap_or_default();
-        header(ui, "CPU", &brand, "% de utilização em 60 segundos", "100%");
+
+        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::L)) {
+            self.toggle_logical_view();
+        }
+
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("CPU").size(26.0).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new(&brand).size(15.0));
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("% de utilização em 60 segundos").size(12.5).color(theme::TEXT_DIM));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(8.0);
+                let btn_text = if self.cpu_logical_view {
+                    "Utilização Geral [Ctrl+L]"
+                } else {
+                    "Processadores Lógicos [Ctrl+L]"
+                };
+                if theme::fluent_button_ex(
+                    ui,
+                    if self.cpu_logical_view { "\u{E9D9}" } else { "\u{E7F4}" },
+                    if self.cpu_logical_view { Some(theme::ACCENT) } else { None },
+                    btn_text,
+                    true,
+                    if self.cpu_logical_view { theme::BtnKind::Primary } else { theme::BtnKind::Normal },
+                )
+                .clicked()
+                {
+                    self.cpu_logical_view = !self.cpu_logical_view;
+                }
+                ui.label(egui::RichText::new("100%").size(12.5).color(theme::TEXT_DIM));
+            });
+        });
 
         let w = ui.available_width() - 16.0;
         let total_w = w.max(300.0);

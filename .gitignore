@@ -6,6 +6,8 @@
 *.update.exe
 Taskmgr.exe
 taskmgr_rs.exe
+Taskmgr_old.exe
+Taskmgr_new.exe
 screenshot_running.png
 *.pdb
 *.zip

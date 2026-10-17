@@ -1806,6 +1806,7 @@ pub struct Settings {
     pub always_on_top: bool,
     pub paused: bool,
     pub taskmgr_replaced: bool,
+    pub show_shortcuts_dialog: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -1814,6 +1815,7 @@ impl Default for Settings {
             always_on_top: false,
             paused: false,
             taskmgr_replaced: native::is_taskmgr_replaced(),
+            show_shortcuts_dialog: false,
         }
     }
 }
@@ -2120,7 +2122,171 @@ pub fn settings_ui(
                             }
                         }
                     });
+
+                ui.add_space(12.0);
+
+                // Card: Atalhos de Teclado
+                egui::Frame::new()
+                    .fill(theme::PANEL_BG)
+                    .corner_radius(8.0)
+                    .stroke(Stroke::new(1.0, theme::GRID_LINE))
+                    .inner_margin(egui::Margin::symmetric(16, 14))
+                    .show(ui, |ui| {
+                        ui.set_min_width(card_w);
+                        ui.label(
+                            egui::RichText::new("Atalhos de Teclado Rápidos")
+                                .size(14.5)
+                                .strong(),
+                        );
+                        ui.label(
+                            egui::RichText::new(
+                                "Visualize todos os atalhos de teclado disponíveis no TaskMgr Rs para navegar entre abas e gerenciar processos com velocidade máxima.",
+                            )
+                            .size(12.0)
+                            .color(theme::TEXT_DIM),
+                        );
+                        ui.add_space(8.0);
+                        if theme::fluent_button_ex(
+                            ui,
+                            "\u{E765}",
+                            Some(theme::ACCENT),
+                            "Ver Atalhos de Teclado",
+                            true,
+                            BtnKind::Primary,
+                        )
+                        .clicked()
+                        {
+                            s.show_shortcuts_dialog = true;
+                        }
+                    });
             });
         });
     });
+
+    if s.show_shortcuts_dialog {
+        shortcuts_modal_dialog(ui.ctx(), &mut s.show_shortcuts_dialog);
+    }
+}
+
+pub fn shortcuts_modal_dialog(ctx: &egui::Context, open: &mut bool) {
+    let mut is_open = *open;
+    egui::Window::new("Atalhos de Teclado — Gerenciador de Tarefas")
+        .open(&mut is_open)
+        .default_size([680.0, 520.0])
+        .resizable(true)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("Atalhos rápidos para produtividade e inspeção de sistema:")
+                    .size(13.0)
+                    .color(theme::TEXT_DIM),
+            );
+            ui.add_space(6.0);
+
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                let sections: [(&str, &[(&str, &str)]); 5] = [
+                    (
+                        "Navegação Rápida entre Abas",
+                        &[
+                            ("Ctrl + 1", "Aba Processos"),
+                            ("Ctrl + 2", "Aba Desempenho"),
+                            ("Ctrl + 3", "Aba Histórico de Aplicativos"),
+                            ("Ctrl + 4", "Aba Aplicativos de Inicialização"),
+                            ("Ctrl + 5", "Aba Usuários"),
+                            ("Ctrl + 6", "Aba Detalhes"),
+                            ("Ctrl + 7", "Aba Serviços"),
+                            ("Ctrl + 8", "Aba Logon (Sysinternals Autoruns)"),
+                            ("Ctrl + 9", "Aba Tarefas Agendadas (Sysinternals Autoruns)"),
+                            ("Ctrl + 0 / Ctrl + ,", "Aba Configurações"),
+                        ],
+                    ),
+                    (
+                        "Processos e Diagnóstico",
+                        &[
+                            ("Ctrl + D", "Alternar painel inferior de Módulos (DLLs carregadas)"),
+                            ("Ctrl + H", "Alternar painel inferior de Handles Abertos"),
+                            ("Ctrl + F", "Localizar Handle, Arquivo Bloqueado (Lock) ou DLL"),
+                            ("Delete", "Finalizar o processo ou tarefa atualmente selecionada"),
+                            ("Ctrl + N", "Criar nova tarefa (Executar...)"),
+                        ],
+                    ),
+                    (
+                        "Aba Desempenho",
+                        &[
+                            ("Ctrl + L", "Alternar entre Gráfico Geral e Visão por Processadores Lógicos"),
+                        ],
+                    ),
+                    (
+                        "Logon e Tarefas Agendadas (Autoruns)",
+                        &[
+                            ("Ctrl + M", "Alternar filtro 'Ocultar Entradas da Microsoft'"),
+                        ],
+                    ),
+                    (
+                        "Geral e Sistema",
+                        &[
+                            ("F5", "Atualizar todos os contadores e dados do sistema"),
+                            ("F1", "Abrir esta tela de Atalhos de Teclado"),
+                            ("Ctrl + Shift + Esc", "Abrir o Gerenciador de Tarefas"),
+                        ],
+                    ),
+                ];
+
+                for (sec_title, rows) in sections {
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(sec_title)
+                            .size(13.5)
+                            .strong()
+                            .color(theme::ACCENT),
+                    );
+                    ui.separator();
+                    egui::Grid::new(sec_title)
+                        .striped(true)
+                        .min_col_width(180.0)
+                        .show(ui, |ui| {
+                            for &(keys, desc) in rows {
+                                ui.horizontal(|ui| {
+                                    let parts: Vec<&str> = keys.split(" / ").collect();
+                                    for (p_idx, &p) in parts.iter().enumerate() {
+                                        if p_idx > 0 {
+                                            ui.label(egui::RichText::new("ou").size(11.0).color(theme::TEXT_DIM));
+                                        }
+                                        let subparts: Vec<&str> = p.split(" + ").collect();
+                                        for &sub in &subparts {
+                                            let (badge_rect, _) = ui.allocate_exact_size(
+                                                egui::vec2((sub.len() as f32 * 7.5 + 14.0).max(28.0), 20.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(
+                                                badge_rect,
+                                                4.0,
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                                            );
+                                            ui.painter().rect_stroke(
+                                                badge_rect,
+                                                4.0,
+                                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 40)),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            ui.painter().text(
+                                                badge_rect.center(),
+                                                Align2::CENTER_CENTER,
+                                                sub,
+                                                FontId::monospace(11.0),
+                                                theme::TEXT,
+                                            );
+                                        }
+                                    }
+                                });
+                                ui.label(egui::RichText::new(desc).size(12.5));
+                                ui.end_row();
+                            }
+                        });
+                }
+                ui.add_space(16.0);
+            });
+        });
+    *open = is_open;
 }

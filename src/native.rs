@@ -1611,3 +1611,418 @@ pub fn verify_file_signature(path: &str) -> bool {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct ProcessHandleItem {
+    pub handle_val: usize,
+    pub type_name: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct UnifiedSearchResult {
+    pub pid: u32,
+    pub proc_name: String,
+    pub item_type: String, // "DLL", "Arquivo", "Chave", "Handle"
+    pub handle_val: Option<usize>,
+    #[allow(dead_code)]
+    pub name: String,
+    pub path: String,
+}
+
+#[repr(C)]
+struct UNICODE_STRING {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+#[repr(C)]
+struct SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX {
+    object: *mut c_void,
+    unique_process_id: usize,
+    handle_value: usize,
+    granted_access: u32,
+    creator_back_trace_index: u16,
+    object_type_index: u16,
+    handle_attributes: u32,
+    reserved: u32,
+}
+
+#[repr(C)]
+struct SYSTEM_HANDLE_INFORMATION_EX {
+    number_of_handles: usize,
+    reserved: usize,
+}
+
+/// Enumerate all open handles (files, registry keys, synchronization objects, etc.) for a specific PID.
+pub fn get_process_handles(pid: u32) -> Vec<ProcessHandleItem> {
+    use windows::Win32::Foundation::{CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE};
+    use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_DISK, FILE_NAME_NORMALIZED};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE};
+    use windows::core::s;
+
+    let mut result = Vec::new();
+    if pid <= 4 {
+        return result;
+    }
+
+    unsafe {
+        let Ok(ntdll) = GetModuleHandleA(s!("ntdll.dll")) else {
+            return result;
+        };
+        let Some(ntqsi) = GetProcAddress(ntdll, s!("NtQuerySystemInformation")) else {
+            return result;
+        };
+        let Some(ntqo) = GetProcAddress(ntdll, s!("NtQueryObject")) else {
+            return result;
+        };
+
+        type NtQuerySystemInformationFn = unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
+        type NtQueryObjectFn = unsafe extern "system" fn(HANDLE, u32, *mut c_void, u32, *mut u32) -> i32;
+
+        let query_system_info: NtQuerySystemInformationFn = std::mem::transmute(ntqsi);
+        let query_object: NtQueryObjectFn = std::mem::transmute(ntqo);
+
+        // SystemExtendedHandleInformation = 64
+        let mut buf_size = 1024 * 1024 * 2; // 2MB start
+        let mut buf: Vec<u8> = vec![0; buf_size];
+        let mut needed = 0u32;
+
+        loop {
+            let status = query_system_info(64, buf.as_mut_ptr() as *mut c_void, buf_size as u32, &mut needed);
+            if status == 0 {
+                break;
+            } else if (status as u32) == 0xC0000004 && buf_size < 32 * 1024 * 1024 {
+                // STATUS_INFO_LENGTH_MISMATCH
+                buf_size = ((needed as usize) + 65536).max(buf_size * 2);
+                buf.resize(buf_size, 0);
+            } else {
+                return result;
+            }
+        }
+
+        let snap = &*(buf.as_ptr() as *const SYSTEM_HANDLE_INFORMATION_EX);
+        let count = snap.number_of_handles;
+        let entries_ptr = buf.as_ptr().add(std::mem::size_of::<SYSTEM_HANDLE_INFORMATION_EX>())
+            as *const SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX;
+
+        let Ok(h_proc) = OpenProcess(PROCESS_DUP_HANDLE, false, pid) else {
+            return result;
+        };
+        let current_proc = GetCurrentProcess();
+
+        let entries = std::slice::from_raw_parts(entries_ptr, count);
+        let mut type_buf = vec![0u8; 4096];
+        let mut name_buf = vec![0u8; 8192];
+        let mut path_buf = [0u16; 1024];
+
+        for entry in entries {
+            if entry.unique_process_id != (pid as usize) {
+                continue;
+            }
+
+            let mut dup_h = HANDLE::default();
+            let dup_ok = DuplicateHandle(
+                h_proc,
+                HANDLE(entry.handle_value as *mut c_void),
+                current_proc,
+                &mut dup_h,
+                0,
+                false,
+                DUPLICATE_SAME_ACCESS,
+            );
+
+            if dup_ok.is_err() || dup_h.is_invalid() || dup_h.0.is_null() {
+                continue;
+            }
+
+            // 1. Query Object Type Name (ObjectTypeInformation = 2)
+            let mut ret_len = 0u32;
+            let type_status = query_object(
+                dup_h,
+                2,
+                type_buf.as_mut_ptr() as *mut c_void,
+                type_buf.len() as u32,
+                &mut ret_len,
+            );
+
+            let type_name = if type_status == 0 {
+                let ustr = &*(type_buf.as_ptr() as *const UNICODE_STRING);
+                if !ustr.buffer.is_null() && ustr.length > 0 {
+                    let slice = std::slice::from_raw_parts(ustr.buffer, (ustr.length / 2) as usize);
+                    String::from_utf16_lossy(slice)
+                } else {
+                    "Desconhecido".to_string()
+                }
+            } else {
+                "Desconhecido".to_string()
+            };
+
+            // 2. Query Object Name safely
+            let mut name = String::new();
+            if type_name == "File" {
+                let ftype = GetFileType(dup_h);
+                if ftype == FILE_TYPE_DISK {
+                    // Safe Win32 call, avoids hanging on named pipes!
+                    let len = windows::Win32::Storage::FileSystem::GetFinalPathNameByHandleW(
+                        dup_h,
+                        &mut path_buf,
+                        FILE_NAME_NORMALIZED,
+                    );
+                    if len > 0 && (len as usize) < path_buf.len() {
+                        let mut p = String::from_utf16_lossy(&path_buf[..len as usize]);
+                        if let Some(stripped) = p.strip_prefix(r"\\?\") {
+                            p = stripped.to_string();
+                        }
+                        name = p;
+                    }
+                } else if ftype.0 == 3 {
+                    // FILE_TYPE_PIPE
+                    name = "Named Pipe / Comunicação IPC".to_string();
+                } else if ftype.0 == 2 {
+                    // FILE_TYPE_CHAR
+                    name = "Console / Comunicação Serial".to_string();
+                }
+            } else if type_name == "Key" {
+                let name_status = query_object(
+                    dup_h,
+                    1,
+                    name_buf.as_mut_ptr() as *mut c_void,
+                    name_buf.len() as u32,
+                    &mut ret_len,
+                );
+                if name_status == 0 {
+                    let ustr = &*(name_buf.as_ptr() as *const UNICODE_STRING);
+                    if !ustr.buffer.is_null() && ustr.length > 0 {
+                        let slice = std::slice::from_raw_parts(ustr.buffer, (ustr.length / 2) as usize);
+                        let raw = String::from_utf16_lossy(slice);
+                        if let Some(sub) = raw.strip_prefix(r"\REGISTRY\MACHINE\") {
+                            name = format!("HKLM\\{sub}");
+                        } else if let Some(sub) = raw.strip_prefix(r"\REGISTRY\USER\") {
+                            name = format!("HKCU\\{sub}");
+                        } else {
+                            name = raw;
+                        }
+                    }
+                }
+            } else if !type_name.is_empty() && type_name != "Desconhecido" {
+                let name_status = query_object(
+                    dup_h,
+                    1,
+                    name_buf.as_mut_ptr() as *mut c_void,
+                    name_buf.len() as u32,
+                    &mut ret_len,
+                );
+                if name_status == 0 {
+                    let ustr = &*(name_buf.as_ptr() as *const UNICODE_STRING);
+                    if !ustr.buffer.is_null() && ustr.length > 0 {
+                        let slice = std::slice::from_raw_parts(ustr.buffer, (ustr.length / 2) as usize);
+                        name = String::from_utf16_lossy(slice);
+                    }
+                }
+            }
+
+            let _ = CloseHandle(dup_h);
+
+            result.push(ProcessHandleItem {
+                handle_val: entry.handle_value,
+                type_name,
+                name,
+            });
+        }
+
+        let _ = CloseHandle(h_proc);
+    }
+
+    result.sort_by(|a, b| a.type_name.cmp(&b.type_name).then(a.name.cmp(&b.name)));
+    result
+}
+
+/// Close a handle inside a target remote process (Process Explorer "Close Handle" feature).
+pub fn close_remote_handle(pid: u32, handle_val: usize) -> Result<(), String> {
+    use windows::Win32::Foundation::{CloseHandle, DuplicateHandle, DUPLICATE_CLOSE_SOURCE, HANDLE};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE};
+
+    unsafe {
+        let h_proc = OpenProcess(PROCESS_DUP_HANDLE, false, pid)
+            .map_err(|e| format!("Falha ao abrir processo {pid}: {e}"))?;
+        let mut dup_h = HANDLE::default();
+        let res = DuplicateHandle(
+            h_proc,
+            HANDLE(handle_val as *mut c_void),
+            GetCurrentProcess(),
+            &mut dup_h,
+            0,
+            false,
+            DUPLICATE_CLOSE_SOURCE,
+        );
+        let _ = CloseHandle(dup_h);
+        let _ = CloseHandle(h_proc);
+        res.map_err(|e| format!("Falha ao fechar handle remoto: {e}"))
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RM_UNIQUE_PROCESS {
+    dw_process_id: u32,
+    process_start_time: windows::Win32::Foundation::FILETIME,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RM_PROCESS_INFO {
+    process: RM_UNIQUE_PROCESS,
+    str_app_name: [u16; 256],
+    str_service_short_name: [u16; 64],
+    application_type: u32,
+    app_status: u32,
+    ts_session_id: u32,
+    b_restartable: i32,
+}
+
+/// Uses the Windows Restart Manager API (rstrtmgr.dll) to detect processes locking a specific file on disk.
+pub fn find_processes_locking_file(file_path: &str) -> Vec<(u32, String)> {
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::core::{s, PCWSTR};
+
+    let mut results = Vec::new();
+    if file_path.is_empty() {
+        return results;
+    }
+
+    unsafe {
+        let rstrtmgr_wide: Vec<u16> = "rstrtmgr.dll\0".encode_utf16().collect();
+        let Ok(h_mod) = LoadLibraryW(PCWSTR(rstrtmgr_wide.as_ptr())) else {
+            return results;
+        };
+
+        let Some(p_start) = GetProcAddress(h_mod, s!("RmStartSession")) else { return results; };
+        let Some(p_reg) = GetProcAddress(h_mod, s!("RmRegisterResources")) else { return results; };
+        let Some(p_list) = GetProcAddress(h_mod, s!("RmGetList")) else { return results; };
+        let Some(p_end) = GetProcAddress(h_mod, s!("RmEndSession")) else { return results; };
+
+        type RmStartSessionFn = unsafe extern "system" fn(*mut u32, u32, *mut u16) -> u32;
+        type RmRegisterResourcesFn = unsafe extern "system" fn(u32, u32, *const *const u16, u32, *const c_void, u32, *const c_void) -> u32;
+        type RmGetListFn = unsafe extern "system" fn(u32, *mut u32, *mut u32, *mut RM_PROCESS_INFO, *mut u32) -> u32;
+        type RmEndSessionFn = unsafe extern "system" fn(u32) -> u32;
+
+        let rm_start: RmStartSessionFn = std::mem::transmute(p_start);
+        let rm_register: RmRegisterResourcesFn = std::mem::transmute(p_reg);
+        let rm_get_list: RmGetListFn = std::mem::transmute(p_list);
+        let rm_end: RmEndSessionFn = std::mem::transmute(p_end);
+
+        let mut session_handle = 0u32;
+        let mut session_key = [0u16; 32];
+        if rm_start(&mut session_handle, 0, session_key.as_mut_ptr()) != 0 {
+            return results;
+        }
+
+        let wide_path: Vec<u16> = file_path.encode_utf16().chain(std::iter::once(0)).collect();
+        let file_ptrs = [wide_path.as_ptr()];
+        if rm_register(session_handle, 1, file_ptrs.as_ptr(), 0, std::ptr::null(), 0, std::ptr::null()) == 0 {
+            let mut proc_info_needed = 0u32;
+            let mut proc_info_count = 0u32;
+            let mut reboot_reasons = 0u32;
+
+            // First call gets count
+            let _ = rm_get_list(session_handle, &mut proc_info_needed, &mut proc_info_count, std::ptr::null_mut(), &mut reboot_reasons);
+            if proc_info_needed > 0 {
+                let mut proc_infos: Vec<RM_PROCESS_INFO> = vec![std::mem::zeroed(); proc_info_needed as usize];
+                proc_info_count = proc_info_needed;
+                if rm_get_list(session_handle, &mut proc_info_needed, &mut proc_info_count, proc_infos.as_mut_ptr(), &mut reboot_reasons) == 0 {
+                    for pi in &proc_infos[..proc_info_count as usize] {
+                        let name_len = pi.str_app_name.iter().position(|&c| c == 0).unwrap_or(pi.str_app_name.len());
+                        let app_name = String::from_utf16_lossy(&pi.str_app_name[..name_len]);
+                        results.push((pi.process.dw_process_id, app_name));
+                    }
+                }
+            }
+        }
+
+        let _ = rm_end(session_handle);
+    }
+
+    results
+}
+
+/// Unified search across DLL modules and open handles (File Lock Finder / Find Handle or DLL).
+pub fn search_handles_and_modules(
+    query: &str,
+    sys_pids: &[(u32, String)],
+) -> Vec<UnifiedSearchResult> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+
+    let mut results = Vec::new();
+
+    // 1. If it's a specific file path on disk, invoke Restart Manager for instant lock detection
+    if std::path::Path::new(query.trim()).exists() {
+        let locking = find_processes_locking_file(query.trim());
+        for (pid, app_name) in locking {
+            let proc_name = sys_pids.iter().find(|p| p.0 == pid).map(|p| p.1.clone()).unwrap_or(app_name);
+            results.push(UnifiedSearchResult {
+                pid,
+                proc_name,
+                item_type: "Bloqueio de Arquivo (Lock)".to_string(),
+                handle_val: None,
+                name: std::path::Path::new(query.trim()).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default(),
+                path: query.trim().to_string(),
+            });
+        }
+    }
+
+    // 2. Search loaded DLL modules
+    let mod_results = search_modules_across_processes(&q, sys_pids);
+    for m in mod_results {
+        results.push(UnifiedSearchResult {
+            pid: m.pid,
+            proc_name: m.proc_name,
+            item_type: "Módulo (DLL)".to_string(),
+            handle_val: None,
+            name: m.module_name,
+            path: m.path,
+        });
+    }
+
+    // 3. Search open handles for top active processes
+    for &(pid, ref proc_name) in sys_pids {
+        if pid <= 4 {
+            continue;
+        }
+        let handles = get_process_handles(pid);
+        for h in handles {
+            if !h.name.is_empty() && (h.name.to_lowercase().contains(&q) || h.type_name.to_lowercase().contains(&q)) {
+                let badge = match h.type_name.as_str() {
+                    "File" => "Arquivo",
+                    "Key" => "Chave do Registro",
+                    "Mutant" => "Mutex",
+                    "Event" => "Evento",
+                    "Section" => "Seção de Memória",
+                    other => other,
+                };
+                results.push(UnifiedSearchResult {
+                    pid,
+                    proc_name: proc_name.clone(),
+                    item_type: badge.to_string(),
+                    handle_val: Some(h.handle_val),
+                    name: if h.name.len() > 60 {
+                        std::path::Path::new(&h.name)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| h.name.clone())
+                    } else {
+                        h.name.clone()
+                    },
+                    path: h.name,
+                });
+            }
+        }
+    }
+
+    results
+}
+
