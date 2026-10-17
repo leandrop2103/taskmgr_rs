@@ -6,6 +6,7 @@ mod native;
 mod perf;
 mod procexp_props;
 mod procs;
+mod resmon;
 mod tabs;
 mod theme;
 mod updater;
@@ -23,6 +24,8 @@ const APP_ICON_RGBA: &[u8] = include_bytes!("../assets/app_icon_64.rgba");
 pub enum Tab {
     Processes,
     Performance,
+    ResmonMemory,
+    ResmonDisk,
     History,
     Startup,
     Users,
@@ -34,9 +37,11 @@ pub enum Tab {
 }
 
 impl Tab {
-    const ALL: [(Tab, &'static str, &'static str); 9] = [
+    const ALL: [(Tab, &'static str, &'static str); 11] = [
         (Tab::Processes, "\u{EDA2}", "Processos"),
         (Tab::Performance, "\u{E9D9}", "Desempenho"),
+        (Tab::ResmonMemory, "\u{E964}", "Memória (ResMon)"),
+        (Tab::ResmonDisk, "\u{EDA4}", "Disco (ResMon)"),
         (Tab::History, "\u{E81C}", "Histórico de aplicativos"),
         (Tab::Startup, "\u{F156}", "Aplicativos de inicialização"),
         (Tab::Users, "\u{E716}", "Usuários"),
@@ -78,6 +83,8 @@ pub struct App {
     new_task_admin: bool,
     props_win: Option<procexp_props::ProcPropsWindow>,
     dll_props_win: Option<procexp_props::DllPropsWindow>,
+    resmon_mem: resmon::ResmonMemoryState,
+    resmon_disk: resmon::ResmonDiskState,
 }
 
 impl App {
@@ -133,6 +140,8 @@ impl App {
             new_task_admin: true,
             props_win: None,
             dll_props_win: None,
+            resmon_mem: resmon::ResmonMemoryState::default(),
+            resmon_disk: resmon::ResmonDiskState::default(),
         };
         app.refresh();
         app
@@ -165,6 +174,8 @@ impl App {
         self.procs
             .update(&self.sys, self.last_dt, &self.gpu, disk_act, net_mbps);
         self.history.update(&self.sys, self.last_dt);
+        self.resmon_mem.update(&self.sys);
+        self.resmon_disk.update(&self.sys, &self.disks, disk_act);
     }
 
     fn set_toast(&mut self, t: Option<String>) {
@@ -214,13 +225,13 @@ impl eframe::App for App {
             }
             if i.key_pressed(egui::Key::Num1) { Some(Tab::Processes) }
             else if i.key_pressed(egui::Key::Num2) { Some(Tab::Performance) }
-            else if i.key_pressed(egui::Key::Num3) { Some(Tab::History) }
-            else if i.key_pressed(egui::Key::Num4) { Some(Tab::Startup) }
-            else if i.key_pressed(egui::Key::Num5) { Some(Tab::Users) }
-            else if i.key_pressed(egui::Key::Num6) { Some(Tab::Details) }
-            else if i.key_pressed(egui::Key::Num7) { Some(Tab::Services) }
-            else if i.key_pressed(egui::Key::Num8) { Some(Tab::Logon) }
-            else if i.key_pressed(egui::Key::Num9) { Some(Tab::ScheduledTasks) }
+            else if i.key_pressed(egui::Key::Num3) { Some(Tab::ResmonMemory) }
+            else if i.key_pressed(egui::Key::Num4) { Some(Tab::ResmonDisk) }
+            else if i.key_pressed(egui::Key::Num5) { Some(Tab::History) }
+            else if i.key_pressed(egui::Key::Num6) { Some(Tab::Startup) }
+            else if i.key_pressed(egui::Key::Num7) { Some(Tab::Users) }
+            else if i.key_pressed(egui::Key::Num8) { Some(Tab::Details) }
+            else if i.key_pressed(egui::Key::Num9) { Some(Tab::Services) }
             else if i.key_pressed(egui::Key::Num0) || i.key_pressed(egui::Key::Comma) { Some(Tab::Settings) }
             else { None }
         });
@@ -436,6 +447,8 @@ impl eframe::App for App {
                     }
                 }
                 Tab::Performance => self.perf.ui(ui, &self.sys, &self.gpu, &mut want_new_task),
+                Tab::ResmonMemory => self.resmon_mem.ui(ui, &self.search),
+                Tab::ResmonDisk => self.resmon_disk.ui(ui, &self.search),
                 Tab::History => self.history.ui(ui, &self.search),
                 Tab::Startup => self.startup.ui(ui, &self.search, &mut toast),
                 Tab::Users => self.users_tab.ui(ui, &self.sys, &self.users, self.last_dt),
