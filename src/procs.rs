@@ -17,6 +17,7 @@ pub fn draw_mini_sparkline(
     rect: Rect,
     history: &std::collections::VecDeque<f32>,
     color: Color32,
+    min_max: f32,
 ) {
     if history.is_empty() {
         return;
@@ -24,7 +25,7 @@ pub fn draw_mini_sparkline(
     let n = history.len();
     let step_x = rect.width() / (n.saturating_sub(1).max(1) as f32);
     let mut points: Vec<Pos2> = Vec::with_capacity(n);
-    let mut max_val = 15.0f32;
+    let mut max_val = min_max;
     for &v in history {
         if v > max_val {
             max_val = v;
@@ -340,8 +341,9 @@ pub struct ProcState {
     pub find_handle_query: String,
     pub find_unified_results: Vec<native::UnifiedSearchResult>,
     pub all_raw_procs: Vec<Proc>,
-    pub proc_cpu_histories: HashMap<u32, VecDeque<f32>>,
-    pub group_cpu_histories: HashMap<String, VecDeque<f32>>,
+    pub show_column_charts: bool,
+    pub proc_histories: HashMap<u32, [VecDeque<f32>; 5]>,
+    pub group_histories: HashMap<String, [VecDeque<f32>; 5]>,
 }
 
 impl Default for ProcState {
@@ -409,8 +411,9 @@ impl Default for ProcState {
             find_handle_query: String::new(),
             find_unified_results: Vec::new(),
             all_raw_procs: Vec::new(),
-            proc_cpu_histories: HashMap::new(),
-            group_cpu_histories: HashMap::new(),
+            show_column_charts: true,
+            proc_histories: HashMap::new(),
+            group_histories: HashMap::new(),
         }
     }
 }
@@ -488,32 +491,44 @@ impl ProcState {
         self.prev_other_io = new_prev_io;
         self.all_raw_procs = raw_procs;
 
-        // Real-time CPU sparkline ring buffers (last 16 samples)
+        // Real-time sparkline ring buffers for all metrics (CPU, Mem, Disk, Net, GPU)
         for p in &self.all_raw_procs {
-            let hist = self.proc_cpu_histories.entry(p.pid).or_insert_with(|| {
-                let mut d = VecDeque::with_capacity(16);
-                for _ in 0..16 { d.push_back(0.0); }
-                d
+            let mem_mb = p.mem as f32 / 1024.0 / 1024.0;
+            let vals = [p.cpu, mem_mb, p.disk, p.net, p.gpu];
+            let entry = self.proc_histories.entry(p.pid).or_insert_with(|| {
+                std::array::from_fn(|_| {
+                    let mut d = VecDeque::with_capacity(16);
+                    for _ in 0..16 { d.push_back(0.0); }
+                    d
+                })
             });
-            if hist.len() >= 16 {
-                hist.pop_front();
+            for (idx, &v) in vals.iter().enumerate() {
+                if entry[idx].len() >= 16 {
+                    entry[idx].pop_front();
+                }
+                entry[idx].push_back(v);
             }
-            hist.push_back(p.cpu);
         }
         for g in map.values() {
-            let hist = self.group_cpu_histories.entry(g.exe.clone()).or_insert_with(|| {
-                let mut d = VecDeque::with_capacity(16);
-                for _ in 0..16 { d.push_back(0.0); }
-                d
+            let mem_mb = g.mem as f32 / 1024.0 / 1024.0;
+            let vals = [g.cpu, mem_mb, g.disk, g.net, g.gpu];
+            let entry = self.group_histories.entry(g.exe.clone()).or_insert_with(|| {
+                std::array::from_fn(|_| {
+                    let mut d = VecDeque::with_capacity(16);
+                    for _ in 0..16 { d.push_back(0.0); }
+                    d
+                })
             });
-            if hist.len() >= 16 {
-                hist.pop_front();
+            for (idx, &v) in vals.iter().enumerate() {
+                if entry[idx].len() >= 16 {
+                    entry[idx].pop_front();
+                }
+                entry[idx].push_back(v);
             }
-            hist.push_back(g.cpu);
         }
-        if self.proc_cpu_histories.len() > self.all_raw_procs.len() + 100 {
+        if self.proc_histories.len() > self.all_raw_procs.len() + 100 {
             let active_pids: HashSet<u32> = self.all_raw_procs.iter().map(|p| p.pid).collect();
-            self.proc_cpu_histories.retain(|pid, _| active_pids.contains(pid));
+            self.proc_histories.retain(|pid, _| active_pids.contains(pid));
         }
 
         let mut groups: Vec<Group> = map.into_values().collect();
@@ -645,6 +660,7 @@ impl ProcState {
 
         page_header(ui, "Processos", |ui| {
             ui.menu_button("•••", |ui| {
+                ui.checkbox(&mut self.show_column_charts, "Exibir minigráficos nas colunas");
                 ui.checkbox(&mut self.procexp_colors, "Cores do Process Explorer");
                 if self.procexp_colors {
                     ui.separator();
@@ -2037,25 +2053,37 @@ impl ProcState {
                         let clip_cell = cell.shrink2(egui::vec2(3.0, 1.0));
                         let p_cell = p.with_clip_rect(clip_cell);
 
-                        // Real-time mini CPU sparkline (Windows 11 Fluent style)
-                        if m == 0 && cell.width() >= 64.0 {
+                        // Real-time mini sparklines for all metric columns (Windows 11 Fluent style)
+                        if self.show_column_charts && cell.width() >= 64.0 {
                             let hist_opt = if target_pid > 0 {
-                                self.proc_cpu_histories.get(&target_pid)
+                                self.proc_histories.get(&target_pid).map(|arr| &arr[m])
                             } else {
-                                self.group_cpu_histories.get(&g_exe)
+                                self.group_histories.get(&g_exe).map(|arr| &arr[m])
                             };
                             if let Some(hist) = hist_opt {
+                                let (chart_color, min_max) = match m {
+                                    0 => (theme::ACCENT, 15.0f32),                        // CPU: Cyan/Blue
+                                    1 => (Color32::from_rgb(0xbb, 0x86, 0xfc), 50.0f32), // Mem: Purple/Violet
+                                    2 => (Color32::from_rgb(0x20, 0xdb, 0xb8), 1.0f32),  // Disk: Emerald Green
+                                    3 => (Color32::from_rgb(0xff, 0xa5, 0x00), 1.0f32),  // Net: Amber/Orange
+                                    4 => (Color32::from_rgb(0xf5, 0xc5, 0x18), 15.0f32), // GPU: Yellow/Gold
+                                    _ => (theme::ACCENT, 10.0f32),
+                                };
                                 let spark_w = 26.0f32;
                                 let spark_h = 13.0f32;
                                 let spark_rect = Rect::from_min_size(
                                     Pos2::new(cell.left() + 5.0, y - spark_h * 0.5),
                                     egui::vec2(spark_w, spark_h),
                                 );
-                                draw_mini_sparkline(&p_cell, spark_rect, hist, theme::ACCENT);
+                                draw_mini_sparkline(&p_cell, spark_rect, hist, chart_color, min_max);
                             }
                         }
 
-                        let max_val_w = (cell.width() - 12.0).max(10.0);
+                        let max_val_w = if self.show_column_charts && cell.width() >= 64.0 {
+                            (cell.width() - 36.0).max(10.0)
+                        } else {
+                            (cell.width() - 12.0).max(10.0)
+                        };
                         let val_trunc = ellipsize(ui, text, &font_normal, max_val_w);
                         p_cell.text(
                             Pos2::new(cell.right() - 8.0, y),
