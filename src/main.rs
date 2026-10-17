@@ -26,6 +26,7 @@ pub enum Tab {
     Performance,
     ResmonMemory,
     ResmonDisk,
+    ResmonNetwork,
     History,
     Startup,
     Users,
@@ -37,11 +38,12 @@ pub enum Tab {
 }
 
 impl Tab {
-    const ALL: [(Tab, &'static str, &'static str); 11] = [
+    const ALL: [(Tab, &'static str, &'static str); 12] = [
         (Tab::Processes, "\u{EDA2}", "Processos"),
         (Tab::Performance, "\u{E9D9}", "Desempenho"),
         (Tab::ResmonMemory, "\u{E964}", "Memória (ResMon)"),
         (Tab::ResmonDisk, "\u{EDA4}", "Disco (ResMon)"),
+        (Tab::ResmonNetwork, "\u{E774}", "Rede (ResMon)"),
         (Tab::History, "\u{E81C}", "Histórico de aplicativos"),
         (Tab::Startup, "\u{F156}", "Aplicativos de inicialização"),
         (Tab::Users, "\u{E716}", "Usuários"),
@@ -85,6 +87,9 @@ pub struct App {
     dll_props_win: Option<procexp_props::DllPropsWindow>,
     resmon_mem: resmon::ResmonMemoryState,
     resmon_disk: resmon::ResmonDiskState,
+    resmon_net: resmon::ResmonNetworkState,
+    mini_mode: bool,
+    saved_window_size: Option<egui::Vec2>,
 }
 
 impl App {
@@ -142,9 +147,34 @@ impl App {
             dll_props_win: None,
             resmon_mem: resmon::ResmonMemoryState::default(),
             resmon_disk: resmon::ResmonDiskState::default(),
+            resmon_net: resmon::ResmonNetworkState::default(),
+            mini_mode: false,
+            saved_window_size: None,
         };
         app.refresh();
         app
+    }
+
+    fn toggle_mini_mode(&mut self, ctx: &egui::Context) {
+        self.mini_mode = !self.mini_mode;
+        if self.mini_mode {
+            let cur_size = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
+            if let Some(sz) = cur_size {
+                if sz.x > 500.0 && sz.y > 350.0 {
+                    self.saved_window_size = Some(sz);
+                }
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(370.0, 290.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+        } else {
+            let restore = self.saved_window_size.unwrap_or(egui::vec2(1080.0, 680.0));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(restore));
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.settings.always_on_top {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            }));
+        }
     }
 
     fn refresh(&mut self) {
@@ -171,17 +201,185 @@ impl App {
             .push(&self.sys, &self.disks, &self.nets, &self.gpu, self.last_dt);
         let disk_act = self.perf.max_disk_active_pct();
         let net_mbps = self.perf.total_net_mbps();
+        let (net_rx_bps, net_tx_bps) = self.perf.total_net_rx_tx_bps();
         self.procs
             .update(&self.sys, self.last_dt, &self.gpu, disk_act, net_mbps);
         self.history.update(&self.sys, self.last_dt);
         self.resmon_mem.update(&self.sys);
         self.resmon_disk.update(&self.sys, &self.disks, disk_act);
+        self.resmon_net.update(&self.sys, net_rx_bps, net_tx_bps);
     }
 
     fn set_toast(&mut self, t: Option<String>) {
         if t.is_some() {
             self.toast = t;
             self.toast_at = Instant::now();
+        }
+    }
+
+    fn ui_mini_monitor(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut exit_mini = false;
+        let mut optimize_ram = false;
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::CONTENT_BG)
+                    .inner_margin(egui::Margin::symmetric(12, 10)),
+            )
+            .show(ui, |ui| {
+                // Header bar
+                ui.horizontal(|ui| {
+                    if let Some(tex) = &self.app_icon_tex {
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                        ui.painter().image(
+                            tex.id(),
+                            r,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
+                    }
+                    ui.label(
+                        egui::RichText::new("Mini-Monitor")
+                            .size(13.0)
+                            .strong()
+                            .color(theme::TEXT),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::action_button(ui, "\u{E740}", "Expandir", BtnKind::Accent, true)
+                            .on_hover_text("Voltar ao modo completo (Ctrl + M)")
+                            .clicked()
+                        {
+                            exit_mini = true;
+                        }
+                        if theme::action_button(ui, "\u{E945}", "Otimizar RAM", BtnKind::Default, true)
+                            .on_hover_text("Esvaziar Working Sets e limpar Cache Standby")
+                            .clicked()
+                        {
+                            optimize_ram = true;
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                let cpu_pct = self.sys.global_cpu_usage();
+                let mem_total = self.sys.total_memory().max(1);
+                let mem_used = self.sys.used_memory();
+                let mem_pct = (mem_used as f32 / mem_total as f32) * 100.0;
+                let mem_gb = mem_used as f32 / 1_073_741_824.0;
+                let mem_tot_gb = mem_total as f32 / 1_073_741_824.0;
+                let disk_pct = self.perf.max_disk_active_pct();
+                let (rx_bps, tx_bps) = self.perf.total_net_rx_tx_bps();
+                let net_kb = (rx_bps + tx_bps) as f32 / 1024.0;
+                let gpu_pct = self.gpu.total;
+
+                let rows: [(&str, String, f32, egui::Color32, Option<&std::collections::VecDeque<f32>>); 5] = [
+                    (
+                        "CPU",
+                        format!("{:.0}%", cpu_pct),
+                        cpu_pct,
+                        theme::CPU_COLOR,
+                        Some(self.perf.cpu_history()),
+                    ),
+                    (
+                        "RAM",
+                        format!("{:.0}% ({:.1}/{:.0} GB)", mem_pct, mem_gb, mem_tot_gb),
+                        mem_pct,
+                        theme::MEM_COLOR,
+                        Some(self.perf.mem_history()),
+                    ),
+                    (
+                        "Disco",
+                        format!("{:.0}% Ativo", disk_pct),
+                        disk_pct,
+                        theme::DISK_COLOR,
+                        None,
+                    ),
+                    (
+                        "Rede",
+                        if net_kb >= 1024.0 {
+                            format!("{:.1} MB/s", net_kb / 1024.0)
+                        } else {
+                            format!("{:.0} KB/s", net_kb)
+                        },
+                        (net_kb / 5120.0 * 100.0).clamp(0.0, 100.0),
+                        theme::NET_COLOR,
+                        None,
+                    ),
+                    (
+                        "GPU",
+                        format!("{:.0}%", gpu_pct),
+                        gpu_pct,
+                        theme::GPU_COLOR,
+                        Some(self.perf.gpu_history()),
+                    ),
+                ];
+
+                for (label, val_str, pct, color, hist_opt) in rows {
+                    let avail_w = ui.available_width();
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(avail_w, 34.0), egui::Sense::hover());
+                    let p = ui.painter_at(rect);
+
+                    p.rect_filled(rect, 5.0, theme::PANEL_BG);
+                    p.rect_stroke(
+                        rect,
+                        5.0,
+                        egui::Stroke::new(1.0, theme::BORDER),
+                        egui::StrokeKind::Inside,
+                    );
+
+                    // Left label & value
+                    p.text(
+                        egui::pos2(rect.left() + 10.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        label,
+                        egui::FontId::proportional(12.5),
+                        color,
+                    );
+                    p.text(
+                        egui::pos2(rect.left() + 58.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        &val_str,
+                        egui::FontId::proportional(12.0),
+                        theme::TEXT,
+                    );
+
+                    // Right sparkline or progress bar
+                    let bar_rect = egui::Rect::from_min_max(
+                        egui::pos2((rect.right() - 125.0).max(rect.left() + 165.0), rect.top() + 5.0),
+                        egui::pos2(rect.right() - 8.0, rect.bottom() - 5.0),
+                    );
+                    if let Some(hist) = hist_opt {
+                        procs::draw_mini_sparkline(&p, bar_rect, hist, color, 100.0);
+                    } else {
+                        p.rect_filled(bar_rect, 3.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 12));
+                        let fill_w = bar_rect.width() * (pct / 100.0).clamp(0.0, 1.0);
+                        if fill_w > 1.0 {
+                            let fill_r = egui::Rect::from_min_size(bar_rect.min, egui::vec2(fill_w, bar_rect.height()));
+                            p.rect_filled(fill_r, 3.0, color.linear_multiply(0.65));
+                        }
+                    }
+
+                    ui.add_space(4.0);
+                }
+
+                if let Some(t) = &self.toast {
+                    ui.add_space(2.0);
+                    ui.label(egui::RichText::new(t).size(11.0).color(theme::ACCENT));
+                }
+            });
+
+        if optimize_ram {
+            let pids: Vec<u32> = self.sys.processes().keys().map(|p| p.as_u32()).collect();
+            let (freed, count) = native::optimize_system_memory(&pids, true);
+            let freed_mb = freed / (1024 * 1024);
+            self.set_toast(Some(format!("RAM otimizada: ~{freed_mb} MB liberados ({count} processos)")));
+        }
+        if exit_mini {
+            self.toggle_mini_mode(ctx);
         }
     }
 }
@@ -200,10 +398,21 @@ impl eframe::App for App {
             ctx.request_repaint_after(next_in);
         }
 
-        // Global keyboard shortcuts: F1 (Help/Shortcuts), F5 (Refresh), Ctrl+N (New Task), Ctrl+1..9 (Tabs)
+        // Global keyboard shortcuts: F1 (Help/Shortcuts), F5 (Refresh), Ctrl+N (New Task), Ctrl+M (Mini-Monitor), Ctrl+1..9 (Tabs)
         if ui.input(|i| i.key_pressed(egui::Key::F1)) {
             self.settings.show_shortcuts_dialog = true;
         }
+        if ui.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::M)) {
+            self.toggle_mini_mode(&ctx);
+        }
+        if self.mini_mode {
+            if self.toast.is_some() && self.toast_at.elapsed() > Duration::from_secs(5) {
+                self.toast = None;
+            }
+            self.ui_mini_monitor(ui, &ctx);
+            return;
+        }
+
         if ui.input(|i| i.key_pressed(egui::Key::F5)) {
             self.refresh();
             match self.tab {
@@ -227,11 +436,11 @@ impl eframe::App for App {
             else if i.key_pressed(egui::Key::Num2) { Some(Tab::Performance) }
             else if i.key_pressed(egui::Key::Num3) { Some(Tab::ResmonMemory) }
             else if i.key_pressed(egui::Key::Num4) { Some(Tab::ResmonDisk) }
-            else if i.key_pressed(egui::Key::Num5) { Some(Tab::History) }
-            else if i.key_pressed(egui::Key::Num6) { Some(Tab::Startup) }
-            else if i.key_pressed(egui::Key::Num7) { Some(Tab::Users) }
-            else if i.key_pressed(egui::Key::Num8) { Some(Tab::Details) }
-            else if i.key_pressed(egui::Key::Num9) { Some(Tab::Services) }
+            else if i.key_pressed(egui::Key::Num5) { Some(Tab::ResmonNetwork) }
+            else if i.key_pressed(egui::Key::Num6) { Some(Tab::History) }
+            else if i.key_pressed(egui::Key::Num7) { Some(Tab::Startup) }
+            else if i.key_pressed(egui::Key::Num8) { Some(Tab::Users) }
+            else if i.key_pressed(egui::Key::Num9) { Some(Tab::Details) }
             else if i.key_pressed(egui::Key::Num0) || i.key_pressed(egui::Key::Comma) { Some(Tab::Settings) }
             else { None }
         });
@@ -265,6 +474,7 @@ impl eframe::App for App {
         }
 
         let upd_state = self.updater.current_status();
+        let mut trigger_mini = false;
 
         egui::Panel::top("title")
             .exact_size(46.0)
@@ -298,8 +508,8 @@ impl eframe::App for App {
                     );
 
                     let avail = ui.available_width();
-                    let box_w = 360.0f32.min((avail - 220.0).max(160.0));
-                    let pad = ((avail - box_w - 160.0) / 2.0).max(8.0);
+                    let box_w = 360.0f32.min((avail - 260.0).max(150.0));
+                    let pad = ((avail - box_w - 200.0) / 2.0).max(8.0);
                     ui.add_space(pad);
 
                     ui.add_sized(
@@ -310,6 +520,13 @@ impl eframe::App for App {
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::action_button(ui, "\u{E73F}", "Mini-Monitor", BtnKind::Subtle, true)
+                            .on_hover_text("Alternar para o Modo Mini-Monitor Flutuante Always-on-Top (Ctrl + M)")
+                            .clicked()
+                        {
+                            trigger_mini = true;
+                        }
+
                         match &upd_state {
                             UpdateStatus::ReadyToRestart { version } => {
                                 if theme::fluent_button_ex(
@@ -355,6 +572,11 @@ impl eframe::App for App {
                     });
                 });
             });
+
+        if trigger_mini {
+            self.toggle_mini_mode(&ctx);
+            return;
+        }
 
         if self.toast.is_some() && self.toast_at.elapsed() > Duration::from_secs(5) {
             self.toast = None;
@@ -447,8 +669,30 @@ impl eframe::App for App {
                     }
                 }
                 Tab::Performance => self.perf.ui(ui, &self.sys, &self.gpu, &mut want_new_task),
-                Tab::ResmonMemory => self.resmon_mem.ui(ui, &self.search),
-                Tab::ResmonDisk => self.resmon_disk.ui(ui, &self.search),
+                Tab::ResmonMemory => {
+                    self.resmon_mem.ui(ui, &self.search, &mut toast);
+                    if let Some(pid) = self.resmon_mem.open_props_pid.take() {
+                        self.props_win = Some(procexp_props::ProcPropsWindow::open_for(
+                            pid, &self.sys, &ctx,
+                        ));
+                    }
+                }
+                Tab::ResmonDisk => {
+                    self.resmon_disk.ui(ui, &self.search, &mut toast);
+                    if let Some(pid) = self.resmon_disk.open_props_pid.take() {
+                        self.props_win = Some(procexp_props::ProcPropsWindow::open_for(
+                            pid, &self.sys, &ctx,
+                        ));
+                    }
+                }
+                Tab::ResmonNetwork => {
+                    self.resmon_net.ui(ui, &self.search, &mut toast);
+                    if let Some(pid) = self.resmon_net.open_props_pid.take() {
+                        self.props_win = Some(procexp_props::ProcPropsWindow::open_for(
+                            pid, &self.sys, &ctx,
+                        ));
+                    }
+                }
                 Tab::History => self.history.ui(ui, &self.search),
                 Tab::Startup => self.startup.ui(ui, &self.search, &mut toast),
                 Tab::Users => self.users_tab.ui(ui, &self.sys, &self.users, self.last_dt),
@@ -603,7 +847,7 @@ fn main() -> eframe::Result {
     native::enable_debug_privilege();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1080.0, 680.0])
-        .with_min_inner_size([720.0, 440.0])
+        .with_min_inner_size([340.0, 240.0])
         .with_title(format!("Gerenciador de Tarefas v{}", APP_VERSION));
 
     if APP_ICON_RGBA.len() == 64 * 64 * 4 {

@@ -2026,3 +2026,344 @@ pub fn search_handles_and_modules(
     results
 }
 
+// ============================================================================
+// RAM OPTIMIZER (EmptyWorkingSet & NtSetSystemInformation Standby Purge)
+// ============================================================================
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn K32EmptyWorkingSet(h_process: HANDLE) -> i32;
+    fn K32EnumDeviceDrivers(lp_image_base: *mut *mut c_void, cb: u32, lpcb_needed: *mut u32) -> i32;
+    fn K32GetDeviceDriverBaseNameW(image_base: *mut c_void, lp_base_name: *mut u16, n_size: u32) -> u32;
+    fn K32GetDeviceDriverFileNameW(image_base: *mut c_void, lp_filename: *mut u16, n_size: u32) -> u32;
+}
+
+#[link(name = "powrprof")]
+unsafe extern "system" {
+    fn PowerGetActiveScheme(user_root_power_key: *mut c_void, active_policy_guid: *mut *mut windows::core::GUID) -> u32;
+    fn PowerSetActiveScheme(user_root_power_key: *mut c_void, policy_guid: *const windows::core::GUID) -> u32;
+    fn PowerEnumerate(
+        root_power_key: *mut c_void,
+        scheme_guid: *const windows::core::GUID,
+        subgroup_of_power_settings_guid: *const windows::core::GUID,
+        access_flags: u32,
+        index: u32,
+        buffer: *mut u8,
+        buffer_size: *mut u32,
+    ) -> u32;
+    fn PowerReadFriendlyName(
+        root_power_key: *mut c_void,
+        scheme_guid: *const windows::core::GUID,
+        subgroup_of_power_settings_guid: *const windows::core::GUID,
+        power_setting_guid: *const windows::core::GUID,
+        buffer: *mut u8,
+        buffer_size: *mut u32,
+    ) -> u32;
+}
+
+#[link(name = "dnsapi")]
+unsafe extern "system" {
+    fn DnsFlushResolverCache() -> i32;
+}
+
+fn enable_privilege(priv_name: &str) -> bool {
+    use windows::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut h_token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut h_token).is_err() {
+            return false;
+        }
+        let mut luid = windows::Win32::Foundation::LUID::default();
+        let wide: Vec<u16> = priv_name.encode_utf16().chain(std::iter::once(0)).collect();
+        if LookupPrivilegeValueW(PCWSTR::null(), PCWSTR(wide.as_ptr()), &mut luid).is_err() {
+            let _ = CloseHandle(h_token);
+            return false;
+        }
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        let ok = AdjustTokenPrivileges(h_token, false, Some(&tp), 0, None, None).is_ok();
+        let _ = CloseHandle(h_token);
+        ok
+    }
+}
+
+/// Empty the working set of a single process by PID.
+pub fn empty_process_working_set(pid: u32) -> bool {
+    use windows::Win32::System::Threading::PROCESS_SET_QUOTA;
+    if pid <= 4 {
+        return false;
+    }
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, false, pid) else {
+            return false;
+        };
+        let ok = K32EmptyWorkingSet(h) != 0;
+        let _ = CloseHandle(h);
+        ok
+    }
+}
+
+/// Optimize system RAM by emptying process working sets and optionally purging standby list.
+/// Returns (freed_mb, processes_trimmed_count).
+pub fn optimize_system_memory(pids: &[u32], purge_standby: bool) -> (u64, usize) {
+    let before_avail = get_global_memory_status().avail_phys;
+
+    let _ = enable_privilege("SeIncreaseQuotaPrivilege");
+    let _ = enable_privilege("SeProfileSingleProcessPrivilege");
+
+    let mut count = 0usize;
+    for &pid in pids {
+        if empty_process_working_set(pid) {
+            count += 1;
+        }
+    }
+
+    if purge_standby {
+        unsafe {
+            let ntdll = windows::Win32::System::LibraryLoader::GetModuleHandleW(windows::core::w!("ntdll.dll"));
+            if let Ok(h_mod) = ntdll {
+                if let Some(proc_addr) = windows::Win32::System::LibraryLoader::GetProcAddress(
+                    h_mod,
+                    windows::core::s!("NtSetSystemInformation"),
+                ) {
+                    type NtSetSystemInformationFn = unsafe extern "system" fn(u32, *const c_void, u32) -> i32;
+                    let nt_set_sys_info: NtSetSystemInformationFn = std::mem::transmute(proc_addr);
+                    // 80 = SystemMemoryListInformation
+                    // 2 = MemoryEmptyWorkingSets, 3 = MemoryFlushModifiedList, 4 = MemoryPurgeStandbyList
+                    let cmd_empty_ws: u32 = 2;
+                    let _ = nt_set_sys_info(80, &cmd_empty_ws as *const u32 as *const c_void, 4);
+                    let cmd_flush_mod: u32 = 3;
+                    let _ = nt_set_sys_info(80, &cmd_flush_mod as *const u32 as *const c_void, 4);
+                    let cmd_purge_standby: u32 = 4;
+                    let _ = nt_set_sys_info(80, &cmd_purge_standby as *const u32 as *const c_void, 4);
+                }
+            }
+        }
+    }
+
+    let after_avail = get_global_memory_status().avail_phys;
+    let freed_mb = after_avail.saturating_sub(before_avail) / (1024 * 1024);
+    (freed_mb, count)
+}
+
+// ============================================================================
+// KERNEL DRIVERS ENUMERATION
+// ============================================================================
+
+#[derive(Clone)]
+pub struct KernelDriverInfo {
+    pub name: String,
+    pub base_addr: usize,
+    pub path: String,
+}
+
+pub fn list_kernel_drivers() -> Vec<KernelDriverInfo> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut needed = 0u32;
+        let _ = K32EnumDeviceDrivers(std::ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            return out;
+        }
+        let count = (needed as usize) / std::mem::size_of::<*mut c_void>();
+        let mut bases: Vec<*mut c_void> = vec![std::ptr::null_mut(); count + 32];
+        let cb = (bases.len() * std::mem::size_of::<*mut c_void>()) as u32;
+        if K32EnumDeviceDrivers(bases.as_mut_ptr(), cb, &mut needed) == 0 {
+            return out;
+        }
+        let actual_count = (needed as usize) / std::mem::size_of::<*mut c_void>();
+        let mut name_buf = [0u16; 260];
+        let mut path_buf = [0u16; 520];
+
+        for &base in bases.iter().take(actual_count) {
+            if base.is_null() {
+                continue;
+            }
+            let n_len = K32GetDeviceDriverBaseNameW(base, name_buf.as_mut_ptr(), name_buf.len() as u32) as usize;
+            let p_len = K32GetDeviceDriverFileNameW(base, path_buf.as_mut_ptr(), path_buf.len() as u32) as usize;
+
+            let name = if n_len > 0 {
+                String::from_utf16_lossy(&name_buf[..n_len.min(name_buf.len())])
+            } else {
+                String::from("Desconhecido")
+            };
+            let mut path = if p_len > 0 {
+                String::from_utf16_lossy(&path_buf[..p_len.min(path_buf.len())])
+            } else {
+                String::new()
+            };
+            if path.starts_with(r"\SystemRoot\") {
+                path = path.replacen(r"\SystemRoot\", r"C:\Windows\", 1);
+            } else if path.starts_with(r"\??\") {
+                path = path.replacen(r"\??\", "", 1);
+            }
+
+            out.push(KernelDriverInfo {
+                name,
+                base_addr: base as usize,
+                path,
+            });
+        }
+    }
+    out
+}
+
+// ============================================================================
+// WINDOWS POWER PLANS (powrprof.dll)
+// ============================================================================
+
+#[derive(Clone)]
+pub struct PowerPlanInfo {
+    pub guid: windows::core::GUID,
+    pub name: String,
+    pub active: bool,
+}
+
+pub fn list_power_plans() -> Vec<PowerPlanInfo> {
+    let mut plans = Vec::new();
+    unsafe {
+        let mut active_ptr: *mut windows::core::GUID = std::ptr::null_mut();
+        let active_guid = if PowerGetActiveScheme(std::ptr::null_mut(), &mut active_ptr) == 0 && !active_ptr.is_null() {
+            let g = *active_ptr;
+            let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(active_ptr as *mut c_void)));
+            Some(g)
+        } else {
+            None
+        };
+
+        let mut index = 0u32;
+        loop {
+            let mut guid = windows::core::GUID::zeroed();
+            let mut sz = std::mem::size_of::<windows::core::GUID>() as u32;
+            // ACCESS_SCHEME = 16
+            let res = PowerEnumerate(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                16,
+                index,
+                &mut guid as *mut _ as *mut u8,
+                &mut sz,
+            );
+            if res != 0 {
+                break;
+            }
+            index += 1;
+
+            let mut name_sz = 0u32;
+            let _ = PowerReadFriendlyName(
+                std::ptr::null_mut(),
+                &guid,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                &mut name_sz,
+            );
+            let name = if name_sz >= 2 {
+                let mut buf = vec![0u8; name_sz as usize];
+                if PowerReadFriendlyName(
+                    std::ptr::null_mut(),
+                    &guid,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    buf.as_mut_ptr(),
+                    &mut name_sz,
+                ) == 0
+                {
+                    let u16_slice = std::slice::from_raw_parts(buf.as_ptr() as *const u16, (name_sz as usize) / 2);
+                    let end = u16_slice.iter().position(|&c| c == 0).unwrap_or(u16_slice.len());
+                    String::from_utf16_lossy(&u16_slice[..end])
+                } else {
+                    format!("{:?}", guid)
+                }
+            } else {
+                format!("{:?}", guid)
+            };
+
+            let is_active = active_guid.map(|ag| ag == guid).unwrap_or(false);
+            plans.push(PowerPlanInfo {
+                guid,
+                name,
+                active: is_active,
+            });
+        }
+    }
+    plans
+}
+
+pub fn set_active_power_plan(guid: &windows::core::GUID) -> bool {
+    unsafe { PowerSetActiveScheme(std::ptr::null_mut(), guid) == 0 }
+}
+
+// ============================================================================
+// NETWORK UTILITIES (Flush DNS & Hosts File Inspector)
+// ============================================================================
+
+pub fn flush_dns_cache() -> bool {
+    unsafe { DnsFlushResolverCache() != 0 }
+}
+
+#[derive(Clone)]
+pub struct HostsEntry {
+    pub ip: String,
+    pub host: String,
+    pub enabled: bool,
+    pub comment: String,
+}
+
+pub fn read_hosts_file() -> Vec<HostsEntry> {
+    let path = r"C:\Windows\System32\drivers\etc\hosts";
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // Skip pure documentation comment lines at top of standard Windows hosts file
+        if line.starts_with('#') {
+            let uncommented = line.trim_start_matches('#').trim();
+            let mut parts = uncommented.split_whitespace();
+            if let (Some(ip), Some(host)) = (parts.next(), parts.next()) {
+                if (ip.contains('.') || ip.contains(':')) && !ip.starts_with(|c: char| c.is_alphabetic()) {
+                    let comment = parts.collect::<Vec<_>>().join(" ");
+                    entries.push(HostsEntry {
+                        ip: ip.to_string(),
+                        host: host.to_string(),
+                        enabled: false,
+                        comment,
+                    });
+                }
+            }
+            continue;
+        }
+
+        let (main_part, comment) = match line.split_once('#') {
+            Some((m, c)) => (m.trim(), c.trim().to_string()),
+            None => (line, String::new()),
+        };
+        let mut parts = main_part.split_whitespace();
+        if let (Some(ip), Some(host)) = (parts.next(), parts.next()) {
+            entries.push(HostsEntry {
+                ip: ip.to_string(),
+                host: host.to_string(),
+                enabled: true,
+                comment,
+            });
+        }
+    }
+    entries
+}
+

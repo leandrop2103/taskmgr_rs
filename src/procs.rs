@@ -344,6 +344,10 @@ pub struct ProcState {
     pub show_column_charts: bool,
     pub proc_histories: HashMap<u32, [VecDeque<f32>; 5]>,
     pub group_histories: HashMap<String, [VecDeque<f32>; 5]>,
+    pub initialized_pids: bool,
+    pub known_pids: HashSet<u32>,
+    pub new_pids: HashMap<u32, std::time::Instant>,
+    pub dead_procs: HashMap<u32, (Proc, std::time::Instant)>,
 }
 
 impl Default for ProcState {
@@ -414,12 +418,17 @@ impl Default for ProcState {
             show_column_charts: true,
             proc_histories: HashMap::new(),
             group_histories: HashMap::new(),
+            initialized_pids: false,
+            known_pids: HashSet::new(),
+            new_pids: HashMap::new(),
+            dead_procs: HashMap::new(),
         }
     }
 }
 
 impl ProcState {
     pub fn update(&mut self, sys: &sysinfo::System, dt: f32, gpu: &Gpu, disk_active_pct: f32, net_mbps: f32) {
+        let now = std::time::Instant::now();
         if self.service_pids.is_empty()
             || self.last_svc_refresh.map(|t| t.elapsed().as_secs() >= 5).unwrap_or(true)
         {
@@ -428,20 +437,48 @@ impl ProcState {
                 .filter(|s| s.pid > 0)
                 .map(|s| s.pid)
                 .collect();
-            self.last_svc_refresh = Some(std::time::Instant::now());
+            self.last_svc_refresh = Some(now);
         }
 
         if self.visible_pids.is_empty()
             || self.last_visible_refresh.map(|t| t.elapsed().as_secs() >= 3).unwrap_or(true)
         {
             self.visible_pids = native::get_visible_window_pids();
-            self.last_visible_refresh = Some(std::time::Instant::now());
+            self.last_visible_refresh = Some(now);
         }
+
+        let current_pids: HashSet<u32> = sys.processes().keys().map(|p| p.as_u32()).collect();
+        if !self.initialized_pids {
+            self.known_pids = current_pids.clone();
+            self.initialized_pids = true;
+        } else {
+            for &pid in &current_pids {
+                if !self.known_pids.contains(&pid) {
+                    self.new_pids.insert(pid, now);
+                    self.dead_procs.remove(&pid);
+                }
+            }
+            for &old_pid in &self.known_pids {
+                if !current_pids.contains(&old_pid) {
+                    if let Some(old_p) = self.all_raw_procs.iter().find(|p| p.pid == old_pid).cloned() {
+                        let mut dead_p = old_p;
+                        dead_p.cpu = 0.0;
+                        dead_p.disk = 0.0;
+                        dead_p.net = 0.0;
+                        dead_p.gpu = 0.0;
+                        self.dead_procs.insert(old_pid, (dead_p, now));
+                    }
+                }
+            }
+            self.known_pids = current_pids;
+        }
+        self.new_pids.retain(|_, t| now.duration_since(*t).as_secs_f32() < 2.5);
+        self.dead_procs.retain(|_, (_, t)| now.duration_since(*t).as_secs_f32() < 2.0);
 
         let ncpu = sys.cpus().len().max(1) as f32;
         let mut map: HashMap<String, Group> = HashMap::new();
         let mut new_prev_io = HashMap::with_capacity(sys.processes().len());
-        let mut raw_procs = Vec::with_capacity(sys.processes().len());
+        let mut raw_procs = Vec::with_capacity(sys.processes().len() + self.dead_procs.len());
 
         for (pid, p) in sys.processes() {
             let pid_u32 = pid.as_u32();
@@ -488,6 +525,19 @@ impl ProcState {
             g.gpu_mem += proc.gpu_mem;
             g.procs.push(proc);
         }
+
+        // Also include recently terminated processes (red diff highlight for 2.0s)
+        for (dead_proc, _) in self.dead_procs.values() {
+            raw_procs.push(dead_proc.clone());
+            let exe = dead_proc.exe.clone();
+            let g = map.entry(exe.clone()).or_insert_with(|| Group {
+                name: exe.trim_end_matches(".exe").to_string(),
+                exe,
+                ..Default::default()
+            });
+            g.procs.push(dead_proc.clone());
+        }
+
         self.prev_other_io = new_prev_io;
         self.all_raw_procs = raw_procs;
 
@@ -1725,8 +1775,20 @@ impl ProcState {
                     let eco = self.efficient.contains(&target_pid);
                     let is_svc = self.service_pids.contains(&target_pid) || all_pids.iter().any(|p| self.service_pids.contains(p));
                     let cat = classify_proc(&g_exe, &path, target_pid, is_svc);
+                    let is_dead = !all_pids.is_empty() && all_pids.iter().all(|p| self.dead_procs.contains_key(p));
+                    let is_new = self.new_pids.contains_key(&target_pid) || all_pids.iter().any(|p| self.new_pids.contains_key(p));
 
-                    let (cat_bg, cat_bar) = if self.procexp_colors {
+                    let (cat_bg, cat_bar) = if is_dead {
+                        (
+                            Color32::from_rgba_unmultiplied(255, 65, 65, 60),
+                            Some(Color32::from_rgb(255, 70, 70)),
+                        )
+                    } else if is_new {
+                        (
+                            Color32::from_rgba_unmultiplied(0, 230, 100, 48),
+                            Some(Color32::from_rgb(0, 230, 100)),
+                        )
+                    } else if self.procexp_colors {
                         if eco {
                             (
                                 Color32::from_rgba_unmultiplied(80, 200, 120, 24),

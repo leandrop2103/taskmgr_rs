@@ -85,6 +85,7 @@ pub struct PerfState {
     win_perf: native::WinPerfInfo,
     win_mem: native::WinGlobalMemory,
     physical_disks: Vec<native::PhysicalDiskInfo>,
+    power_plans: Vec<native::PowerPlanInfo>,
     last_extra: Option<std::time::Instant>,
     last_hw_check: Option<std::time::Instant>,
 }
@@ -109,6 +110,7 @@ impl Default for PerfState {
             win_perf: native::get_performance_info(),
             win_mem: native::get_global_memory_status(),
             physical_disks: native::query_physical_disks(),
+            power_plans: native::list_power_plans(),
             last_extra: None,
             last_hw_check: None,
         }
@@ -140,6 +142,24 @@ impl PerfState {
     pub fn total_net_mbps(&self) -> f32 {
         let total_bytes_s: f32 = self.nets.iter().map(|n| n.rx + n.tx).sum();
         (total_bytes_s * 8.0) / 1_000_000.0
+    }
+
+    pub fn total_net_rx_tx_bps(&self) -> (u64, u64) {
+        let rx: f32 = self.nets.iter().map(|n| n.rx).sum();
+        let tx: f32 = self.nets.iter().map(|n| n.tx).sum();
+        (rx.max(0.0) as u64, tx.max(0.0) as u64)
+    }
+
+    pub fn cpu_history(&self) -> &VecDeque<f32> {
+        &self.cpu_total.0
+    }
+
+    pub fn mem_history(&self) -> &VecDeque<f32> {
+        &self.mem.0
+    }
+
+    pub fn gpu_history(&self) -> &VecDeque<f32> {
+        &self.gpu.0
     }
 
     pub fn push(&mut self, sys: &System, disks: &Disks, nets: &Networks, gpu: &Gpu, dt: f32) {
@@ -179,6 +199,7 @@ impl PerfState {
             if self.physical_disks.is_empty() {
                 self.physical_disks = native::query_physical_disks();
             }
+            self.power_plans = native::list_power_plans();
             self.last_hw_check = Some(std::time::Instant::now());
         }
 
@@ -703,6 +724,55 @@ impl PerfState {
                 },
             );
         });
+
+        // Seletor Rápido de Plano de Energia do Windows (powrprof.dll)
+        if !self.power_plans.is_empty() {
+            ui.add_space(6.0);
+            egui::Frame::NONE
+                .fill(theme::SURFACE)
+                .stroke(Stroke::new(1.0, theme::BORDER))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new("\u{E945}")
+                                .font(FontId::proportional(14.0))
+                                .color(theme::ACCENT),
+                        );
+                        ui.label(
+                            egui::RichText::new("Plano de Energia do Windows:")
+                                .size(12.5)
+                                .strong()
+                                .color(theme::TEXT),
+                        );
+                        ui.add_space(6.0);
+
+                        let mut clicked_guid = None;
+                        for plan in &self.power_plans {
+                            let icon = if plan.active { "\u{E73E}" } else { "\u{E945}" };
+                            let kind = if plan.active { BtnKind::Accent } else { BtnKind::Default };
+                            if theme::action_button(ui, icon, &plan.name, kind, true)
+                                .on_hover_text(if plan.active {
+                                    "Plano de energia atualmente ativo no Windows"
+                                } else {
+                                    "Clique para ativar este plano de energia imediatamente (PowerSetActiveScheme)"
+                                })
+                                .clicked()
+                                && !plan.active
+                            {
+                                clicked_guid = Some(plan.guid);
+                            }
+                        }
+
+                        if let Some(guid) = clicked_guid {
+                            if native::set_active_power_plan(&guid) {
+                                self.power_plans = native::list_power_plans();
+                            }
+                        }
+                    });
+                });
+        }
     }
 
     fn mem_detail(&self, ui: &mut egui::Ui, sys: &System) {

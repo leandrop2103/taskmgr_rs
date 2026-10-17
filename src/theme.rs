@@ -16,6 +16,10 @@ pub const CPU_COLOR: Color32 = Color32::from_rgb(0x17, 0xa5, 0xd6);
 pub const MEM_COLOR: Color32 = Color32::from_rgb(0x8b, 0x12, 0xae);
 pub const DISK_COLOR: Color32 = Color32::from_rgb(0x4d, 0xa5, 0x00);
 pub const NET_COLOR: Color32 = Color32::from_rgb(0xa7, 0x4a, 0x6c);
+pub const GPU_COLOR: Color32 = Color32::from_rgb(0x60, 0xcd, 0xff);
+pub const SURFACE: Color32 = PANEL_BG;
+pub const BORDER: Color32 = GRID_LINE;
+pub const DANGER: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
 
 pub const FONT_DATA: &[u8] = include_bytes!("../assets/MesloLGLNerdFont.ttf");
 pub const ICON_FONT_DATA: &[u8] = include_bytes!("../assets/SegoeIcons.ttf");
@@ -110,6 +114,9 @@ pub enum BtnKind {
     Primary,
     Danger,
     Eco,
+    Default,
+    Accent,
+    Subtle,
 }
 
 /// Renders a polished Windows 11 Fluent command bar button with icon, label, top specular border, and smooth hover state.
@@ -154,7 +161,7 @@ pub fn fluent_button_ex(
         )
     } else if resp.is_pointer_button_down_on() {
         match kind {
-            BtnKind::Primary => (
+            BtnKind::Primary | BtnKind::Accent => (
                 Color32::from_rgb(0x00, 0x5a, 0x9e),
                 Color32::from_rgb(0x40, 0xa8, 0xf5),
                 Color32::TRANSPARENT,
@@ -169,7 +176,7 @@ pub fn fluent_button_ex(
                 Color32::from_rgb(0x50, 0xc8, 0x78),
                 Color32::TRANSPARENT,
             ),
-            BtnKind::Normal => (
+            BtnKind::Normal | BtnKind::Default | BtnKind::Subtle => (
                 Color32::from_rgb(0x23, 0x23, 0x23),
                 Color32::from_rgba_unmultiplied(255, 255, 255, 20),
                 Color32::TRANSPARENT,
@@ -177,7 +184,7 @@ pub fn fluent_button_ex(
         }
     } else if resp.hovered() {
         match kind {
-            BtnKind::Primary => (
+            BtnKind::Primary | BtnKind::Accent => (
                 Color32::from_rgb(0x00, 0x74, 0xcc),
                 Color32::from_rgb(0x70, 0xd4, 0xff),
                 Color32::from_rgba_unmultiplied(255, 255, 255, 55),
@@ -192,7 +199,7 @@ pub fn fluent_button_ex(
                 Color32::from_rgb(0x58, 0xd6, 0x8d),
                 Color32::from_rgba_unmultiplied(180, 255, 200, 45),
             ),
-            BtnKind::Normal => (
+            BtnKind::Normal | BtnKind::Default | BtnKind::Subtle => (
                 Color32::from_rgb(0x36, 0x36, 0x36),
                 Color32::from_rgba_unmultiplied(255, 255, 255, 36),
                 Color32::from_rgba_unmultiplied(255, 255, 255, 48),
@@ -200,7 +207,7 @@ pub fn fluent_button_ex(
         }
     } else {
         match kind {
-            BtnKind::Primary => (
+            BtnKind::Primary | BtnKind::Accent => (
                 Color32::from_rgb(0x00, 0x67, 0xb8),
                 Color32::from_rgba_unmultiplied(96, 205, 255, 90),
                 Color32::from_rgba_unmultiplied(255, 255, 255, 40),
@@ -215,7 +222,7 @@ pub fn fluent_button_ex(
                 Color32::from_rgba_unmultiplied(80, 200, 120, 45),
                 Color32::from_rgba_unmultiplied(255, 255, 255, 26),
             ),
-            BtnKind::Normal => (
+            BtnKind::Normal | BtnKind::Default | BtnKind::Subtle => (
                 Color32::from_rgb(0x2c, 0x2c, 0x2c),
                 Color32::from_rgba_unmultiplied(255, 255, 255, 20),
                 Color32::from_rgba_unmultiplied(255, 255, 255, 30),
@@ -241,10 +248,10 @@ pub fn fluent_button_ex(
         text_col
     } else {
         icon_color.unwrap_or(match kind {
-            BtnKind::Primary => ACCENT,
+            BtnKind::Primary | BtnKind::Accent => ACCENT,
             BtnKind::Danger => Color32::from_rgb(0xff, 0x7b, 0x82),
             BtnKind::Eco => Color32::from_rgb(0x58, 0xd6, 0x8d),
-            BtnKind::Normal => ACCENT,
+            BtnKind::Normal | BtnKind::Default | BtnKind::Subtle => ACCENT,
         })
     };
 
@@ -276,6 +283,10 @@ pub fn fluent_button_ex(
 
 pub fn fluent_button(ui: &mut egui::Ui, icon: &str, label: &str, enabled: bool) -> egui::Response {
     fluent_button_ex(ui, icon, None, label, enabled, BtnKind::Normal)
+}
+
+pub fn action_button(ui: &mut egui::Ui, icon: &str, label: &str, kind: BtnKind, enabled: bool) -> egui::Response {
+    fluent_button_ex(ui, icon, None, label, enabled, kind)
 }
 
 /// Blend between two colors, t in 0..=1.
