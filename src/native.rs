@@ -138,13 +138,18 @@ pub fn kill_process_tree(root_pid: u32) -> Result<usize, String> {
 }
 
 pub fn create_process_dump(pid: u32, exe_name: &str) -> Result<String, String> {
+    create_process_dump_ex(pid, exe_name, false)
+}
+
+pub fn create_process_dump_ex(pid: u32, exe_name: &str, full_dump: bool) -> Result<String, String> {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_GENERIC_WRITE, FILE_SHARE_READ, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL};
 
     let desktop_dir = std::env::var("USERPROFILE")
         .map(|p| format!("{}\\Desktop", p))
         .unwrap_or_else(|_| "C:\\".to_string());
-    let filename = format!("{}_{}_{}.dmp", exe_name.trim_end_matches(".exe"), pid, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+    let kind_tag = if full_dump { "full" } else { "mini" };
+    let filename = format!("{}_{}_{}_{}.dmp", exe_name.trim_end_matches(".exe"), pid, kind_tag, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
     let full_path = format!("{}\\{}", desktop_dir, filename);
 
     unsafe {
@@ -185,7 +190,8 @@ pub fn create_process_dump(pid: u32, exe_name: &str) -> Result<String, String> {
         let proc_addr = windows::Win32::System::LibraryLoader::GetProcAddress(dbghelp, windows::core::s!("MiniDumpWriteDump"));
         let res = if let Some(f) = proc_addr {
             let func: MiniDumpWriteDumpFn = std::mem::transmute(f);
-            let ok = func(h_proc, pid, h_file, 0x00000000, std::ptr::null(), std::ptr::null(), std::ptr::null());
+            let dump_type: u32 = if full_dump { 0x00000002 } else { 0x00000000 | 0x00000001 };
+            let ok = func(h_proc, pid, h_file, dump_type, std::ptr::null(), std::ptr::null(), std::ptr::null());
             if ok.as_bool() {
                 Ok(full_path.clone())
             } else {
@@ -1616,6 +1622,100 @@ pub struct ProcessHandleItem {
     pub handle_val: usize,
     pub type_name: String,
     pub name: String,
+    pub granted_access: u32,
+    pub access_str: String,
+}
+
+pub fn decode_granted_access(access: u32, type_name: &str) -> String {
+    if access == 0x1F0FFF || access == 0x1FFFFF || access == 0x1F01FF || access == 0xF003F || access == 0x1F0003 {
+        return "Controle Total".to_string();
+    }
+    match type_name {
+        "File" => {
+            let r = access & 0x80000000 != 0 || access & 0x0001 != 0 || access & 0x0080 != 0;
+            let w = access & 0x40000000 != 0 || access & 0x0002 != 0 || access & 0x0004 != 0;
+            let d = access & 0x00010000 != 0;
+            if r && w {
+                "Leitura/Gravação".to_string()
+            } else if r {
+                "Leitura".to_string()
+            } else if w {
+                "Gravação".to_string()
+            } else if d {
+                "Exclusão".to_string()
+            } else {
+                "Consulta".to_string()
+            }
+        }
+        "Key" => {
+            let r = access & 0x20019 != 0 || access & 0x0001 != 0;
+            let w = access & 0x20006 != 0 || access & 0x0002 != 0;
+            if r && w {
+                "Leitura/Gravação".to_string()
+            } else if r {
+                "Leitura".to_string()
+            } else if w {
+                "Gravação".to_string()
+            } else {
+                "Consulta".to_string()
+            }
+        }
+        "Section" => {
+            let r = access & 0x0004 != 0;
+            let w = access & 0x0002 != 0;
+            let e = access & 0x0008 != 0;
+            if r && w {
+                "Mapeamento R/W".to_string()
+            } else if r {
+                "Mapeamento Leitura".to_string()
+            } else if w {
+                "Mapeamento Gravação".to_string()
+            } else if e {
+                "Execução".to_string()
+            } else {
+                "Acesso a Seção".to_string()
+            }
+        }
+        "Mutant" | "Event" | "Semaphore" => {
+            if access & 0x00100000 != 0 {
+                "Sincronização".to_string()
+            } else if access & 0x0002 != 0 {
+                "Modificação".to_string()
+            } else {
+                "Consulta".to_string()
+            }
+        }
+        "Process" => {
+            let term = access & 0x0001 != 0;
+            let vm_r = access & 0x0010 != 0;
+            let vm_w = access & 0x0020 != 0;
+            if term && vm_r && vm_w {
+                "Acesso Total".to_string()
+            } else if term {
+                "Finalização".to_string()
+            } else if vm_r {
+                "Leitura de Memória".to_string()
+            } else {
+                "Consulta".to_string()
+            }
+        }
+        "Thread" => {
+            if access & 0x0002 != 0 {
+                "Suspender/Retomar".to_string()
+            } else if access & 0x0001 != 0 {
+                "Finalização".to_string()
+            } else {
+                "Sincronização".to_string()
+            }
+        }
+        _ => {
+            if access & 0x00100000 != 0 {
+                "Sincronização".to_string()
+            } else {
+                "Consulta".to_string()
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1825,10 +1925,13 @@ pub fn get_process_handles(pid: u32) -> Vec<ProcessHandleItem> {
 
             let _ = CloseHandle(dup_h);
 
+            let access_str = decode_granted_access(entry.granted_access, &type_name);
             result.push(ProcessHandleItem {
                 handle_val: entry.handle_value,
                 type_name,
                 name,
+                granted_access: entry.granted_access,
+                access_str,
             });
         }
 
@@ -2365,5 +2468,290 @@ pub fn read_hosts_file() -> Vec<HostsEntry> {
         }
     }
     entries
+}
+/// Unload a loaded module remotely by invoking FreeLibrary via CreateRemoteThread.
+pub fn unload_process_module(pid: u32, base_addr: usize) -> Result<(), String> {
+    use windows::Win32::System::Threading::{
+        OpenProcess, CreateRemoteThread, WaitForSingleObject,
+        PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION,
+    };
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows::core::s;
+
+    unsafe {
+        let h_proc = OpenProcess(
+            PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION,
+            false,
+            pid,
+        ).map_err(|e| format!("Acesso negado ao processo (PID {pid}): {e}"))?;
+
+        let k32 = GetModuleHandleA(s!("kernel32.dll"))
+            .map_err(|e| {
+                let _ = CloseHandle(h_proc);
+                format!("Falha ao obter kernel32.dll: {e}")
+            })?;
+
+        let free_lib_addr = GetProcAddress(k32, s!("FreeLibrary"));
+        let Some(free_lib_addr) = free_lib_addr else {
+            let _ = CloseHandle(h_proc);
+            return Err("FreeLibrary não encontrado em kernel32.dll".into());
+        };
+
+        type ThreadStartRoutine = unsafe extern "system" fn(*mut c_void) -> u32;
+        let routine: ThreadStartRoutine = std::mem::transmute(free_lib_addr);
+
+        let h_thread = CreateRemoteThread(
+            h_proc,
+            None,
+            0,
+            Some(routine),
+            Some(base_addr as *mut c_void),
+            0,
+            None,
+        ).map_err(|e| {
+            let _ = CloseHandle(h_proc);
+            format!("Falha ao criar thread remota: {e}")
+        })?;
+
+        let _ = WaitForSingleObject(h_thread, 2000);
+        let _ = CloseHandle(h_thread);
+        let _ = CloseHandle(h_proc);
+        Ok(())
+    }
+}
+
+/// Inject a DLL into a target process using VirtualAllocEx + WriteProcessMemory + CreateRemoteThread.
+pub fn inject_dll_to_process(pid: u32, dll_path: &str) -> Result<(), String> {
+    use windows::Win32::System::Threading::{
+        OpenProcess, CreateRemoteThread, WaitForSingleObject,
+        PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_WRITE, PROCESS_VM_READ,
+    };
+    use windows::Win32::System::Memory::{VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE};
+    use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows::core::s;
+
+    let path_w: Vec<u16> = dll_path.encode_utf16().chain(std::iter::once(0)).collect();
+    let size_bytes = path_w.len() * 2;
+
+    unsafe {
+        let h_proc = OpenProcess(
+            PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
+            false,
+            pid,
+        ).map_err(|e| format!("Acesso negado ao processo (PID {pid}): {e}"))?;
+
+        let remote_mem = VirtualAllocEx(
+            h_proc,
+            None,
+            size_bytes,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        );
+        if remote_mem.is_null() {
+            let _ = CloseHandle(h_proc);
+            return Err("Falha ao alocar memória remota no processo".into());
+        }
+
+        let mut written: usize = 0;
+        let wr_ok = WriteProcessMemory(
+            h_proc,
+            remote_mem,
+            path_w.as_ptr() as *const c_void,
+            size_bytes,
+            Some(&mut written),
+        );
+        if wr_ok.is_err() {
+            let _ = VirtualFreeEx(h_proc, remote_mem, 0, MEM_RELEASE);
+            let _ = CloseHandle(h_proc);
+            return Err("Falha ao escrever caminho da DLL na memória do processo".into());
+        }
+
+        let k32 = GetModuleHandleA(s!("kernel32.dll"))
+            .map_err(|e| {
+                let _ = VirtualFreeEx(h_proc, remote_mem, 0, MEM_RELEASE);
+                let _ = CloseHandle(h_proc);
+                format!("Falha ao obter kernel32.dll: {e}")
+            })?;
+
+        let load_lib_addr = GetProcAddress(k32, s!("LoadLibraryW"));
+        let Some(load_lib_addr) = load_lib_addr else {
+            let _ = VirtualFreeEx(h_proc, remote_mem, 0, MEM_RELEASE);
+            let _ = CloseHandle(h_proc);
+            return Err("LoadLibraryW não encontrado em kernel32.dll".into());
+        };
+
+        type ThreadStartRoutine = unsafe extern "system" fn(*mut c_void) -> u32;
+        let routine: ThreadStartRoutine = std::mem::transmute(load_lib_addr);
+
+        let h_thread = CreateRemoteThread(
+            h_proc,
+            None,
+            0,
+            Some(routine),
+            Some(remote_mem),
+            0,
+            None,
+        ).map_err(|e| {
+            let _ = VirtualFreeEx(h_proc, remote_mem, 0, MEM_RELEASE);
+            let _ = CloseHandle(h_proc);
+            format!("Falha ao criar thread remota: {e}")
+        })?;
+
+        let _ = WaitForSingleObject(h_thread, 3000);
+        let _ = CloseHandle(h_thread);
+        let _ = VirtualFreeEx(h_proc, remote_mem, 0, MEM_RELEASE);
+        let _ = CloseHandle(h_proc);
+        Ok(())
+    }
+}
+
+/// Restart a process with the same executable or command line.
+pub fn restart_process(pid: u32, exe_path: &str, cmdline: &str) -> Result<(), String> {
+    let target = if !cmdline.trim().is_empty() { cmdline.trim() } else { exe_path.trim() };
+    if target.is_empty() {
+        return Err("Caminho do processo desconhecido".into());
+    }
+    let _ = kill(pid);
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    run_command_ex(target, false)
+}
+
+/// Returns a map of PID -> Thread Count for all active processes in a single snapshot.
+pub fn get_processes_thread_counts() -> std::collections::HashMap<u32, u32> {
+    use std::collections::HashMap;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+
+    let mut map = HashMap::new();
+    unsafe {
+        if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            let mut pe = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(snap, &mut pe).is_ok() {
+                loop {
+                    map.insert(pe.th32ProcessID, pe.cntThreads);
+                    if Process32NextW(snap, &mut pe).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+    }
+    map
+}
+
+/// Query handle count for a single process.
+pub fn get_process_handle_count(pid: u32) -> u32 {
+    use windows::Win32::System::Threading::{OpenProcess, GetProcessHandleCount, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let mut count = 0u32;
+            let _ = GetProcessHandleCount(h, &mut count);
+            let _ = CloseHandle(h);
+            count
+        } else {
+            0
+        }
+    }
+}
+
+/// Query page fault count for a single process.
+pub fn get_process_page_faults(pid: u32) -> u32 {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let mut pmc = std::mem::zeroed::<PROCESS_MEMORY_COUNTERS>();
+            pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            let ok = GetProcessMemoryInfo(h, &mut pmc, pmc.cb);
+            let _ = CloseHandle(h);
+            if ok.is_ok() {
+                pmc.PageFaultCount
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    }
+}
+
+/// Native Open File Dialog to pick a .dll file using GetOpenFileNameW.
+pub fn pick_dll_file() -> Option<String> {
+    use windows::Win32::System::LibraryLoader::{LoadLibraryA, GetProcAddress, GetModuleHandleA};
+    use windows::core::s;
+
+    unsafe {
+        let comdlg32 = LoadLibraryA(s!("comdlg32.dll")).ok()?;
+        #[repr(C)]
+        struct OpenFileNameW {
+            l_struct_size: u32,
+            hwnd_owner: usize,
+            h_instance: usize,
+            lpstr_filter: *const u16,
+            lpstr_custom_filter: *mut u16,
+            n_max_cust_filter: u32,
+            n_filter_index: u32,
+            lpstr_file: *mut u16,
+            n_max_file: u32,
+            lpstr_file_title: *mut u16,
+            n_max_file_title: u32,
+            lpstr_initial_dir: *const u16,
+            lpstr_title: *const u16,
+            flags: u32,
+            n_file_offset: u16,
+            n_file_extension: u16,
+            lpstr_def_ext: *const u16,
+            l_cust_data: usize,
+            lpfn_hook: usize,
+            lp_template_name: *const u16,
+            pv_reserved: usize,
+            dw_reserved: u32,
+            flags_ex: u32,
+        }
+
+        type GetOpenFileNameWFn = unsafe extern "system" fn(*mut OpenFileNameW) -> windows::core::BOOL;
+        let proc = GetProcAddress(comdlg32, s!("GetOpenFileNameW"));
+        let res = if let Some(p) = proc {
+            let func: GetOpenFileNameWFn = std::mem::transmute(p);
+            let mut filter: Vec<u16> = Vec::new();
+            for s in ["DLL Files (*.dll)\0*.dll\0All Files (*.*)\0*.*\0\0"] {
+                filter.extend(s.encode_utf16());
+            }
+
+            let mut file_buf = vec![0u16; 2048];
+            let title: Vec<u16> = "Selecionar DLL para Injeção\0".encode_utf16().collect();
+
+            let mut ofn: OpenFileNameW = std::mem::zeroed();
+            ofn.l_struct_size = std::mem::size_of::<OpenFileNameW>() as u32;
+            ofn.lpstr_filter = filter.as_ptr();
+            ofn.lpstr_file = file_buf.as_mut_ptr();
+            ofn.n_max_file = file_buf.len() as u32;
+            ofn.lpstr_title = title.as_ptr();
+            ofn.flags = 0x00000800 | 0x00001000 | 0x00000004; // OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY
+
+            let ok = func(&mut ofn);
+            if ok.as_bool() {
+                let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+                Some(String::from_utf16_lossy(&file_buf[..len]))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Ok(k32) = GetModuleHandleA(s!("kernel32.dll")) {
+            if let Some(free_p) = GetProcAddress(k32, s!("FreeLibrary")) {
+                let free_fn: unsafe extern "system" fn(windows::Win32::Foundation::HMODULE) -> windows::core::BOOL = std::mem::transmute(free_p);
+                let _ = free_fn(comdlg32);
+            }
+        }
+        res
+    }
 }
 

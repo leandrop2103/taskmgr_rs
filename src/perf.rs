@@ -272,7 +272,7 @@ impl PerfState {
                     info.write = d_write / dt.max(0.1);
 
                     let act_pct = if d_query > 0.0 {
-                        ((1.0 - (d_idle / d_query)) * 100.0).clamp(0.0, 100.0) as f32
+                        (((1.0f64 - (d_idle / d_query)) * 100.0f64).clamp(0.0f64, 100.0f64)) as f32
                     } else {
                         0.0
                     };

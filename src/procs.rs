@@ -223,9 +223,15 @@ pub struct Proc {
     pub cpu: f32,
     pub mem: u64,
     pub disk: f32, // MB/s
+    pub disk_read: f32,
+    pub disk_write: f32,
     pub net: f32,  // Mbps
     pub gpu: f32,
     pub gpu_mem: u64,
+    pub threads: u32,
+    pub handles: u32,
+    pub page_faults: u32,
+    pub start_time: u64,
 }
 
 #[derive(Clone, Default)]
@@ -236,9 +242,14 @@ pub struct Group {
     cpu: f32,
     mem: u64,
     disk: f32,
+    disk_read: f32,
+    disk_write: f32,
     net: f32,  // Mbps
     gpu: f32,
     gpu_mem: u64,
+    threads: u32,
+    handles: u32,
+    page_faults: u32,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -270,6 +281,9 @@ enum Action {
     Suspend(u32),
     Resume(u32),
     Dump(u32, String),
+    DumpFull(u32, String),
+    Restart(u32, String, String),
+    InjectDll(u32, String),
     ExportCsv,
     Eco(Vec<u32>),
     Open(String),
@@ -344,6 +358,16 @@ pub struct ProcState {
     pub find_unified_results: Vec<native::UnifiedSearchResult>,
     pub all_raw_procs: Vec<Proc>,
     pub show_column_charts: bool,
+    pub lower_pane_filter: String,
+    pub show_disk_breakdown: bool,
+    pub show_handles_col: bool,
+    pub show_page_faults_col: bool,
+    pub enable_high_usage_watchdog: bool,
+    pub sustained_high_usage: HashMap<u32, std::time::Instant>,
+    pub inject_dll_dialog: Option<(u32, String)>,
+    pub inject_dll_input: String,
+    pub cached_thread_counts: HashMap<u32, u32>,
+    pub last_thread_counts_refresh: Option<std::time::Instant>,
     pub proc_histories: HashMap<u32, [VecDeque<f32>; 5]>,
     pub group_histories: HashMap<String, [VecDeque<f32>; 5]>,
     pub initialized_pids: bool,
@@ -420,6 +444,16 @@ impl Default for ProcState {
             find_unified_results: Vec::new(),
             all_raw_procs: Vec::new(),
             show_column_charts: true,
+            lower_pane_filter: String::new(),
+            show_disk_breakdown: false,
+            show_handles_col: false,
+            show_page_faults_col: false,
+            enable_high_usage_watchdog: true,
+            sustained_high_usage: HashMap::new(),
+            inject_dll_dialog: None,
+            inject_dll_input: String::new(),
+            cached_thread_counts: HashMap::new(),
+            last_thread_counts_refresh: None,
             proc_histories: HashMap::new(),
             group_histories: HashMap::new(),
             initialized_pids: false,
@@ -484,6 +518,11 @@ impl ProcState {
         let mut new_prev_io = HashMap::with_capacity(sys.processes().len());
         let mut raw_procs = Vec::with_capacity(sys.processes().len() + self.dead_procs.len());
 
+        if self.last_thread_counts_refresh.map(|t| now.duration_since(t).as_secs_f32() >= 1.5).unwrap_or(true) {
+            self.cached_thread_counts = native::get_processes_thread_counts();
+            self.last_thread_counts_refresh = Some(now);
+        }
+
         for (pid, p) in sys.processes() {
             let pid_u32 = pid.as_u32();
             let ppid_u32 = p.parent().map(|pp| pp.as_u32()).unwrap_or(0);
@@ -501,6 +540,13 @@ impl ProcState {
             };
             new_prev_io.insert(pid_u32, other_io);
 
+            let threads_count = self.cached_thread_counts.get(&pid_u32).copied().unwrap_or(1);
+            let d_read = (d.read_bytes as f32) / 1_048_576.0 / dt.max(0.1);
+            let d_write = (d.written_bytes as f32) / 1_048_576.0 / dt.max(0.1);
+            let handles_count = if self.show_handles_col { native::get_process_handle_count(pid_u32) } else { 0 };
+            let page_faults = if self.show_page_faults_col { native::get_process_page_faults(pid_u32) } else { 0 };
+            let start_time = p.start_time();
+
             let proc = Proc {
                 pid: pid_u32,
                 ppid: ppid_u32,
@@ -510,9 +556,15 @@ impl ProcState {
                 cpu: p.cpu_usage() / ncpu,
                 mem: p.memory(),
                 disk: (d.read_bytes + d.written_bytes) as f32 / 1_048_576.0 / dt.max(0.1),
+                disk_read: d_read,
+                disk_write: d_write,
                 net: proc_net,
                 gpu: proc_gpu,
                 gpu_mem: proc_gpu_mem,
+                threads: threads_count,
+                handles: handles_count,
+                page_faults,
+                start_time,
             };
             raw_procs.push(proc.clone());
 
@@ -524,9 +576,14 @@ impl ProcState {
             g.cpu += proc.cpu;
             g.mem += proc.mem;
             g.disk += proc.disk;
+            g.disk_read += proc.disk_read;
+            g.disk_write += proc.disk_write;
             g.net += proc.net;
             g.gpu += proc.gpu;
             g.gpu_mem += proc.gpu_mem;
+            g.threads += proc.threads;
+            g.handles += proc.handles;
+            g.page_faults += proc.page_faults;
             g.procs.push(proc);
         }
 
@@ -544,6 +601,21 @@ impl ProcState {
 
         self.prev_other_io = new_prev_io;
         self.all_raw_procs = raw_procs;
+
+        // Watchdog for sustained high resource consumption
+        if self.enable_high_usage_watchdog {
+            let total_mem = self.total_mem.max(1);
+            for p in &self.all_raw_procs {
+                let mem_pct = (p.mem as f32 / total_mem as f32) * 100.0;
+                if p.cpu >= 85.0 || mem_pct >= 85.0 {
+                    self.sustained_high_usage.entry(p.pid).or_insert(now);
+                } else {
+                    self.sustained_high_usage.remove(&p.pid);
+                }
+            }
+        } else {
+            self.sustained_high_usage.clear();
+        }
 
         // Real-time sparkline ring buffers for all metrics (CPU, Mem, Disk, Net, GPU)
         for p in &self.all_raw_procs {
@@ -763,8 +835,14 @@ impl ProcState {
                         ui.painter().rect_filled(r, 2.0, Color32::from_rgb(0x50, 0xc8, 0x78));
                         ui.label(egui::RichText::new("Modo de eficiência").size(11.5));
                     });
-                    ui.separator();
-                }
+                    }
+                ui.separator();
+                ui.label(egui::RichText::new("Métricas & Diagnóstico:").strong().size(12.0));
+                ui.checkbox(&mut self.show_disk_breakdown, "Separar Disco em Leitura e Gravação");
+                ui.checkbox(&mut self.enable_high_usage_watchdog, "Alerta de consumo sustentado (Watchdog)");
+                ui.checkbox(&mut self.show_handles_col, "Contabilizar contagem de Handles");
+                ui.checkbox(&mut self.show_page_faults_col, "Contabilizar Falhas de Página");
+                ui.separator();
                 resource_values_menu(ui, &mut mem_display, &mut disk_display, &mut net_display, &mut gpu_display);
             });
             ui.add_space(4.0);
@@ -1692,14 +1770,14 @@ impl ProcState {
                             }
                         }
                         FlatRow::Item { .. } | FlatRow::TreeItem { .. } => {
-                            let (label, exe, pid, cmd, cpu, mem, disk, net, gpu, gpu_mem, indent, sel_key, path, g_exe, all_pids, target_pid, expandable, is_tree_expanded, tree_pid) = match flat[i] {
+                            let (label, exe, pid, cmd, cpu, mem, disk, disk_read, disk_write, net, gpu, gpu_mem, indent, sel_key, path, g_exe, all_pids, target_pid, expandable, is_tree_expanded, tree_pid) = match flat[i] {
                                 FlatRow::SectionHeader { .. } => unreachable!(),
                                 FlatRow::Item { gi, pi } => {
                                     let g = &self.groups[gi];
                                     let all_pids: Vec<u32> = g.procs.iter().map(|p| p.pid).collect();
                                     let g_exe = g.exe.clone();
                                     let first_path = g.procs.first().map(|p| p.path.clone()).unwrap_or_default();
-                                    let (label, exe, pid, cmd, cpu, mem, disk, net, gpu, gpu_mem, indent, sel_key, path) = match pi {
+                                    let (label, exe, pid, cmd, cpu, mem, disk, disk_read, disk_write, net, gpu, gpu_mem, indent, sel_key, path) = match pi {
                                         None if g.procs.len() > 1 => (
                                             format!("{} ({})", g.name, g.procs.len()),
                                             String::new(),
@@ -1708,6 +1786,8 @@ impl ProcState {
                                             g.cpu,
                                             g.mem,
                                             g.disk,
+                                            g.disk_read,
+                                            g.disk_write,
                                             g.net,
                                             g.gpu,
                                             g.gpu_mem,
@@ -1725,6 +1805,8 @@ impl ProcState {
                                                 x.cpu,
                                                 x.mem,
                                                 x.disk,
+                                                x.disk_read,
+                                                x.disk_write,
                                                 x.net,
                                                 x.gpu,
                                                 x.gpu_mem,
@@ -1743,6 +1825,8 @@ impl ProcState {
                                                 x.cpu,
                                                 x.mem,
                                                 x.disk,
+                                                x.disk_read,
+                                                x.disk_write,
                                                 x.net,
                                                 x.gpu,
                                                 x.gpu_mem,
@@ -1760,7 +1844,7 @@ impl ProcState {
                                         all_pids.first().copied().unwrap_or(0)
                                     };
                                     (
-                                        label, exe, pid, cmd, cpu, mem, disk, net, gpu, gpu_mem, indent, sel_key, path,
+                                        label, exe, pid, cmd, cpu, mem, disk, disk_read, disk_write, net, gpu, gpu_mem, indent, sel_key, path,
                                         g_exe, all_pids, target_pid, exp, is_exp, None,
                                     )
                                 }
@@ -1776,6 +1860,8 @@ impl ProcState {
                                         x.cpu,
                                         x.mem,
                                         x.disk,
+                                        x.disk_read,
+                                        x.disk_write,
                                         x.net,
                                         x.gpu,
                                         x.gpu_mem,
@@ -1901,8 +1987,11 @@ impl ProcState {
                         );
                     }
                     let is_suspended = target_pid > 0 && self.suspended_pids.contains(&target_pid);
+                    let is_watchdog = target_pid > 0 && self.sustained_high_usage.contains_key(&target_pid);
                     let shown = if is_suspended {
                         format!("{label}  ⏸ (Suspenso)")
+                    } else if is_watchdog {
+                        format!("{label}  ⚠️ (Consumo Crítico)")
                     } else if eco {
                         format!("{label}  \u{EC42}")
                     } else {
@@ -1983,6 +2072,37 @@ impl ProcState {
                             ],
                             Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
                         );
+
+                        if col_idx == 2 && target_pid > 0 {
+                            if let Some(p_info) = self.all_raw_procs.iter().find(|p| p.pid == target_pid) {
+                                let uptime_str = if p_info.start_time > 0 {
+                                    let now_secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                                    if now_secs >= p_info.start_time {
+                                        let diff = now_secs - p_info.start_time;
+                                        let h = diff / 3600;
+                                        let m = (diff % 3600) / 60;
+                                        let s = diff % 60;
+                                        format!("{:02}:{:02}:{:02}", h, m, s)
+                                    } else {
+                                        "Recente".to_string()
+                                    }
+                                } else {
+                                    "-".to_string()
+                                };
+                                let tip = format!(
+                                    "PID: {}\nThreads: {}\nHandles: {}\nFalhas de Página: {}\nTempo de Execução: {}",
+                                    target_pid, p_info.threads, p_info.handles, p_info.page_faults, uptime_str
+                                );
+                                ui.interact(
+                                    cell_rect,
+                                    ui.id().with(("pid_tip", target_pid, i)),
+                                    Sense::hover(),
+                                )
+                                .on_hover_ui(move |ui| {
+                                    ui.label(egui::RichText::new(tip).monospace().size(11.5));
+                                });
+                            }
+                        }
 
                         if col_idx == 3 && !t.is_empty() {
                             let tip = t.to_string();
@@ -2065,16 +2185,20 @@ impl ProcState {
                         }
                     };
 
-                    let disk_text = match disk_display {
-                        MetricDisplay::Percentage => {
-                            let pct = (disk / 20.0 * 100.0).clamp(0.0, 100.0);
-                            fmt_pct(pct, "%")
-                        }
-                        MetricDisplay::Value => {
-                            if disk >= 0.1 {
-                                format!("{:.1} MB/s", disk).replace('.', ",")
-                            } else {
-                                "0 MB/s".to_string()
+                    let disk_text = if self.show_disk_breakdown {
+                        format!("L:{:.1} G:{:.1}", disk_read, disk_write).replace('.', ",")
+                    } else {
+                        match disk_display {
+                            MetricDisplay::Percentage => {
+                                let pct = (disk / 20.0 * 100.0).clamp(0.0, 100.0);
+                                fmt_pct(pct, "%")
+                            }
+                            MetricDisplay::Value => {
+                                if disk >= 0.1 {
+                                    format!("{:.1} MB/s", disk).replace('.', ",")
+                                } else {
+                                    "0 MB/s".to_string()
+                                }
                             }
                         }
                     };
@@ -2245,8 +2369,25 @@ impl ProcState {
                                 }
                             }
                         }
-                        if target_pid > 0 && ui.button("💾  Criar arquivo de despejo (Dump)").clicked() {
-                            actions.push(Action::Dump(target_pid, g_exe.clone()));
+                        if target_pid > 0 {
+                            ui.menu_button("💾  Criar arquivo de despejo (Dump)", |ui| {
+                                if ui.button("Minidump (rápido, ~2-10 MB)").clicked() {
+                                    actions.push(Action::Dump(target_pid, g_exe.clone()));
+                                    ui.close();
+                                }
+                                if ui.button("Full Dump (memória completa, depuração avançada)").clicked() {
+                                    actions.push(Action::DumpFull(target_pid, g_exe.clone()));
+                                    ui.close();
+                                }
+                            });
+                        }
+                        if target_pid > 0 && !path.is_empty() && ui.button("🔄  Reiniciar processo").clicked() {
+                            actions.push(Action::Restart(target_pid, path.clone(), cmd.clone()));
+                            ui.close();
+                        }
+                        if target_pid > 0 && ui.button("💉  Injetar DLL...").clicked() {
+                            self.inject_dll_dialog = Some((target_pid, g_exe.clone()));
+                            self.inject_dll_input.clear();
                             ui.close();
                         }
                         if ui.button("\u{EC42}  Modo de eficiência").clicked() {
@@ -2414,15 +2555,35 @@ impl ProcState {
                 }
             }
 
+            let filter_lower = self.lower_pane_filter.trim().to_lowercase();
+            let filtered_modules_indices: Vec<usize> = self.selected_proc_modules
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| filter_lower.is_empty() || m.name.to_lowercase().contains(&filter_lower) || m.path.to_lowercase().contains(&filter_lower))
+                .map(|(idx, _)| idx)
+                .collect();
+
+            let filtered_handles_indices: Vec<usize> = self.selected_proc_handles
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| filter_lower.is_empty() || h.name.to_lowercase().contains(&filter_lower) || h.type_name.to_lowercase().contains(&filter_lower) || h.access_str.to_lowercase().contains(&filter_lower))
+                .map(|(idx, _)| idx)
+                .collect();
+
             let p_ui = ui.painter();
             if is_mod {
                 p_ui.rect_filled(tab_modules_rect, 4.0, theme::ACCENT.linear_multiply(0.25));
                 p_ui.rect_stroke(tab_modules_rect, 4.0, Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
             }
+            let mod_label = if !filter_lower.is_empty() {
+                format!("\u{E7C4} DLLs ({}/{})", filtered_modules_indices.len(), self.selected_proc_modules.len())
+            } else {
+                format!("\u{E7C4} DLLs ({})", self.selected_proc_modules.len())
+            };
             p_ui.text(
                 tab_modules_rect.center(),
                 Align2::CENTER_CENTER,
-                format!("\u{E7C4} DLLs ({})", self.selected_proc_modules.len()),
+                mod_label,
                 FontId::proportional(11.5),
                 if is_mod { theme::ACCENT } else { theme::TEXT_DIM },
             );
@@ -2431,12 +2592,29 @@ impl ProcState {
                 p_ui.rect_filled(tab_handles_rect, 4.0, theme::ACCENT.linear_multiply(0.25));
                 p_ui.rect_stroke(tab_handles_rect, 4.0, Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
             }
+            let hnd_label = if !filter_lower.is_empty() {
+                format!("\u{E8B7} Handles ({}/{})", filtered_handles_indices.len(), self.selected_proc_handles.len())
+            } else {
+                format!("\u{E8B7} Handles ({})", self.selected_proc_handles.len())
+            };
             p_ui.text(
                 tab_handles_rect.center(),
                 Align2::CENTER_CENTER,
-                format!("\u{E8B7} Handles ({})", self.selected_proc_handles.len()),
+                hnd_label,
                 FontId::proportional(11.5),
                 if is_hnd { theme::ACCENT } else { theme::TEXT_DIM },
+            );
+
+            // Filter TextEdit in Header
+            let filter_rect = Rect::from_min_size(
+                Pos2::new(hdr_rect.right() - 250.0, hdr_rect.top() + 4.0),
+                egui::vec2(215.0, 22.0),
+            );
+            let mut filter_ui = ui.new_child(egui::UiBuilder::new().max_rect(filter_rect));
+            filter_ui.add(
+                egui::TextEdit::singleline(&mut self.lower_pane_filter)
+                    .hint_text("🔍 Filtrar DLLs / Handles...")
+                    .desired_width(215.0)
             );
 
             // Close button on right side of header
@@ -2542,8 +2720,9 @@ impl ProcState {
                         .id_salt("modules_table_scroll")
                         .max_height(modules_scroll_h)
                         .auto_shrink([false, false])
-                        .show_rows(ui, 24.0, self.selected_proc_modules.len(), |ui, range| {
-                            for idx in range {
+                        .show_rows(ui, 24.0, filtered_modules_indices.len(), |ui, range| {
+                            for r_idx in range {
+                                let idx = filtered_modules_indices[r_idx];
                                 let m = &self.selected_proc_modules[idx];
                                 if vt.is_active() && !m.path.is_empty() {
                                     vt.enqueue_path(&m.path);
@@ -2560,9 +2739,21 @@ impl ProcState {
                                 let mut rx = row_rect.left() + left_pad;
                                 let font = FontId::proportional(11.5);
 
-                                // 1. Module Name
+                                // 1. Module Name with [Externo] badge if loaded outside Windows
+                                let is_external = !m.path.is_empty() && !m.path.to_lowercase().starts_with("c:\\windows");
+                                let mod_display_name = if is_external {
+                                    format!("{} [Externo]", m.name)
+                                } else {
+                                    m.name.clone()
+                                };
+                                let mod_color = if is_external {
+                                    Color32::from_rgb(0xff, 0xc1, 0x07) // Amber/Yellow
+                                } else {
+                                    theme::TEXT
+                                };
+
                                 let clip1 = Rect::from_min_max(Pos2::new(rx, row_rect.top()), Pos2::new(rx + col_w_name - 12.0, row_rect.bottom()));
-                                ui.painter().with_clip_rect(clip1).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, &m.name, font.clone(), theme::TEXT);
+                                ui.painter().with_clip_rect(clip1).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, &mod_display_name, font.clone(), mod_color);
                                 rx += col_w_name;
 
                                 // 2. VirusTotal
@@ -2646,6 +2837,20 @@ impl ProcState {
                                         }
                                     }
                                     ui.separator();
+                                    if let Some(spid) = sel_pid {
+                                        if ui.button("❌  Descarregar Módulo (FreeLibrary Remoto)").clicked() {
+                                            match native::unload_process_module(spid, m.base_addr) {
+                                                Ok(()) => {
+                                                    *toast = Some(format!("Módulo {} descarregado com sucesso.", m.name));
+                                                }
+                                                Err(e) => {
+                                                    *toast = Some(format!("Falha ao descarregar módulo: {e}"));
+                                                }
+                                            }
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                    }
                                     if ui.button("📋  Copiar caminho").clicked() {
                                         ui.ctx().copy_text(m.path.clone());
                                         ui.close();
@@ -2677,8 +2882,9 @@ impl ProcState {
                         ui.label(egui::RichText::new("Nenhum handle acessível para este processo (pode requerer privilégios de administrador ou ser um processo protegido).").size(12.0).color(theme::TEXT_DIM));
                     });
                 } else {
-                    let col_w_type = 160.0f32;
-                    let col_w_hval = 110.0f32;
+                    let col_w_type = 130.0f32;
+                    let col_w_access = 140.0f32;
+                    let col_w_hval = 90.0f32;
 
                     let (cols_hdr_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::hover());
                     let p_chdr = ui.painter_at(cols_hdr_rect);
@@ -2691,6 +2897,10 @@ impl ProcState {
                     let mut cx = cols_hdr_rect.left() + left_pad;
                     p_chdr.text(Pos2::new(cx, cols_hdr_rect.center().y), Align2::LEFT_CENTER, "Tipo de Objeto", FontId::proportional(11.5), theme::TEXT_DIM);
                     cx += col_w_type;
+                    p_chdr.line_segment([Pos2::new(cx - 8.0, cols_hdr_rect.top() + 4.0), Pos2::new(cx - 8.0, cols_hdr_rect.bottom() - 4.0)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15)));
+
+                    p_chdr.text(Pos2::new(cx, cols_hdr_rect.center().y), Align2::LEFT_CENTER, "Acesso Concedido", FontId::proportional(11.5), theme::TEXT_DIM);
+                    cx += col_w_access;
                     p_chdr.line_segment([Pos2::new(cx - 8.0, cols_hdr_rect.top() + 4.0), Pos2::new(cx - 8.0, cols_hdr_rect.bottom() - 4.0)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15)));
 
                     p_chdr.text(Pos2::new(cx, cols_hdr_rect.center().y), Align2::LEFT_CENTER, "Handle", FontId::proportional(11.5), theme::TEXT_DIM);
@@ -2706,8 +2916,9 @@ impl ProcState {
                         .id_salt("handles_table_scroll")
                         .max_height(handles_scroll_h)
                         .auto_shrink([false, false])
-                        .show_rows(ui, 24.0, self.selected_proc_handles.len(), |ui, range| {
-                            for idx in range {
+                        .show_rows(ui, 24.0, filtered_handles_indices.len(), |ui, range| {
+                            for r_idx in range {
+                                let idx = filtered_handles_indices[r_idx];
                                 let h = &self.selected_proc_handles[idx];
                                 let (row_rect, row_resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::click());
                                 let p_row = ui.painter_at(row_rect);
@@ -2734,13 +2945,32 @@ impl ProcState {
                                 ui.painter().with_clip_rect(clip1).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, &h.type_name, font.clone(), type_color);
                                 rx += col_w_type;
 
-                                // Col 2: Handle
+                                // Col 2: Acesso Concedido
+                                let clip_acc = Rect::from_min_max(Pos2::new(rx, row_rect.top()), Pos2::new(rx + col_w_access - 12.0, row_rect.bottom()));
+                                let acc_color = if h.access_str.contains("Controle Total") {
+                                    Color32::from_rgb(0xff, 0x6b, 0x6b)
+                                } else if h.access_str.contains("Gravação") {
+                                    Color32::from_rgb(0xff, 0xa5, 0x00)
+                                } else if h.access_str.contains("Leitura") {
+                                    Color32::from_rgb(0x58, 0xd6, 0x8d)
+                                } else {
+                                    theme::TEXT_DIM
+                                };
+                                ui.painter().with_clip_rect(clip_acc).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, &h.access_str, font.clone(), acc_color);
+                                let tip_acc = format!("Acesso: {} (Máscara: 0x{:08X})", h.access_str, h.granted_access);
+                                ui.interact(clip_acc, ui.id().with(("h_acc_tip", idx)), Sense::hover())
+                                    .on_hover_ui(move |ui| {
+                                        ui.label(egui::RichText::new(tip_acc).size(11.0));
+                                    });
+                                rx += col_w_access;
+
+                                // Col 3: Handle
                                 let hval_str = format!("0x{:08X}", h.handle_val);
                                 let clip2 = Rect::from_min_max(Pos2::new(rx, row_rect.top()), Pos2::new(rx + col_w_hval - 12.0, row_rect.bottom()));
                                 ui.painter().with_clip_rect(clip2).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, hval_str, font.clone(), theme::TEXT_DIM);
                                 rx += col_w_hval;
 
-                                // Col 3: Nome / Caminho
+                                // Col 4: Nome / Caminho
                                 let clip3 = Rect::from_min_max(Pos2::new(rx, row_rect.top()), Pos2::new(row_rect.right() - 8.0, row_rect.bottom()));
                                 ui.painter().with_clip_rect(clip3).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, &h.name, font.clone(), theme::TEXT);
 
@@ -2764,6 +2994,10 @@ impl ProcState {
                                             ui.close();
                                         }
                                         ui.separator();
+                                    }
+                                    if !h.access_str.is_empty() && ui.button("📋  Copiar acesso concedido").clicked() {
+                                        ui.ctx().copy_text(h.access_str.clone());
+                                        ui.close();
                                     }
                                     if ui.button("📋  Copiar nome / caminho").clicked() {
                                         ui.ctx().copy_text(h.name.clone());
@@ -2938,6 +3172,51 @@ impl ProcState {
             self.find_handle_dialog_open = open;
         }
 
+        // Modal Window: Injetar DLL em Processo Remoto
+        if let Some((target_pid, exe_name)) = self.inject_dll_dialog.clone() {
+            let mut open = true;
+            egui::Window::new(format!("💉 Injetar DLL — {} (PID {})", exe_name, target_pid))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(520.0)
+                .show(ui.ctx(), |ui| {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Caminho completo do arquivo DLL a ser injetado:").size(12.0));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.inject_dll_input)
+                                .hint_text(r"C:\caminho\para\sua_dll.dll")
+                                .desired_width(380.0)
+                        );
+                        if ui.button("Procurar...").clicked() {
+                            if let Some(picked) = native::pick_dll_file() {
+                                self.inject_dll_input = picked;
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    let can_inject = !self.inject_dll_input.trim().is_empty() && std::path::Path::new(self.inject_dll_input.trim()).exists();
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(can_inject, egui::Button::new("💉 Injetar DLL")).clicked() {
+                            actions.push(Action::InjectDll(target_pid, self.inject_dll_input.trim().to_string()));
+                            self.inject_dll_dialog = None;
+                        }
+                        if ui.button("Cancelar").clicked() {
+                            self.inject_dll_dialog = None;
+                        }
+                    });
+                    if !can_inject && !self.inject_dll_input.trim().is_empty() {
+                        ui.label(egui::RichText::new("⚠️ Arquivo DLL não encontrado no caminho especificado.").size(11.0).color(Color32::from_rgb(255, 100, 100)));
+                    }
+                    ui.add_space(4.0);
+                });
+            if !open {
+                self.inject_dll_dialog = None;
+            }
+        }
+
         self.mem_display = mem_display;
         self.disk_display = disk_display;
         self.net_display = net_display;
@@ -2997,6 +3276,27 @@ impl ProcState {
                     *toast = Some(match native::create_process_dump(pid, &exe) {
                         Ok(p) => format!("Arquivo de despejo criado: {p}"),
                         Err(e) => format!("Falha ao criar dump: {e}"),
+                    });
+                }
+                Action::DumpFull(pid, exe) => {
+                    *toast = Some(match native::create_process_dump_ex(pid, &exe, true) {
+                        Ok(p) => format!("Arquivo de despejo completo criado: {p}"),
+                        Err(e) => format!("Falha ao criar dump completo: {e}"),
+                    });
+                }
+                Action::Restart(pid, path, cmd) => {
+                    *toast = Some(match native::restart_process(pid, &path, &cmd) {
+                        Ok(()) => format!("Processo {pid} reiniciado com sucesso."),
+                        Err(e) => format!("Falha ao reiniciar processo: {e}"),
+                    });
+                }
+                Action::InjectDll(pid, dll) => {
+                    *toast = Some(match native::inject_dll_to_process(pid, &dll) {
+                        Ok(()) => {
+                            self.last_module_fetch_pid = None; // trigger refresh of modules
+                            format!("DLL injetada com sucesso no processo {pid}.")
+                        }
+                        Err(e) => format!("Falha na injeção de DLL: {e}"),
                     });
                 }
                 Action::ExportCsv => {
