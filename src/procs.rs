@@ -335,6 +335,8 @@ pub struct ProcState {
     pub table_scroll_x: f32,
     pub selected_proc_modules: Vec<native::ProcessModule>,
     pub last_module_fetch_pid: Option<u32>,
+    pub module_sort_col: usize,
+    pub module_sort_desc: bool,
     pub selected_proc_handles: Vec<native::ProcessHandleItem>,
     pub last_handle_fetch_pid: Option<u32>,
     pub find_handle_dialog_open: bool,
@@ -409,6 +411,8 @@ impl Default for ProcState {
             table_scroll_x: 0.0,
             selected_proc_modules: Vec::new(),
             last_module_fetch_pid: None,
+            module_sort_col: 0,
+            module_sort_desc: false,
             selected_proc_handles: Vec::new(),
             last_handle_fetch_pid: None,
             find_handle_dialog_open: false,
@@ -655,6 +659,25 @@ impl ProcState {
                 .unwrap_or_default(),
             None => vec![],
         }
+    }
+
+    pub fn sort_current_modules(&mut self, vt: &crate::virustotal::VtScanner) {
+        let col = self.module_sort_col;
+        let desc = self.module_sort_desc;
+        self.selected_proc_modules.sort_by(|a, b| {
+            let o = match col {
+                0 => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                1 => {
+                    let score_a = vt.get_result(&a.path).map(|r| r.sort_score()).unwrap_or(-1.0);
+                    let score_b = vt.get_result(&b.path).map(|r| r.sort_score()).unwrap_or(-1.0);
+                    score_a.partial_cmp(&score_b).unwrap_or(std::cmp::Ordering::Equal)
+                }
+                2 => a.base_addr.cmp(&b.base_addr),
+                3 => a.size_bytes.cmp(&b.size_bytes),
+                _ => a.path.to_lowercase().cmp(&b.path.to_lowercase()),
+            };
+            if desc { o.reverse() } else { o }
+        });
     }
 
     /// Returns true when the user asked for "Executar nova tarefa".
@@ -2300,6 +2323,14 @@ impl ProcState {
                 if self.lower_pane_mode == LowerPaneMode::Modules || (self.lower_pane_mode == LowerPaneMode::None && self.show_modules_pane) {
                     if self.last_module_fetch_pid != Some(spid) {
                         self.selected_proc_modules = native::get_process_modules(spid);
+                        if vt.is_active() {
+                            for m in &self.selected_proc_modules {
+                                if !m.path.is_empty() {
+                                    vt.enqueue_path(&m.path);
+                                }
+                            }
+                        }
+                        self.sort_current_modules(vt);
                         self.last_module_fetch_pid = Some(spid);
                     }
                 } else if self.lower_pane_mode == LowerPaneMode::Handles {
@@ -2363,6 +2394,14 @@ impl ProcState {
                 self.show_modules_pane = true;
                 if let Some(spid) = sel_pid {
                     self.selected_proc_modules = native::get_process_modules(spid);
+                    if vt.is_active() {
+                        for m in &self.selected_proc_modules {
+                            if !m.path.is_empty() {
+                                vt.enqueue_path(&m.path);
+                            }
+                        }
+                    }
+                    self.sort_current_modules(vt);
                     self.last_module_fetch_pid = Some(spid);
                 }
             }
@@ -2435,11 +2474,14 @@ impl ProcState {
                         ui.label(egui::RichText::new("Nenhum módulo acessível para este processo (pode requerer privilégios de administrador ou ser um processo protegido).").size(12.0).color(theme::TEXT_DIM));
                     });
                 } else {
-                    let col_w_name = 220.0f32;
-                    let col_w_base = 170.0f32;
-                    let col_w_size = 100.0f32;
+                    let col_w_name = 200.0f32;
+                    let col_w_vt = 130.0f32;
+                    let col_w_base = 160.0f32;
+                    let col_w_size = 90.0f32;
+                    let table_w = ui.available_width().max(840.0);
 
-                    let (cols_hdr_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::hover());
+                    // Columns header bar with sort support
+                    let (cols_hdr_rect, _) = ui.allocate_exact_size(egui::vec2(table_w, 26.0), Sense::hover());
                     let p_chdr = ui.painter_at(cols_hdr_rect);
                     p_chdr.rect_filled(cols_hdr_rect, 0.0, Color32::from_rgba_unmultiplied(255, 255, 255, 6));
                     p_chdr.line_segment(
@@ -2447,20 +2489,53 @@ impl ProcState {
                         Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
                     );
 
-                    let mut cx = cols_hdr_rect.left() + left_pad;
-                    p_chdr.text(Pos2::new(cx, cols_hdr_rect.center().y), Align2::LEFT_CENTER, "Nome do Módulo", FontId::proportional(11.5), theme::TEXT_DIM);
-                    cx += col_w_name;
-                    p_chdr.line_segment([Pos2::new(cx - 8.0, cols_hdr_rect.top() + 4.0), Pos2::new(cx - 8.0, cols_hdr_rect.bottom() - 4.0)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15)));
+                    let header_cols: [(&str, f32, usize); 5] = [
+                        ("Nome do Módulo", col_w_name, 0),
+                        ("VirusTotal", col_w_vt, 1),
+                        ("Endereço Base", col_w_base, 2),
+                        ("Tamanho", col_w_size, 3),
+                        ("Caminho Completo", (table_w - left_pad - col_w_name - col_w_vt - col_w_base - col_w_size).max(180.0), 4),
+                    ];
 
-                    p_chdr.text(Pos2::new(cx, cols_hdr_rect.center().y), Align2::LEFT_CENTER, "Endereço Base", FontId::proportional(11.5), theme::TEXT_DIM);
-                    cx += col_w_base;
-                    p_chdr.line_segment([Pos2::new(cx - 8.0, cols_hdr_rect.top() + 4.0), Pos2::new(cx - 8.0, cols_hdr_rect.bottom() - 4.0)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15)));
+                    let mut hx = cols_hdr_rect.left() + left_pad;
+                    let mut re_sort = false;
+                    for (title, w, col_idx) in header_cols {
+                        let col_rect = Rect::from_min_size(Pos2::new(hx, cols_hdr_rect.top()), egui::vec2(w, cols_hdr_rect.height()));
+                        let resp = ui.interact(col_rect, ui.id().with(("mod_hdr_col", col_idx)), Sense::click());
+                        if resp.hovered() {
+                            p_chdr.rect_filled(col_rect, 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 12));
+                        }
+                        if resp.clicked() {
+                            if self.module_sort_col == col_idx {
+                                self.module_sort_desc = !self.module_sort_desc;
+                            } else {
+                                self.module_sort_col = col_idx;
+                                self.module_sort_desc = false;
+                            }
+                            re_sort = true;
+                        }
 
-                    p_chdr.text(Pos2::new(cx, cols_hdr_rect.center().y), Align2::LEFT_CENTER, "Tamanho", FontId::proportional(11.5), theme::TEXT_DIM);
-                    cx += col_w_size;
-                    p_chdr.line_segment([Pos2::new(cx - 8.0, cols_hdr_rect.top() + 4.0), Pos2::new(cx - 8.0, cols_hdr_rect.bottom() - 4.0)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15)));
+                        let title_text = if self.module_sort_col == col_idx {
+                            let arrow = if self.module_sort_desc { " ▾" } else { " ▴" };
+                            format!("{title}{arrow}")
+                        } else {
+                            title.to_string()
+                        };
+                        let text_color = if self.module_sort_col == col_idx { theme::ACCENT } else { theme::TEXT_DIM };
+                        p_chdr.text(Pos2::new(hx, cols_hdr_rect.center().y), Align2::LEFT_CENTER, title_text, FontId::proportional(11.5), text_color);
 
-                    p_chdr.text(Pos2::new(cx, cols_hdr_rect.center().y), Align2::LEFT_CENTER, "Caminho Completo", FontId::proportional(11.5), theme::TEXT_DIM);
+                        hx += w;
+                        if col_idx < 4 {
+                            p_chdr.line_segment(
+                                [Pos2::new(hx - 8.0, cols_hdr_rect.top() + 4.0), Pos2::new(hx - 8.0, cols_hdr_rect.bottom() - 4.0)],
+                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15)),
+                            );
+                        }
+                    }
+
+                    if re_sort {
+                        self.sort_current_modules(vt);
+                    }
 
                     let modules_scroll_h = (modules_pane_h - 30.0 - 26.0 - 10.0).max(60.0);
                     egui::ScrollArea::both()
@@ -2470,7 +2545,10 @@ impl ProcState {
                         .show_rows(ui, 24.0, self.selected_proc_modules.len(), |ui, range| {
                             for idx in range {
                                 let m = &self.selected_proc_modules[idx];
-                                let (row_rect, row_resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::click());
+                                if vt.is_active() && !m.path.is_empty() {
+                                    vt.enqueue_path(&m.path);
+                                }
+                                let (row_rect, row_resp) = ui.allocate_exact_size(egui::vec2(table_w, 24.0), Sense::click());
                                 let p_row = ui.painter_at(row_rect);
 
                                 if row_resp.hovered() {
@@ -2482,21 +2560,63 @@ impl ProcState {
                                 let mut rx = row_rect.left() + left_pad;
                                 let font = FontId::proportional(11.5);
 
+                                // 1. Module Name
                                 let clip1 = Rect::from_min_max(Pos2::new(rx, row_rect.top()), Pos2::new(rx + col_w_name - 12.0, row_rect.bottom()));
                                 ui.painter().with_clip_rect(clip1).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, &m.name, font.clone(), theme::TEXT);
                                 rx += col_w_name;
 
+                                // 2. VirusTotal
+                                let (vt_text, vt_color, vt_sha) = if !vt.is_active() {
+                                    ("Desativado".to_string(), theme::TEXT_DIM, None)
+                                } else if m.path.is_empty() {
+                                    ("-".to_string(), theme::TEXT_DIM, None)
+                                } else {
+                                    match vt.get_result(&m.path) {
+                                        None | Some(crate::virustotal::VtScanResult::Queued) => {
+                                            ("Aguardando...".to_string(), theme::TEXT_DIM, None)
+                                        }
+                                        Some(crate::virustotal::VtScanResult::Scanning) => {
+                                            ("Analisando...".to_string(), Color32::from_rgb(0xfc, 0xc4, 0x19), None)
+                                        }
+                                        Some(crate::virustotal::VtScanResult::Clean { positives, total, sha256 }) => (
+                                            format!("{positives}/{total} Limpo"),
+                                            Color32::from_rgb(0x58, 0xd6, 0x8d),
+                                            Some(sha256),
+                                        ),
+                                        Some(crate::virustotal::VtScanResult::Detected { positives, total, sha256 }) => (
+                                            format!("{positives}/{total} Ameaça"),
+                                            Color32::from_rgb(0xff, 0x6b, 0x6b),
+                                            Some(sha256),
+                                        ),
+                                        Some(crate::virustotal::VtScanResult::NotFound { sha256 }) => {
+                                            ("Não listado".to_string(), theme::TEXT_DIM, Some(sha256))
+                                        }
+                                        Some(crate::virustotal::VtScanResult::RateLimited) => {
+                                            ("Aguardando cota...".to_string(), Color32::from_rgb(0xfc, 0xc4, 0x19), None)
+                                        }
+                                        Some(crate::virustotal::VtScanResult::Error(_)) => {
+                                            ("Erro API".to_string(), Color32::from_rgb(0xff, 0x6b, 0x6b), None)
+                                        }
+                                    }
+                                };
+                                let clip_vt = Rect::from_min_max(Pos2::new(rx, row_rect.top()), Pos2::new(rx + col_w_vt - 12.0, row_rect.bottom()));
+                                ui.painter().with_clip_rect(clip_vt).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, &vt_text, font.clone(), vt_color);
+                                rx += col_w_vt;
+
+                                // 3. Base Address
                                 let base_str = format!("0x{:016X}", m.base_addr);
                                 let clip2 = Rect::from_min_max(Pos2::new(rx, row_rect.top()), Pos2::new(rx + col_w_base - 12.0, row_rect.bottom()));
                                 ui.painter().with_clip_rect(clip2).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, base_str, font.clone(), theme::TEXT_DIM);
                                 rx += col_w_base;
 
+                                // 4. Size
                                 let kb = m.size_bytes as f32 / 1024.0;
                                 let size_str = if kb >= 1024.0 { format!("{:.1} MB", kb / 1024.0) } else { format!("{:.0} KB", kb) };
                                 let clip3 = Rect::from_min_max(Pos2::new(rx, row_rect.top()), Pos2::new(rx + col_w_size - 12.0, row_rect.bottom()));
                                 ui.painter().with_clip_rect(clip3).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, size_str, font.clone(), theme::TEXT);
                                 rx += col_w_size;
 
+                                // 5. Full Path
                                 let clip4 = Rect::from_min_max(Pos2::new(rx, row_rect.top()), Pos2::new(row_rect.right() - 8.0, row_rect.bottom()));
                                 ui.painter().with_clip_rect(clip4).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, &m.path, font.clone(), theme::TEXT_DIM);
 
@@ -2512,6 +2632,19 @@ impl ProcState {
                                         native::open_location(&m.path);
                                         ui.close();
                                     }
+                                    if let Some(sha) = &vt_sha {
+                                        if ui.button("🌐  Abrir no VirusTotal").clicked() {
+                                            let url = format!("https://www.virustotal.com/gui/file/{}", sha);
+                                            let _ = std::process::Command::new("cmd").args(["/c", "start", "", &url]).spawn();
+                                            ui.close();
+                                        }
+                                    }
+                                    if vt.is_active() && !m.path.is_empty() {
+                                        if ui.button("🛡  Reverificar no VirusTotal").clicked() {
+                                            vt.enqueue_path(&m.path);
+                                            ui.close();
+                                        }
+                                    }
                                     ui.separator();
                                     if ui.button("📋  Copiar caminho").clicked() {
                                         ui.ctx().copy_text(m.path.clone());
@@ -2520,6 +2653,12 @@ impl ProcState {
                                     if ui.button("📋  Copiar nome do módulo").clicked() {
                                         ui.ctx().copy_text(m.name.clone());
                                         ui.close();
+                                    }
+                                    if let Some(sha) = &vt_sha {
+                                        if ui.button("📋  Copiar Hash SHA-256").clicked() {
+                                            ui.ctx().copy_text(sha.clone());
+                                            ui.close();
+                                        }
                                     }
                                     if ui.button("\u{E721}  Pesquisar online").clicked() {
                                         let url = format!("https://www.google.com/search?q={}", m.name);
