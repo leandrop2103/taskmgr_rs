@@ -16,7 +16,7 @@ use crate::theme::{self, BtnKind};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke};
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, SYSTEMTIME};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
     TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -1272,6 +1272,15 @@ unsafe extern "system" {
         lplpbuffer: *mut *mut c_void,
         puilen: *mut u32,
     ) -> i32;
+    fn FileTimeToSystemTime(
+        lpFileTime: *const FILETIME,
+        lpSystemTime: *mut SYSTEMTIME,
+    ) -> i32;
+    fn SystemTimeToTzSpecificLocalTime(
+        lpTimeZoneInformation: *const std::ffi::c_void,
+        lpUniversalTime: *const SYSTEMTIME,
+        lpLocalTime: *mut SYSTEMTIME,
+    ) -> i32;
 }
 
 pub(crate) fn query_pe_version_info(path: &str, fallback_name: &str) -> (String, String, String) {
@@ -1359,6 +1368,20 @@ pub(crate) fn query_pe_version_info(path: &str, fallback_name: &str) -> (String,
     }
 }
 
+fn filetime_to_local_systemtime(ft: &FILETIME) -> Option<SYSTEMTIME> {
+    unsafe {
+        let mut utc_st = SYSTEMTIME::default();
+        let mut loc_st = SYSTEMTIME::default();
+        if FileTimeToSystemTime(ft, &mut utc_st) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc_st, &mut loc_st) != 0
+        {
+            Some(loc_st)
+        } else {
+            None
+        }
+    }
+}
+
 fn query_pe_header_info(path: &str) -> (String, bool) {
     use std::io::Read;
     let Ok(mut f) = std::fs::File::open(path) else {
@@ -1383,7 +1406,26 @@ fn query_pe_header_info(path: &str) -> (String, bool) {
         buf[e_lfanew + 10],
         buf[e_lfanew + 11],
     ]);
-    let ts_str = format_unix_timestamp(ts as u64);
+
+    // Check if PE timestamp is within a reasonable epoch (between 1990 and 2045)
+    let ts_str = if ts >= 631_152_000 && ts <= 2_366_841_600 {
+        format_unix_timestamp(ts as u64)
+    } else {
+        // Fall back to file modification time if PE TimeDateStamp is zeroed or synthetic
+        if let Ok(meta) = std::fs::metadata(path) {
+            if let Ok(modified) = meta.modified() {
+                if let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) {
+                    format_unix_timestamp(dur.as_secs())
+                } else {
+                    format_unix_timestamp(ts as u64)
+                }
+            } else {
+                format_unix_timestamp(ts as u64)
+            }
+        } else {
+            format_unix_timestamp(ts as u64)
+        }
+    };
     (ts_str, is_64)
 }
 
@@ -1391,30 +1433,18 @@ fn format_unix_timestamp(secs: u64) -> String {
     if secs == 0 {
         return "n/a".to_string();
     }
-    // Convert Unix timestamp (seconds since 1970-01-01) to human readable date/time
-    let days = secs / 86400;
-    let rem = secs % 86400;
-    let h = rem / 3600;
-    let m = (rem % 3600) / 60;
-    let s = rem % 60;
-    let wday = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(days % 7) as usize];
-
-    // Civil date from days since 1970-01-01
-    let z = days as i64 + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if mo <= 2 { y + 1 } else { y };
-    let mon_name = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ][(mo.saturating_sub(1) as usize).min(11)];
-
-    format!("{} {} {:02} {:02}:{:02}:{:02} {}", wday, mon_name, d, h, m, s, year)
+    let ft_val = (secs.saturating_add(11_644_473_600)).saturating_mul(10_000_000);
+    let ft = FILETIME {
+        dwLowDateTime: (ft_val & 0xFFFFFFFF) as u32,
+        dwHighDateTime: (ft_val >> 32) as u32,
+    };
+    if let Some(st) = filetime_to_local_systemtime(&ft) {
+        return format!(
+            "{:02}/{:02}/{:04} {:02}:{:02}:{:02}",
+            st.wDay, st.wMonth, st.wYear, st.wHour, st.wMinute, st.wSecond
+        );
+    }
+    "n/a".to_string()
 }
 
 fn find_autostart_location(path: &str, exe_name: &str) -> String {
@@ -1482,29 +1512,13 @@ fn query_process_start_time(pid: u32) -> String {
         if !ok {
             return "n/d".to_string();
         }
-        let ft_100ns = filetime_to_u64(create_t);
-        // Convert Windows FILETIME (100ns since 1601-01-01) to Unix seconds
-        let unix_secs = (ft_100ns / 10_000_000).saturating_sub(11_644_473_600);
-        // Adjust for local timezone (-3h BRT default or local offset)
-        let local_secs = unix_secs.saturating_sub(3 * 3600);
-        let days = local_secs / 86400;
-        let rem = local_secs % 86400;
-        let hh = rem / 3600;
-        let mm = (rem % 3600) / 60;
-        let ss = rem % 60;
-
-        let z = days as i64 + 719468;
-        let era = if z >= 0 { z } else { z - 146096 } / 146097;
-        let doe = (z - era * 146097) as u64;
-        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-        let y = yoe as i64 + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let mo = if mp < 10 { mp + 3 } else { mp - 9 };
-        let year = if mo <= 2 { y + 1 } else { y };
-
-        format!("{:02}:{:02}:{:02}   {:02}/{:02}/{}", hh, mm, ss, d, mo, year)
+        if let Some(st) = filetime_to_local_systemtime(&create_t) {
+            return format!(
+                "{:02}:{:02}:{:02}   {:02}/{:02}/{:04}",
+                st.wHour, st.wMinute, st.wSecond, st.wDay, st.wMonth, st.wYear
+            );
+        }
+        "n/d".to_string()
     }
 }
 
