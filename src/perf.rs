@@ -520,15 +520,16 @@ impl PerfState {
 
             // Right column: Selected metric full view
             let right_w = ui.available_width().max(400.0);
+            let right_h = ui.available_height();
             ui.allocate_ui_with_layout(
-                egui::vec2(right_w, ui.available_height()),
+                egui::vec2(right_w, right_h),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     egui::ScrollArea::vertical()
                         .id_salt("perf_detail")
                         .auto_shrink([false, false])
                         .show(ui, |ui| match cur {
-                            Sel::Cpu => self.cpu_detail(ui, sys, freq),
+                            Sel::Cpu => self.cpu_detail(ui, sys, freq, right_h),
                             Sel::Mem => self.mem_detail(ui, sys),
                             Sel::Disk(i) => self.disk_detail(ui, i),
                             Sel::Net(i) => self.net_detail(ui, i),
@@ -544,7 +545,7 @@ impl PerfState {
         self.cpu_logical_view = !self.cpu_logical_view;
     }
 
-    fn cpu_detail(&mut self, ui: &mut egui::Ui, sys: &System, freq: f32) {
+    fn cpu_detail(&mut self, ui: &mut egui::Ui, sys: &System, freq: f32, right_h: f32) {
         let brand = sys.cpus().first().map(|c| c.brand().to_string()).unwrap_or_default();
 
         if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::L)) {
@@ -586,38 +587,103 @@ impl PerfState {
         let w = ui.available_width() - 16.0;
         let total_w = w.max(300.0);
 
+        // Calculate available vertical space for the CPU graphs to ensure bottom stats and details stay visible
+        let top_header_h = 70.0;
+        let bottom_stats_h = 205.0 + if self.power_plans.is_empty() { 0.0 } else { 48.0 };
+        let spacing_h = 28.0;
+        let max_graph_h = (right_h - top_header_h - bottom_stats_h - spacing_h).max(100.0);
+
         if self.cpu_logical_view {
             let n = self.cores.len().max(1);
-            let cols = if n <= 4 { n } else { 4 };
-            let rows = n.div_ceil(cols);
-            let gap = 10.0;
-            let cw = ((total_w - gap * (cols as f32 - 1.0)) / cols as f32).max(40.0);
-            let ch = 122.0;
-            let total_h = ch * rows as f32 + gap * (rows as f32 - 1.0);
+
+            // Responsive multi-core layout:
+            // Dynamically evaluate column and row options to scale graphs so they fit within the visible window
+            let mut best_cols = 1;
+            let mut best_rows = 1;
+            let mut best_cw = total_w;
+            let mut best_ch = max_graph_h;
+            let mut best_gap = 6.0f32;
+            let mut best_score = f32::MAX;
+
+            let max_c = n.min(24);
+            for c in 1..=max_c {
+                let r = (n + c - 1) / c;
+                let gap = if r >= 6 || c >= 8 {
+                    3.0
+                } else if r >= 3 || c >= 4 {
+                    5.0
+                } else {
+                    7.0
+                };
+                let cw = (total_w - gap * (c as f32 - 1.0)) / c as f32;
+                if cw < 28.0 {
+                    continue;
+                }
+
+                let ch_fill = (max_graph_h - gap * (r as f32 - 1.0)) / r as f32;
+                let ch = ch_fill.clamp(28.0, 160.0);
+                let total_h = ch * r as f32 + gap * (r as f32 - 1.0);
+                let overflow = (total_h - max_graph_h).max(0.0);
+
+                let aspect = cw / ch;
+                let aspect_diff = (aspect - 1.75).abs();
+                let empty_cells = (c * r) - n;
+
+                // Heavily penalize overflow so it fits vertically without scrolling
+                let score = overflow * 20.0 + aspect_diff * 1.5 + (empty_cells as f32) * 0.1;
+                if score < best_score {
+                    best_score = score;
+                    best_cols = c;
+                    best_rows = r;
+                    best_cw = cw;
+                    best_ch = ch;
+                    best_gap = gap;
+                }
+            }
+
+            let total_h = best_ch * best_rows as f32 + best_gap * (best_rows as f32 - 1.0);
             let (area, resp) = ui.allocate_exact_size(egui::vec2(total_w, total_h), Sense::click());
 
             for (i, s) in self.cores.iter().enumerate() {
-                let (cx, cy) = (i % cols, i / cols);
+                let (cx, cy) = (i % best_cols, i / best_cols);
                 let r = Rect::from_min_size(
-                    area.min + egui::vec2(cx as f32 * (cw + gap), cy as f32 * (ch + gap)),
-                    egui::vec2(cw, ch),
+                    area.min + egui::vec2(cx as f32 * (best_cw + best_gap), cy as f32 * (best_ch + best_gap)),
+                    egui::vec2(best_cw, best_ch),
                 );
                 draw_graph(ui, r, &[s], theme::CPU_COLOR, 100.0, true);
                 let p_core = ui.painter().with_clip_rect(r);
+
+                let (font_sz, pad_x, pad_y) = if best_ch < 40.0 || best_cw < 50.0 {
+                    (8.5f32, 3.0f32, 2.0f32)
+                } else if best_ch < 58.0 || best_cw < 70.0 {
+                    (10.0f32, 5.0f32, 3.0f32)
+                } else {
+                    (11.5f32, 7.0f32, 4.0f32)
+                };
+
+                let title = if best_cw < 46.0 {
+                    format!("{i}")
+                } else {
+                    format!("CPU {i}")
+                };
+
                 p_core.text(
-                    r.min + egui::vec2(8.0, 5.0),
+                    r.min + egui::vec2(pad_x, pad_y),
                     Align2::LEFT_TOP,
-                    format!("CPU {i}"),
-                    FontId::proportional(11.5),
+                    title,
+                    FontId::proportional(font_sz),
                     theme::TEXT_DIM,
                 );
-                p_core.text(
-                    Pos2::new(r.right() - 8.0, r.top() + 5.0),
-                    Align2::RIGHT_TOP,
-                    format!("{:.0}%", s.last()),
-                    FontId::proportional(11.5),
-                    theme::TEXT,
-                );
+
+                if best_cw >= 44.0 && best_ch >= 32.0 {
+                    p_core.text(
+                        Pos2::new(r.right() - pad_x, r.top() + pad_y),
+                        Align2::RIGHT_TOP,
+                        format!("{:.0}%", s.last()),
+                        FontId::proportional(font_sz),
+                        theme::TEXT,
+                    );
+                }
             }
 
             resp.context_menu(|ui| {
@@ -627,7 +693,8 @@ impl PerfState {
                 ui.radio_value(&mut self.cpu_logical_view, true, "Processadores lógicos");
             });
         } else {
-            let (area, resp) = ui.allocate_exact_size(egui::vec2(total_w, 240.0), Sense::click());
+            let main_h = max_graph_h.clamp(160.0, 260.0);
+            let (area, resp) = ui.allocate_exact_size(egui::vec2(total_w, main_h), Sense::click());
             draw_graph(ui, area, &[&self.cpu_total], theme::CPU_COLOR, 100.0, true);
             resp.context_menu(|ui| {
                 ui.label(egui::RichText::new("Alterar gráfico para").strong());
@@ -1176,20 +1243,27 @@ fn kv_fixed(ui: &mut egui::Ui, k: &str, v: &str, key_width: f32) {
 }
 
 fn draw_graph(ui: &egui::Ui, rect: Rect, series: &[&Series], color: Color32, scale: f32, grid: bool) {
-    let corner_r = if grid { 8.0 } else { 4.0 };
+    let corner_r = if grid { (rect.height() * 0.1).clamp(2.0, 8.0) } else { 4.0 };
     let p = ui.painter_at(rect);
     p.rect_filled(rect, corner_r, Color32::from_rgb(0x18, 0x18, 0x18));
     if grid {
-        let step = rect.width() / 10.0;
-        for i in 1..10 {
+        let (num_h_lines, num_v_lines) = if rect.height() < 38.0 || rect.width() < 55.0 {
+            (1, 3)
+        } else if rect.height() < 60.0 || rect.width() < 80.0 {
+            (2, 5)
+        } else {
+            (4, 10)
+        };
+        let step = rect.width() / num_v_lines as f32;
+        for i in 1..num_v_lines {
             let x = rect.left() + step * i as f32;
             p.line_segment(
                 [Pos2::new(x, rect.top() + 2.0), Pos2::new(x, rect.bottom() - 2.0)],
                 Stroke::new(1.0, theme::GRID_LINE),
             );
         }
-        let vstep = rect.height() / 4.0;
-        for i in 1..4 {
+        let vstep = rect.height() / num_h_lines as f32;
+        for i in 1..num_h_lines {
             let y = rect.top() + vstep * i as f32;
             p.line_segment(
                 [Pos2::new(rect.left() + 2.0, y), Pos2::new(rect.right() - 2.0, y)],
@@ -1198,6 +1272,7 @@ fn draw_graph(ui: &egui::Ui, rect: Rect, series: &[&Series], color: Color32, sca
         }
     }
     let scale = scale.max(0.0001);
+    let stroke_w = if rect.height() < 42.0 { 1.2 } else { 1.6 };
     for (idx, s) in series.iter().enumerate() {
         let n = s.0.len().max(2);
         let pts: Vec<Pos2> = s
@@ -1232,7 +1307,7 @@ fn draw_graph(ui: &egui::Ui, rect: Rect, series: &[&Series], color: Color32, sca
             p.with_clip_rect(rect).add(egui::Shape::mesh(mesh));
         }
         p.with_clip_rect(rect)
-            .add(egui::Shape::line(pts, Stroke::new(1.6, line_color)));
+            .add(egui::Shape::line(pts, Stroke::new(stroke_w, line_color)));
     }
     p.rect_stroke(
         rect,
