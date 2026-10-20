@@ -3,35 +3,21 @@ use std::path::Path;
 
 fn main() {
     let ver_path = Path::new("VERSION");
-    let raw = fs::read_to_string(ver_path).unwrap_or_else(|_| "0.1.0".to_string());
-    let parts: Vec<u32> = raw
-        .trim()
+    let raw = fs::read_to_string(ver_path).unwrap_or_else(|_| "1.1.10".to_string());
+    let new_ver = raw.trim().to_string();
+    let parts: Vec<u32> = new_ver
         .split('.')
         .map(|s| s.parse::<u32>().unwrap_or(0))
         .collect();
 
-    let (mut major, mut minor, mut patch) = match parts.as_slice() {
+    let (major, minor, patch) = match parts.as_slice() {
         [ma, mi, pa, ..] => (*ma, *mi, *pa),
-        _ => (0, 1, 0),
+        _ => (1, 1, 10),
     };
 
-    // Rule: increment patch 1..=10, then roll over to minor+1 and patch=1
-    if patch < 10 {
-        patch += 1;
-    } else {
-        patch = 1;
-        if minor < 10 {
-            minor += 1;
-        } else {
-            minor = 1;
-            major += 1;
-        }
-    }
-
-    let new_ver = format!("{}.{}.{}", major, minor, patch);
-    let _ = fs::write(ver_path, format!("{}\n", new_ver));
-
-    println!("cargo:rerun-if-changed=.always_bump_version");
+    println!("cargo:rerun-if-changed=VERSION");
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=assets/app_icon.ico");
     println!("cargo:rustc-env=APP_VERSION={}", new_ver);
 
     if std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() == "windows" {
