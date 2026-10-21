@@ -658,6 +658,14 @@ impl ProcState {
         }
 
         let mut groups: Vec<Group> = map.into_values().collect();
+        if self.group_histories.len() > groups.len() + 100 {
+            let active_groups: HashSet<&str> = groups.iter().map(|g| g.exe.as_str()).collect();
+            self.group_histories.retain(|k, _| active_groups.contains(k.as_str()));
+        }
+        if self.icons.len() > 300 {
+            let active_groups: HashSet<&str> = groups.iter().map(|g| g.exe.as_str()).collect();
+            self.icons.retain(|k, _| active_groups.contains(k.as_str()));
+        }
         for g in &mut groups {
             g.procs.sort_by(|a, b| b.mem.cmp(&a.mem));
             g.gpu = g.gpu.min(100.0);

@@ -912,7 +912,6 @@ impl LogonState {
             }
 
             let sel_item = self.selected_item();
-            let has_sel = sel_item.is_some();
 
             if theme::fluent_button(
                 ui,
@@ -942,8 +941,7 @@ impl LogonState {
                 }
             }
 
-            if has_sel {
-                let it = sel_item.unwrap();
+            if let Some(it) = sel_item {
                 if theme::fluent_button_ex(
                     ui,
                     "\u{E74D}",
@@ -1357,15 +1355,11 @@ impl ScheduledTasksState {
             }
 
             let sel_task = self.selected_item();
-            let has_sel = sel_task.is_some();
+            if let Some(it) = sel_task.as_ref() {
+                if theme::fluent_button(ui, "\u{E768}", "Executar Agora", true).clicked() {
+                    run_task_target = Some(it.id.clone());
+                }
 
-            if has_sel && theme::fluent_button(ui, "\u{E768}", "Executar Agora", true).clicked() {
-                let it = sel_task.unwrap();
-                run_task_target = Some(it.id.clone());
-            }
-
-            if has_sel {
-                let it = sel_task.unwrap();
                 if theme::fluent_button_ex(
                     ui,
                     "\u{E74D}",
@@ -1406,8 +1400,7 @@ impl ScheduledTasksState {
                 }
             }
 
-            if has_sel {
-                let it = sel_task.unwrap();
+            if let Some(it) = sel_task.as_ref() {
                 if !it.image_path.is_empty()
                     && theme::fluent_button(ui, "\u{E8DA}", "Abrir Local", true).clicked()
                 {

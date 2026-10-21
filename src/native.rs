@@ -1,13 +1,17 @@
 //! Thin wrappers over the Win32 APIs used by the app (Windows 10 and 11).
 
 use std::ffi::c_void;
-use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, HANDLE, HMODULE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Services::*;
 use windows::Win32::System::Threading::*;
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{BOOL, HSTRING, PCWSTR, w};
+
+unsafe extern "system" {
+    fn FreeLibrary(hLibModule: HMODULE) -> BOOL;
+}
 
 pub fn kill(pid: u32) -> Result<(), String> {
     unsafe {
@@ -201,6 +205,7 @@ pub fn create_process_dump_ex(pid: u32, exe_name: &str, full_dump: bool) -> Resu
             Err("Função MiniDumpWriteDump não encontrada em dbghelp.dll".into())
         };
 
+        let _ = FreeLibrary(dbghelp);
         let _ = CloseHandle(h_file);
         let _ = CloseHandle(h_proc);
         res
@@ -1574,6 +1579,7 @@ pub fn verify_file_signature(path: &str) -> bool {
             return false;
         };
         let Some(proc) = GetProcAddress(h_mod, s!("WinVerifyTrust")) else {
+            let _ = FreeLibrary(h_mod);
             return false;
         };
         type WinVerifyTrustFn = unsafe extern "system" fn(
@@ -1613,6 +1619,7 @@ pub fn verify_file_signature(path: &str) -> bool {
         ];
 
         let status = win_verify_trust(0, &action_guid, &mut data);
+        let _ = FreeLibrary(h_mod);
         status == 0
     }
 }
@@ -1804,15 +1811,21 @@ pub fn get_process_handles(pid: u32) -> Vec<ProcessHandleItem> {
 
         let snap = &*(buf.as_ptr() as *const SYSTEM_HANDLE_INFORMATION_EX);
         let count = snap.number_of_handles;
-        let entries_ptr = buf.as_ptr().add(std::mem::size_of::<SYSTEM_HANDLE_INFORMATION_EX>())
-            as *const SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX;
+        let hdr_size = std::mem::size_of::<SYSTEM_HANDLE_INFORMATION_EX>();
+        let entry_size = std::mem::size_of::<SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX>();
+        if buf.len() < hdr_size {
+            return result;
+        }
+        let max_possible = (buf.len() - hdr_size) / entry_size;
+        let safe_count = count.min(max_possible);
+        let entries_ptr = buf.as_ptr().add(hdr_size) as *const SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX;
 
         let Ok(h_proc) = OpenProcess(PROCESS_DUP_HANDLE, false, pid) else {
             return result;
         };
         let current_proc = GetCurrentProcess();
 
-        let entries = std::slice::from_raw_parts(entries_ptr, count);
+        let entries = std::slice::from_raw_parts(entries_ptr, safe_count);
         let mut type_buf = vec![0u8; 4096];
         let mut name_buf = vec![0u8; 8192];
         let mut path_buf = [0u16; 1024];
@@ -1960,7 +1973,9 @@ pub fn close_remote_handle(pid: u32, handle_val: usize) -> Result<(), String> {
             false,
             DUPLICATE_CLOSE_SOURCE,
         );
-        let _ = CloseHandle(dup_h);
+        if res.is_ok() && !dup_h.is_invalid() && !dup_h.0.is_null() {
+            let _ = CloseHandle(dup_h);
+        }
         let _ = CloseHandle(h_proc);
         res.map_err(|e| format!("Falha ao fechar handle remoto: {e}"))
     }
@@ -2001,10 +2016,22 @@ pub fn find_processes_locking_file(file_path: &str) -> Vec<(u32, String)> {
             return results;
         };
 
-        let Some(p_start) = GetProcAddress(h_mod, s!("RmStartSession")) else { return results; };
-        let Some(p_reg) = GetProcAddress(h_mod, s!("RmRegisterResources")) else { return results; };
-        let Some(p_list) = GetProcAddress(h_mod, s!("RmGetList")) else { return results; };
-        let Some(p_end) = GetProcAddress(h_mod, s!("RmEndSession")) else { return results; };
+        let Some(p_start) = GetProcAddress(h_mod, s!("RmStartSession")) else {
+            let _ = FreeLibrary(h_mod);
+            return results;
+        };
+        let Some(p_reg) = GetProcAddress(h_mod, s!("RmRegisterResources")) else {
+            let _ = FreeLibrary(h_mod);
+            return results;
+        };
+        let Some(p_list) = GetProcAddress(h_mod, s!("RmGetList")) else {
+            let _ = FreeLibrary(h_mod);
+            return results;
+        };
+        let Some(p_end) = GetProcAddress(h_mod, s!("RmEndSession")) else {
+            let _ = FreeLibrary(h_mod);
+            return results;
+        };
 
         type RmStartSessionFn = unsafe extern "system" fn(*mut u32, u32, *mut u16) -> u32;
         type RmRegisterResourcesFn = unsafe extern "system" fn(u32, u32, *const *const u16, u32, *const c_void, u32, *const c_void) -> u32;
@@ -2019,6 +2046,7 @@ pub fn find_processes_locking_file(file_path: &str) -> Vec<(u32, String)> {
         let mut session_handle = 0u32;
         let mut session_key = [0u16; 32];
         if rm_start(&mut session_handle, 0, session_key.as_mut_ptr()) != 0 {
+            let _ = FreeLibrary(h_mod);
             return results;
         }
 
@@ -2045,6 +2073,7 @@ pub fn find_processes_locking_file(file_path: &str) -> Vec<(u32, String)> {
         }
 
         let _ = rm_end(session_handle);
+        let _ = FreeLibrary(h_mod);
     }
 
     results
