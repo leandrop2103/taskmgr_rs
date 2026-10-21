@@ -1,0 +1,388 @@
+//! Process Lasso-inspired features for Windows Task Manager:
+//! 1. ProBalance (Process Balance): Dynamically mitigates CPU hogs in the background by temporarily
+//!    lowering their priority class to preserve system responsiveness and eliminate stutter.
+//! 2. SmartTrim & Flush RAM: Working set trimming across background processes to reclaim active memory.
+//! 3. P-Core vs E-Core CPU Affinity Presets: Identifies Intel & AMD hybrid architectures and allows 1-click
+//!    routing to Performance Cores or Efficiency Cores.
+//! 4. I/O Priority (Disk) & Memory Priority (Page Priority) management via native NT system calls.
+//! 5. Persistent Process Rules: Automatically reapplies priority, affinity, I/O priority, and efficiency
+//!    settings whenever configured processes launch (%APPDATA%\TaskMgrRs\process_rules.tsv).
+//! 6. Game / High-Performance Power Profile Automation.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use windows::Win32::System::Threading::*;
+
+// ---------------------------------------------------------------------------
+// 1. CPU Topology & P-Core / E-Core Presets
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct CpuCoreTopology {
+    pub total_logical_cores: usize,
+    pub p_core_mask: usize,
+    pub e_core_mask: usize,
+    pub is_hybrid: bool,
+}
+
+impl Default for CpuCoreTopology {
+    fn default() -> Self {
+        let num_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8)
+            .min(64);
+        let all_mask = if num_cpus >= 64 { usize::MAX } else { (1usize << num_cpus) - 1 };
+        Self {
+            total_logical_cores: num_cpus,
+            p_core_mask: all_mask,
+            e_core_mask: 0,
+            is_hybrid: false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. I/O & Memory Priority Definitions
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IoPriority {
+    VeryLow = 0,
+    Low = 1,
+    Normal = 2,
+    High = 3,
+}
+
+#[allow(dead_code)]
+impl IoPriority {
+    pub fn label(self) -> &'static str {
+        match self {
+            IoPriority::VeryLow => "Muito Baixa (Ociosa)",
+            IoPriority::Low => "Baixa",
+            IoPriority::Normal => "Normal (Padrão)",
+            IoPriority::High => "Alta",
+        }
+    }
+
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            0 => IoPriority::VeryLow,
+            1 => IoPriority::Low,
+            3 => IoPriority::High,
+            _ => IoPriority::Normal,
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MemoryPriority {
+    VeryLow = 1,
+    Low = 2,
+    Medium = 3,
+    BelowNormal = 4,
+    Normal = 5,
+}
+
+#[allow(dead_code)]
+impl MemoryPriority {
+    pub fn label(self) -> &'static str {
+        match self {
+            MemoryPriority::VeryLow => "Muito Baixa (1)",
+            MemoryPriority::Low => "Baixa (2)",
+            MemoryPriority::Medium => "Média (3)",
+            MemoryPriority::BelowNormal => "Abaixo do Normal (4)",
+            MemoryPriority::Normal => "Normal (5 - Padrão)",
+        }
+    }
+
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => MemoryPriority::VeryLow,
+            2 => MemoryPriority::Low,
+            3 => MemoryPriority::Medium,
+            4 => MemoryPriority::BelowNormal,
+            _ => MemoryPriority::Normal,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Persistent Process Rules
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+pub struct ProcessRule {
+    pub exe_name: String,
+    pub priority: Option<u32>,        // Raw Windows priority class
+    pub io_priority: Option<u32>,     // 0=VeryLow, 1=Low, 2=Normal, 3=High
+    pub affinity: Option<usize>,       // Bitmask
+    pub efficiency: Option<bool>,     // EcoQoS
+    pub game_power: Option<bool>,     // Switch to Ultimate Performance
+}
+
+pub struct ProcessRulesEngine {
+    pub rules: HashMap<String, ProcessRule>,
+    config_path: PathBuf,
+}
+
+impl Default for ProcessRulesEngine {
+    fn default() -> Self {
+        let config_path = get_rules_path();
+        let rules = load_rules(&config_path);
+        Self { rules, config_path }
+    }
+}
+
+impl ProcessRulesEngine {
+    pub fn get_rule(&self, exe: &str) -> Option<&ProcessRule> {
+        self.rules.get(&exe.to_lowercase())
+    }
+
+    pub fn set_rule(&mut self, rule: ProcessRule) {
+        let key = rule.exe_name.to_lowercase();
+        self.rules.insert(key, rule);
+        self.save();
+    }
+
+    pub fn remove_rule(&mut self, exe: &str) {
+        if self.rules.remove(&exe.to_lowercase()).is_some() {
+            self.save();
+        }
+    }
+
+    pub fn save(&self) {
+        save_rules(&self.config_path, &self.rules);
+    }
+
+    /// Automatically applies saved rules to newly discovered process PIDs.
+    pub fn apply_to_process(&self, pid: u32, exe_name: &str) {
+        if let Some(rule) = self.get_rule(exe_name) {
+            if let Some(prio) = rule.priority {
+                let _ = crate::native::set_priority(pid, PROCESS_CREATION_FLAGS(prio));
+            }
+            if let Some(io_prio) = rule.io_priority {
+                let _ = crate::native::set_process_io_priority(pid, io_prio);
+            }
+            if let Some(aff) = rule.affinity {
+                let _ = crate::native::set_process_affinity(pid, aff);
+            }
+            if let Some(eco) = rule.efficiency {
+                let _ = crate::native::set_efficiency(pid, eco);
+            }
+        }
+    }
+}
+
+fn get_rules_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    let dir = base.join("TaskMgrRs");
+    let _ = fs::create_dir_all(&dir);
+    dir.join("process_rules.tsv")
+}
+
+fn load_rules(path: &PathBuf) -> HashMap<String, ProcessRule> {
+    let mut map = HashMap::new();
+    let Ok(content) = fs::read_to_string(path) else {
+        return map;
+    };
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let exe_name = parts[0].trim().to_string();
+        if exe_name.is_empty() {
+            continue;
+        }
+        let mut rule = ProcessRule {
+            exe_name: exe_name.clone(),
+            priority: None,
+            io_priority: None,
+            affinity: None,
+            efficiency: None,
+            game_power: None,
+        };
+        for field in &parts[1..] {
+            if let Some((k, v)) = field.split_once('=') {
+                match k.trim() {
+                    "prio" => rule.priority = v.trim().parse::<u32>().ok(),
+                    "io" => rule.io_priority = v.trim().parse::<u32>().ok(),
+                    "aff" => rule.affinity = v.trim().parse::<usize>().ok(),
+                    "eco" => rule.efficiency = v.trim().parse::<bool>().ok(),
+                    "game" => rule.game_power = v.trim().parse::<bool>().ok(),
+                    _ => {}
+                }
+            }
+        }
+        map.insert(exe_name.to_lowercase(), rule);
+    }
+    map
+}
+
+fn save_rules(path: &PathBuf, map: &HashMap<String, ProcessRule>) {
+    let mut out = String::from("# TaskMgrRs Process Lasso Rules\n# exe\tprio\tio\taff\teco\tgame\n");
+    for rule in map.values() {
+        let mut line = rule.exe_name.clone();
+        if let Some(prio) = rule.priority {
+            line.push_str(&format!("\tprio={prio}"));
+        }
+        if let Some(io) = rule.io_priority {
+            line.push_str(&format!("\tio={io}"));
+        }
+        if let Some(aff) = rule.affinity {
+            line.push_str(&format!("\taff={aff}"));
+        }
+        if let Some(eco) = rule.efficiency {
+            line.push_str(&format!("\teco={eco}"));
+        }
+        if let Some(game) = rule.game_power {
+            line.push_str(&format!("\tgame={game}"));
+        }
+        line.push('\n');
+        out.push_str(&line);
+    }
+    let _ = fs::write(path, out);
+}
+
+// ---------------------------------------------------------------------------
+// 4. ProBalance Engine (Process Balance Algorithm)
+// ---------------------------------------------------------------------------
+
+pub struct ProBalanceThrottle {
+    pub original_priority: PROCESS_CREATION_FLAGS,
+    pub throttled_at: Instant,
+    pub exe_name: String,
+}
+
+pub struct ProBalanceEngine {
+    pub enabled: bool,
+    pub cpu_threshold: f32, // Default: 70.0%
+    pub active_throttles: HashMap<u32, ProBalanceThrottle>,
+    pub events_log: Vec<String>,
+    exempt_names: HashSet<&'static str>,
+}
+
+impl Default for ProBalanceEngine {
+    fn default() -> Self {
+        let mut exempt = HashSet::new();
+        exempt.insert("taskmgr.exe");
+        exempt.insert("taskmgr_rs.exe");
+        exempt.insert("dwm.exe");
+        exempt.insert("explorer.exe");
+        exempt.insert("csrss.exe");
+        exempt.insert("services.exe");
+        exempt.insert("lsass.exe");
+        exempt.insert("system");
+        exempt.insert("registry");
+        Self {
+            enabled: true,
+            cpu_threshold: 70.0,
+            active_throttles: HashMap::new(),
+            events_log: Vec::new(),
+            exempt_names: exempt,
+        }
+    }
+}
+
+impl ProBalanceEngine {
+    /// Evaluates active processes and automatically mitigates runaway background CPU consumers.
+    pub fn tick(
+        &mut self,
+        raw_procs: &[(u32, String, f32)], // (PID, exe_name, cpu_percent)
+        foreground_pid: u32,
+    ) -> Option<String> {
+        if !self.enabled {
+            if !self.active_throttles.is_empty() {
+                // Restore all before disabling
+                for (&pid, throttle) in &self.active_throttles {
+                    let _ = crate::native::set_priority(pid, throttle.original_priority);
+                }
+                self.active_throttles.clear();
+            }
+            return None;
+        }
+
+        let mut toast_message: Option<String> = None;
+        let active_pids_set: HashSet<u32> = raw_procs.iter().map(|p| p.0).collect();
+
+        // 1. Check for processes that can be unthrottled (load dropped below 30% or process died)
+        let mut to_restore = Vec::new();
+        for (&pid, throttle) in &self.active_throttles {
+            if !active_pids_set.contains(&pid) {
+                to_restore.push((pid, throttle.original_priority, throttle.exe_name.clone(), true));
+                continue;
+            }
+            if let Some((_, _, cpu)) = raw_procs.iter().find(|p| p.0 == pid) {
+                if *cpu < 30.0 && throttle.throttled_at.elapsed() > Duration::from_secs(3) {
+                    to_restore.push((pid, throttle.original_priority, throttle.exe_name.clone(), false));
+                }
+            }
+        }
+
+        for (pid, orig_prio, exe_name, died) in to_restore {
+            if !died {
+                let _ = crate::native::set_priority(pid, orig_prio);
+                let msg = format!("ProBalance: Prioridade de {exe_name} (PID {pid}) restaurada ao normal.");
+                self.add_log(msg.clone());
+            }
+            self.active_throttles.remove(&pid);
+        }
+
+        // 2. Scan for background processes consuming excessive CPU
+        for &(pid, ref exe_name, cpu) in raw_procs {
+            if pid <= 4 || pid == foreground_pid {
+                continue;
+            }
+            let exe_low = exe_name.to_lowercase();
+            if self.exempt_names.contains(exe_low.as_str()) {
+                continue;
+            }
+            if cpu >= self.cpu_threshold && !self.active_throttles.contains_key(&pid) {
+                // Process is hogging CPU in the background!
+                if let Ok(orig_prio) = crate::native::get_priority(pid) {
+                    // Only throttle if currently Normal or Higher
+                    if orig_prio == NORMAL_PRIORITY_CLASS
+                        || orig_prio == ABOVE_NORMAL_PRIORITY_CLASS
+                        || orig_prio == HIGH_PRIORITY_CLASS
+                    {
+                        if crate::native::set_priority(pid, BELOW_NORMAL_PRIORITY_CLASS).is_ok() {
+                            let msg = format!(
+                                "ProBalance ativado: {exe_name} (PID {pid}, CPU {:.0}%) ajustado para 'Abaixo do normal'.",
+                                cpu
+                            );
+                            self.add_log(msg.clone());
+                            toast_message = Some(msg);
+                            self.active_throttles.insert(
+                                pid,
+                                ProBalanceThrottle {
+                                    original_priority: orig_prio,
+                                    throttled_at: Instant::now(),
+                                    exe_name: exe_name.clone(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        toast_message
+    }
+
+    fn add_log(&mut self, entry: String) {
+        if self.events_log.len() >= 50 {
+            self.events_log.remove(0);
+        }
+        self.events_log.push(entry);
+    }
+}

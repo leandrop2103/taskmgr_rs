@@ -1363,6 +1363,9 @@ impl DetailsState {
             .collect();
 
         let mut prio_change: Option<(u32, windows::Win32::System::Threading::PROCESS_CREATION_FLAGS, &'static str)> = None;
+        let mut io_change: Option<(u32, u32, &'static str)> = None;
+        let mut mem_change: Option<(u32, u32, &'static str)> = None;
+        let mut aff_change: Option<(u32, usize, &'static str)> = None;
         let mut eco_change: Option<u32> = None;
         let mut props_pid: Option<u32> = None;
         let mut kill_tree_pid: Option<u32> = None;
@@ -1426,6 +1429,60 @@ impl DetailsState {
                             }
                         }
                     });
+                    ui.menu_button("💾  Definir prioridade de E/S (Disco)", |ui| {
+                        let opts = [
+                            ("Alta", 3u32),
+                            ("Normal (Padrão)", 2u32),
+                            ("Baixa", 1u32),
+                            ("Muito Baixa (Background)", 0u32),
+                        ];
+                        for (lbl, val) in opts {
+                            if ui.button(lbl).clicked() {
+                                io_change = Some((*pid, val, lbl));
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.menu_button("🧠  Definir prioridade de Memória", |ui| {
+                        let opts = [
+                            ("Normal (5 - Padrão)", 5u32),
+                            ("Abaixo do Normal (4)", 4u32),
+                            ("Média (3)", 3u32),
+                            ("Baixa (2)", 2u32),
+                            ("Muito Baixa (1)", 1u32),
+                        ];
+                        for (lbl, val) in opts {
+                            if ui.button(lbl).clicked() {
+                                mem_change = Some((*pid, val, lbl));
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.menu_button("⚙  Definir afinidade de CPU (Núcleos)", |ui| {
+                        let topo = native::get_cpu_core_topology();
+                        let all_mask = if topo.total_logical_cores >= 64 { usize::MAX } else { (1usize << topo.total_logical_cores) - 1 };
+                        if ui.button(format!("Todos os Núcleos ({})", topo.total_logical_cores)).clicked() {
+                            aff_change = Some((*pid, all_mask, "Todos os Núcleos"));
+                            ui.close();
+                        }
+                        if topo.is_hybrid {
+                            if ui.button("🚀  Apenas P-Cores (Desempenho)").clicked() {
+                                aff_change = Some((*pid, topo.p_core_mask, "Apenas P-Cores"));
+                                ui.close();
+                            }
+                            if ui.button("🌱  Apenas E-Cores (Eficiência)").clicked() {
+                                aff_change = Some((*pid, topo.e_core_mask, "Apenas E-Cores"));
+                                ui.close();
+                            }
+                        } else if topo.total_logical_cores >= 4 {
+                            let half = topo.total_logical_cores / 2;
+                            let half_mask = (1usize << half) - 1;
+                            if ui.button(format!("Primeiros {} Cores", half)).clicked() {
+                                aff_change = Some((*pid, half_mask, "Primeiros Cores"));
+                                ui.close();
+                            }
+                        }
+                    });
                     ui.separator();
                     if !exe_path.is_empty() && ui.button("\u{E8DA}  Abrir local do arquivo").clicked() {
                         native::open_location(exe_path);
@@ -1480,6 +1537,24 @@ impl DetailsState {
             *toast = Some(match native::set_priority(pid, flag) {
                 Ok(()) => format!("Prioridade do PID {pid} alterada para {lbl}."),
                 Err(e) => format!("Falha ao definir prioridade do PID {pid}: {e}"),
+            });
+        }
+        if let Some((pid, val, lbl)) = io_change {
+            *toast = Some(match native::set_process_io_priority(pid, val) {
+                Ok(()) => format!("Prioridade de E/S do PID {pid} alterada para {lbl}."),
+                Err(e) => format!("Falha ao definir prioridade de E/S do PID {pid}: {e}"),
+            });
+        }
+        if let Some((pid, val, lbl)) = mem_change {
+            *toast = Some(match native::set_process_memory_priority(pid, val) {
+                Ok(()) => format!("Prioridade de Memória do PID {pid} alterada para {lbl}."),
+                Err(e) => format!("Falha ao definir prioridade de Memória do PID {pid}: {e}"),
+            });
+        }
+        if let Some((pid, mask, lbl)) = aff_change {
+            *toast = Some(match native::set_process_affinity(pid, mask) {
+                Ok(()) => format!("Afinidade do PID {pid} definida: {lbl}."),
+                Err(e) => format!("Falha ao definir afinidade do PID {pid}: {e}"),
             });
         }
         if let Some(pid) = eco_change {
@@ -1917,6 +1992,8 @@ pub fn settings_ui(
     s: &mut Settings,
     updater: &mut Updater,
     vt: &mut crate::virustotal::VtScanner,
+    probalance: &mut crate::lasso::ProBalanceEngine,
+    rules_engine: &mut crate::lasso::ProcessRulesEngine,
 ) {
     page_header(ui, "Configurações", |_| {});
     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1983,6 +2060,77 @@ pub fn settings_ui(
                                     .size(11.5)
                                     .color(Color32::from_rgb(0x58, 0xd6, 0x8d)),
                             );
+                        }
+                    });
+
+                ui.add_space(12.0);
+
+                // Card 3: Otimizações de Desempenho e ProBalance (Process Lasso)
+                egui::Frame::new()
+                    .fill(theme::PANEL_BG)
+                    .corner_radius(8.0)
+                    .stroke(Stroke::new(1.0, theme::GRID_LINE))
+                    .inner_margin(egui::Margin::symmetric(16, 14))
+                    .show(ui, |ui| {
+                        ui.set_min_width(card_w);
+                        ui.label(
+                            egui::RichText::new("Otimizações de Desempenho & ProBalance (Process Lasso)")
+                                .size(14.5)
+                                .strong(),
+                        );
+                        ui.label(
+                            egui::RichText::new(
+                                "Evita congelamentos e travamentos atenuando automaticamente o uso de CPU de processos em segundo plano quando a máquina estiver sob carga pesada.",
+                            )
+                            .size(12.0)
+                            .color(theme::TEXT_DIM),
+                        );
+                        ui.add_space(8.0);
+                        ui.checkbox(
+                            &mut probalance.enabled,
+                            "Habilitar ProBalance (Atenuação dinâmica de processos invasores)",
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Limite de ativação de CPU:");
+                            ui.add(egui::Slider::new(&mut probalance.cpu_threshold, 20.0..=95.0).suffix("%"));
+                        });
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Atenuações ativas no momento: {} processo(s) | Regras persistentes salvas: {} processo(s)",
+                                probalance.active_throttles.len(),
+                                rules_engine.rules.len(),
+                            ))
+                            .size(11.5)
+                            .color(theme::ACCENT),
+                        );
+                        if !rules_engine.rules.is_empty() {
+                            ui.add_space(6.0);
+                            if theme::fluent_button(ui, "\u{E74D}", "Limpar Regras Salvas", true).clicked() {
+                                rules_engine.rules.clear();
+                                rules_engine.save();
+                            }
+                        }
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new("SmartTrim — Otimização de Memória RAM")
+                                .size(13.0)
+                                .strong(),
+                        );
+                        ui.label(
+                            egui::RichText::new(
+                                "Esvazia os conjuntos de trabalho (Working Sets) de processos em segundo plano liberando memória física imediatamente sem fechá-los.",
+                            )
+                            .size(12.0)
+                            .color(theme::TEXT_DIM),
+                        );
+                        ui.add_space(6.0);
+                        if theme::fluent_button(ui, "\u{E74D}", "Executar Limpeza de RAM Agora", true).clicked() {
+                            let (trimmed, _) = native::flush_system_working_sets();
+                            probalance.events_log.push(format!("SmartTrim executado: {trimmed} processos liberados."));
                         }
                     });
 

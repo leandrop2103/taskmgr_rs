@@ -4,6 +4,7 @@ use crate::tabs::page_header;
 use crate::theme::{self, BtnKind};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke};
 use std::collections::{HashMap, HashSet, VecDeque};
+use windows::Win32::System::Threading::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LowerPaneMode {
@@ -286,6 +287,10 @@ enum Action {
     InjectDll(u32, String),
     ExportCsv,
     Eco(Vec<u32>),
+    SetPriority(Vec<u32>, PROCESS_CREATION_FLAGS, &'static str),
+    SetIoPriority(Vec<u32>, u32, &'static str),
+    SetMemoryPriority(Vec<u32>, u32, &'static str),
+    SetAffinity(Vec<u32>, usize, &'static str),
     Open(String),
     Props(u32),
     SearchOnline(String),
@@ -726,6 +731,10 @@ impl ProcState {
             };
             if desc { o.reverse() } else { o }
         });
+    }
+
+    pub fn get_raw_proc_metrics(&self) -> Vec<(u32, String, f32)> {
+        self.all_raw_procs.iter().map(|p| (p.pid, p.exe.clone(), p.cpu)).collect()
     }
 
     pub fn sel_pids(&self) -> Vec<u32> {
@@ -2402,6 +2411,76 @@ impl ProcState {
                             actions.push(Action::Eco(pids.clone()));
                             ui.close();
                         }
+                        ui.menu_button("⚡  Definir prioridade de CPU", |ui| {
+                            let opts = [
+                                ("Tempo real", REALTIME_PRIORITY_CLASS),
+                                ("Alta", HIGH_PRIORITY_CLASS),
+                                ("Acima do normal", ABOVE_NORMAL_PRIORITY_CLASS),
+                                ("Normal (Padrão)", NORMAL_PRIORITY_CLASS),
+                                ("Abaixo do normal", BELOW_NORMAL_PRIORITY_CLASS),
+                                ("Baixa (Ociosa)", IDLE_PRIORITY_CLASS),
+                            ];
+                            for (lbl, flag) in opts {
+                                if ui.button(lbl).clicked() {
+                                    actions.push(Action::SetPriority(pids.clone(), flag, lbl));
+                                    ui.close();
+                                }
+                            }
+                        });
+                        ui.menu_button("💾  Definir prioridade de E/S (Disco)", |ui| {
+                            let opts = [
+                                ("Alta", 3u32),
+                                ("Normal (Padrão)", 2u32),
+                                ("Baixa", 1u32),
+                                ("Muito Baixa (Background)", 0u32),
+                            ];
+                            for (lbl, val) in opts {
+                                if ui.button(lbl).clicked() {
+                                    actions.push(Action::SetIoPriority(pids.clone(), val, lbl));
+                                    ui.close();
+                                }
+                            }
+                        });
+                        ui.menu_button("🧠  Definir prioridade de Memória", |ui| {
+                            let opts = [
+                                ("Normal (5 - Padrão)", 5u32),
+                                ("Abaixo do Normal (4)", 4u32),
+                                ("Média (3)", 3u32),
+                                ("Baixa (2)", 2u32),
+                                ("Muito Baixa (1)", 1u32),
+                            ];
+                            for (lbl, val) in opts {
+                                if ui.button(lbl).clicked() {
+                                    actions.push(Action::SetMemoryPriority(pids.clone(), val, lbl));
+                                    ui.close();
+                                }
+                            }
+                        });
+                        ui.menu_button("⚙  Definir afinidade de CPU (Núcleos)", |ui| {
+                            let topo = native::get_cpu_core_topology();
+                            let all_mask = if topo.total_logical_cores >= 64 { usize::MAX } else { (1usize << topo.total_logical_cores) - 1 };
+                            if ui.button(format!("Todos os Núcleos ({})", topo.total_logical_cores)).clicked() {
+                                actions.push(Action::SetAffinity(pids.clone(), all_mask, "Todos os Núcleos"));
+                                ui.close();
+                            }
+                            if topo.is_hybrid {
+                                if ui.button("🚀  Apenas P-Cores (Desempenho)").clicked() {
+                                    actions.push(Action::SetAffinity(pids.clone(), topo.p_core_mask, "Apenas P-Cores"));
+                                    ui.close();
+                                }
+                                if ui.button("🌱  Apenas E-Cores (Eficiência)").clicked() {
+                                    actions.push(Action::SetAffinity(pids.clone(), topo.e_core_mask, "Apenas E-Cores"));
+                                    ui.close();
+                                }
+                            } else if topo.total_logical_cores >= 4 {
+                                let half = topo.total_logical_cores / 2;
+                                let half_mask = (1usize << half) - 1;
+                                if ui.button(format!("Primeiros {} Cores", half)).clicked() {
+                                    actions.push(Action::SetAffinity(pids.clone(), half_mask, "Primeiros Cores"));
+                                    ui.close();
+                                }
+                            }
+                        });
                         ui.separator();
                         if target_pid > 0 && ui.button("\u{EA37}  Ir para detalhes").clicked() {
                             actions.push(Action::JumpDetails(target_pid));
@@ -3358,6 +3437,42 @@ impl ProcState {
                         None => format!("Modo de eficiência {}.", if on { "ativado" } else { "desativado" }),
                         Some(e) => format!("Modo de eficiência: {e}"),
                     });
+                }
+                Action::SetPriority(pids, flag, lbl) => {
+                    let mut ok = 0;
+                    for p in &pids {
+                        if native::set_priority(*p, flag).is_ok() {
+                            ok += 1;
+                        }
+                    }
+                    *toast = Some(format!("Prioridade alterada para '{lbl}' em {ok} processo(s)."));
+                }
+                Action::SetIoPriority(pids, prio, lbl) => {
+                    let mut ok = 0;
+                    for p in &pids {
+                        if native::set_process_io_priority(*p, prio).is_ok() {
+                            ok += 1;
+                        }
+                    }
+                    *toast = Some(format!("Prioridade de E/S (Disco) alterada para '{lbl}' em {ok} processo(s)."));
+                }
+                Action::SetMemoryPriority(pids, prio, lbl) => {
+                    let mut ok = 0;
+                    for p in &pids {
+                        if native::set_process_memory_priority(*p, prio).is_ok() {
+                            ok += 1;
+                        }
+                    }
+                    *toast = Some(format!("Prioridade de Memória alterada para '{lbl}' em {ok} processo(s)."));
+                }
+                Action::SetAffinity(pids, mask, lbl) => {
+                    let mut ok = 0;
+                    for p in &pids {
+                        if native::set_process_affinity(*p, mask).is_ok() {
+                            ok += 1;
+                        }
+                    }
+                    *toast = Some(format!("Afinidade de CPU definida ({lbl}) em {ok} processo(s)."));
                 }
                 Action::Open(p) => native::open_location(&p),
                 Action::Props(pid) => self.open_props_pid = Some(pid),

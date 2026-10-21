@@ -11,6 +11,24 @@ use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
 unsafe extern "system" {
     fn FreeLibrary(hLibModule: HMODULE) -> BOOL;
+    #[allow(dead_code)]
+    fn GetProcessAffinityMask(
+        hProcess: HANDLE,
+        lpProcessAffinityMask: *mut usize,
+        lpSystemAffinityMask: *mut usize,
+    ) -> BOOL;
+    fn SetProcessAffinityMask(
+        hProcess: HANDLE,
+        dwProcessAffinityMask: usize,
+    ) -> BOOL;
+    fn EmptyWorkingSet(hProcess: HANDLE) -> BOOL;
+    fn GetForegroundWindow() -> windows::Win32::Foundation::HWND;
+    fn GetWindowThreadProcessId(hWnd: windows::Win32::Foundation::HWND, lpdwProcessId: *mut u32) -> u32;
+    fn GetLogicalProcessorInformationEx(
+        RelationshipType: u32,
+        Buffer: *mut u8,
+        ReturnedLength: *mut u32,
+    ) -> BOOL;
 }
 
 pub fn kill(pid: u32) -> Result<(), String> {
@@ -50,6 +68,259 @@ pub fn set_priority(pid: u32, class: PROCESS_CREATION_FLAGS) -> Result<(), Strin
         let _ = CloseHandle(h);
         r
     }
+}
+
+pub fn get_priority(pid: u32) -> Result<PROCESS_CREATION_FLAGS, String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map_err(|e| e.to_string())?;
+        let pri = GetPriorityClass(h);
+        let _ = CloseHandle(h);
+        if pri == 0 {
+            Err("Falha ao obter prioridade".into())
+        } else {
+            Ok(PROCESS_CREATION_FLAGS(pri))
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn get_process_affinity(pid: u32) -> Result<(usize, usize), String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_INFORMATION, false, pid)
+            .or_else(|_| OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid))
+            .map_err(|e| e.to_string())?;
+        let mut proc_mask = 0usize;
+        let mut sys_mask = 0usize;
+        let ok = GetProcessAffinityMask(h, &mut proc_mask, &mut sys_mask);
+        let _ = CloseHandle(h);
+        if ok.as_bool() {
+            Ok((proc_mask, sys_mask))
+        } else {
+            Err("Falha ao consultar afinidade de CPU".into())
+        }
+    }
+}
+
+pub fn set_process_affinity(pid: u32, mask: usize) -> Result<(), String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_SET_INFORMATION, false, pid).map_err(|e| e.to_string())?;
+        let ok = SetProcessAffinityMask(h, mask);
+        let _ = CloseHandle(h);
+        if ok.as_bool() {
+            Ok(())
+        } else {
+            Err("Falha ao definir afinidade de CPU".into())
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn get_process_io_priority(pid: u32) -> Option<u32> {
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return None;
+        };
+        let Ok(ntdll) = windows::Win32::System::LibraryLoader::GetModuleHandleA(windows::core::s!("ntdll.dll")) else {
+            let _ = CloseHandle(h);
+            return None;
+        };
+        let Some(proc) = windows::Win32::System::LibraryLoader::GetProcAddress(ntdll, windows::core::s!("NtQueryInformationProcess")) else {
+            let _ = CloseHandle(h);
+            return None;
+        };
+        type NtQueryInformationProcessFn = unsafe extern "system" fn(HANDLE, u32, *mut c_void, u32, *mut u32) -> i32;
+        let query_fn: NtQueryInformationProcessFn = std::mem::transmute(proc);
+        let mut io_priority = 2u32; // Normal
+        let mut ret_len = 0u32;
+        let status = query_fn(h, 33, &mut io_priority as *mut _ as *mut c_void, 4, &mut ret_len);
+        let _ = CloseHandle(h);
+        if status >= 0 {
+            Some(io_priority)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn set_process_io_priority(pid: u32, io_priority: u32) -> Result<(), String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_SET_INFORMATION, false, pid).map_err(|e| e.to_string())?;
+        let ntdll = windows::Win32::System::LibraryLoader::GetModuleHandleA(windows::core::s!("ntdll.dll"))
+            .map_err(|e| {
+                let _ = CloseHandle(h);
+                e.to_string()
+            })?;
+        let Some(proc) = windows::Win32::System::LibraryLoader::GetProcAddress(ntdll, windows::core::s!("NtSetInformationProcess")) else {
+            let _ = CloseHandle(h);
+            return Err("NtSetInformationProcess não encontrado".into());
+        };
+        type NtSetInformationProcessFn = unsafe extern "system" fn(HANDLE, u32, *const c_void, u32) -> i32;
+        let set_fn: NtSetInformationProcessFn = std::mem::transmute(proc);
+        let status = set_fn(h, 33, &io_priority as *const _ as *const c_void, 4);
+        let _ = CloseHandle(h);
+        if status >= 0 {
+            Ok(())
+        } else {
+            Err(format!("Falha ao definir Prioridade de E/S (código 0x{:08X})", status as u32))
+        }
+    }
+}
+
+pub fn set_process_memory_priority(pid: u32, mem_priority: u32) -> Result<(), String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_SET_INFORMATION, false, pid).map_err(|e| e.to_string())?;
+        let ntdll = windows::Win32::System::LibraryLoader::GetModuleHandleA(windows::core::s!("ntdll.dll"))
+            .map_err(|e| {
+                let _ = CloseHandle(h);
+                e.to_string()
+            })?;
+        let Some(proc) = windows::Win32::System::LibraryLoader::GetProcAddress(ntdll, windows::core::s!("NtSetInformationProcess")) else {
+            let _ = CloseHandle(h);
+            return Err("NtSetInformationProcess não encontrado".into());
+        };
+        type NtSetInformationProcessFn = unsafe extern "system" fn(HANDLE, u32, *const c_void, u32) -> i32;
+        let set_fn: NtSetInformationProcessFn = std::mem::transmute(proc);
+        let status = set_fn(h, 39, &mem_priority as *const _ as *const c_void, 4); // ProcessPagePriority = 39
+        let _ = CloseHandle(h);
+        if status >= 0 {
+            Ok(())
+        } else {
+            Err(format!("Falha ao definir Prioridade de Memória (código 0x{:08X})", status as u32))
+        }
+    }
+}
+
+pub fn get_foreground_process_id() -> u32 {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() || hwnd.0.is_null() {
+            return 0;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        pid
+    }
+}
+
+pub fn flush_system_working_sets() -> (usize, u64) {
+    let mut procs_trimmed = 0usize;
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return (0, 0);
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let pid = entry.th32ProcessID;
+                if pid > 4 {
+                    if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, false, pid) {
+                        if EmptyWorkingSet(h).as_bool() {
+                            procs_trimmed += 1;
+                        }
+                        let _ = CloseHandle(h);
+                    }
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    (procs_trimmed, 0)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GROUP_AFFINITY_INFO {
+    mask: usize,
+    group: u16,
+    reserved: [u16; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PROCESSOR_RELATIONSHIP_INFO {
+    flags: u8,
+    efficiency_class: u8,
+    reserved: [u8; 20],
+    group_count: u16,
+    group_mask: [GROUP_AFFINITY_INFO; 1],
+}
+
+#[repr(C)]
+struct SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX_INFO {
+    relationship: u32,
+    size: u32,
+    processor: PROCESSOR_RELATIONSHIP_INFO,
+}
+
+pub fn get_cpu_core_topology() -> crate::lasso::CpuCoreTopology {
+    let num_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8)
+        .min(64);
+    let all_mask = if num_cpus >= 64 { usize::MAX } else { (1usize << num_cpus) - 1 };
+
+    let mut topo = crate::lasso::CpuCoreTopology {
+        total_logical_cores: num_cpus,
+        p_core_mask: all_mask,
+        e_core_mask: 0,
+        is_hybrid: false,
+    };
+
+    unsafe {
+        let mut len = 0u32;
+        let _ = GetLogicalProcessorInformationEx(0, std::ptr::null_mut(), &mut len); // 0 = RelationProcessorCore
+        if len == 0 {
+            return topo;
+        }
+
+        let mut buf = vec![0u8; len as usize];
+        if GetLogicalProcessorInformationEx(0, buf.as_mut_ptr(), &mut len).as_bool() {
+            let mut offset = 0usize;
+            let mut core_infos: Vec<(u8, usize)> = Vec::new();
+            while offset + std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX_INFO>() <= len as usize {
+                let info = &*(buf.as_ptr().add(offset) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX_INFO);
+                if info.relationship == 0 && info.processor.group_count > 0 {
+                    let eff = info.processor.efficiency_class;
+                    let mask = info.processor.group_mask[0].mask;
+                    core_infos.push((eff, mask));
+                }
+                if info.size == 0 {
+                    break;
+                }
+                offset += info.size as usize;
+            }
+
+            if !core_infos.is_empty() {
+                let min_eff = core_infos.iter().map(|(e, _)| *e).min().unwrap_or(0);
+                let max_eff = core_infos.iter().map(|(e, _)| *e).max().unwrap_or(0);
+                if max_eff > min_eff {
+                    // Hybrid architecture (e.g. Intel 12th-14th Gen or AMD hybrid)
+                    let mut p_mask = 0usize;
+                    let mut e_mask = 0usize;
+                    for (eff, mask) in core_infos {
+                        if eff == max_eff {
+                            p_mask |= mask;
+                        } else {
+                            e_mask |= mask;
+                        }
+                    }
+                    if p_mask > 0 && e_mask > 0 {
+                        topo.p_core_mask = p_mask;
+                        topo.e_core_mask = e_mask;
+                        topo.is_hybrid = true;
+                    }
+                }
+            }
+        }
+    }
+
+    topo
 }
 
 pub fn suspend_process(pid: u32) -> Result<(), String> {

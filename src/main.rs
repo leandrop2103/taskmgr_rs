@@ -2,6 +2,7 @@
 
 mod autoruns;
 mod gpu;
+mod lasso;
 mod native;
 mod perf;
 mod procexp_props;
@@ -90,6 +91,9 @@ pub struct App {
     resmon_net: resmon::ResmonNetworkState,
     mini_mode: bool,
     saved_window_size: Option<egui::Vec2>,
+    pub probalance: lasso::ProBalanceEngine,
+    pub rules_engine: lasso::ProcessRulesEngine,
+    pub cpu_topology: lasso::CpuCoreTopology,
 }
 
 impl App {
@@ -150,6 +154,9 @@ impl App {
             resmon_net: resmon::ResmonNetworkState::default(),
             mini_mode: false,
             saved_window_size: None,
+            probalance: lasso::ProBalanceEngine::default(),
+            rules_engine: lasso::ProcessRulesEngine::default(),
+            cpu_topology: native::get_cpu_core_topology(),
         };
         app.refresh();
         app
@@ -208,6 +215,15 @@ impl App {
         self.resmon_mem.update(&self.sys);
         self.resmon_disk.update(&self.sys, &self.disks, disk_act);
         self.resmon_net.update(&self.sys, net_rx_bps, net_tx_bps);
+
+        let fg_pid = native::get_foreground_process_id();
+        let raw_procs = self.procs.get_raw_proc_metrics();
+        if let Some(msg) = self.probalance.tick(&raw_procs, fg_pid) {
+            self.set_toast(Some(msg));
+        }
+        for (pid, exe, _) in &raw_procs {
+            self.rules_engine.apply_to_process(*pid, exe);
+        }
     }
 
     fn set_toast(&mut self, t: Option<String>) {
@@ -527,6 +543,42 @@ impl eframe::App for App {
                             trigger_mini = true;
                         }
 
+                        let pin_icon = if self.settings.always_on_top { "\u{E840}" } else { "\u{E718}" };
+                        let pin_label = if self.settings.always_on_top { "Fixado" } else { "Fixar" };
+                        let pin_tooltip = if self.settings.always_on_top {
+                            "Desafixar da tela (Janela sempre visível: Ativado)"
+                        } else {
+                            "Fixar no topo (Janela sempre visível / Always on Top)"
+                        };
+                        let pin_kind = if self.settings.always_on_top { BtnKind::Accent } else { BtnKind::Subtle };
+                        if theme::action_button(ui, pin_icon, pin_label, pin_kind, true)
+                            .on_hover_text(pin_tooltip)
+                            .clicked()
+                        {
+                            self.settings.always_on_top = !self.settings.always_on_top;
+                            let status = if self.settings.always_on_top { "ativado" } else { "desativado" };
+                            self.set_toast(Some(format!("Sempre visível (Always on Top) {status}.")));
+                        }
+
+                        if theme::action_button(ui, "\u{E74D}", "Limpar RAM", BtnKind::Subtle, true)
+                            .on_hover_text("SmartTrim: Esvaziar Working Sets e otimizar memória de processos em segundo plano")
+                            .clicked()
+                        {
+                            let mem_before = self.sys.used_memory();
+                            let (trimmed, _) = native::flush_system_working_sets();
+                            self.sys.refresh_memory();
+                            let mem_after = self.sys.used_memory();
+                            let freed_mb = if mem_before > mem_after {
+                                (mem_before - mem_after) as f64 / 1_048_576.0
+                            } else {
+                                0.0
+                            };
+                            self.set_toast(Some(format!(
+                                "SmartTrim: {} processos otimizados. {:.1} MB liberados!",
+                                trimmed, freed_mb
+                            )));
+                        }
+
                         match &upd_state {
                             UpdateStatus::ReadyToRestart { version } => {
                                 if theme::fluent_button_ex(
@@ -716,7 +768,14 @@ impl eframe::App for App {
                     self.scheduled_tasks.ui(ui, &self.search, &mut toast, &mut self.vt)
                 }
                 Tab::Settings => {
-                    tabs::settings_ui(ui, &mut self.settings, &mut self.updater, &mut self.vt)
+                    tabs::settings_ui(
+                        ui,
+                        &mut self.settings,
+                        &mut self.updater,
+                        &mut self.vt,
+                        &mut self.probalance,
+                        &mut self.rules_engine,
+                    )
                 }
             });
 

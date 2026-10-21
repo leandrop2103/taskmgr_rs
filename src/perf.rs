@@ -859,7 +859,16 @@ impl PerfState {
         let free = avail.saturating_sub(standby);
         draw_memory_composition_bar(ui, used, modified, standby, free, total);
 
-        ui.add_space(16.0);
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if theme::action_button(ui, "\u{E74D}", "Limpar RAM (SmartTrim)", BtnKind::Accent, true)
+                .on_hover_text("Esvazia os Working Sets de processos em segundo plano para liberar memória física imediatamente")
+                .clicked()
+            {
+                let _ = crate::native::flush_system_working_sets();
+            }
+        });
+        ui.add_space(10.0);
 
         // Real compressed memory working set from "Memory Compression" system process
         let compressed_bytes = sys
