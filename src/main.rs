@@ -3,6 +3,7 @@
 mod autoruns;
 mod gpu;
 mod lasso;
+mod mesa;
 mod native;
 mod perf;
 mod procexp_props;
@@ -898,9 +899,16 @@ fn nav_button(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool, wide: 
 }
 
 fn main() -> eframe::Result {
+    // If Mesa3D is installed or requested, activate it before graphics initialization
+    let args: Vec<String> = std::env::args().collect();
+    let force_mesa = args.iter().any(|a| a == "--mesa" || a == "--software-render");
+    if force_mesa || mesa::is_mesa_installed() {
+        let _ = mesa::apply_mesa_dll_directory();
+    }
+
     std::panic::set_hook(Box::new(|info| {
         let msg = format!("PANIC: {info}\nBacktrace: {:?}", std::backtrace::Backtrace::capture());
-        let _ = std::fs::write("d:\\rust\\taskmgr\\crash.log", msg);
+        let _ = std::fs::write("crash.log", msg);
     }));
 
     native::enable_debug_privilege();
@@ -927,7 +935,59 @@ fn main() -> eframe::Result {
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     );
     if let Err(ref e) = res {
-        let _ = std::fs::write("d:\\rust\\taskmgr\\crash.log", format!("run_native error: {e:?}"));
+        let err_str = format!("{e:?}");
+        let _ = std::fs::write("crash.log", format!("run_native error: {err_str}"));
+
+        // If Mesa3D is not installed yet and opening failed, prompt user to download Mesa3D
+        if !mesa::is_mesa_installed() {
+            use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONQUESTION, MB_YESNO, IDYES, MB_ICONINFORMATION, MB_OK, MB_ICONERROR};
+            use windows::core::w;
+
+            let prompt = format!(
+                "O Gerenciador de Tarefas não conseguiu inicializar a placa de vídeo:\n{}\n\nSeu computador pode ter hardware antigo ou drivers básicos que não suportam OpenGL 3.3 / DirectX 12.\n\nDeseja baixar e configurar automaticamente as bibliotecas de renderização por software (Mesa3D) para AppData\\Local\\taskmgr?\n(O aplicativo será reiniciado em seguida)",
+                err_str
+            );
+            let prompt_w: Vec<u16> = prompt.encode_utf16().chain(std::iter::once(0)).collect();
+
+            let choice = unsafe {
+                MessageBoxW(
+                    None,
+                    windows::core::PCWSTR(prompt_w.as_ptr()),
+                    w!("Compatibilidade de Vídeo (Mesa3D) — TaskMgr Rs"),
+                    MB_YESNO | MB_ICONQUESTION,
+                )
+            };
+
+            if choice == IDYES {
+                match mesa::download_mesa_dlls(|_, _| {}) {
+                    Ok(()) => {
+                        let _ = mesa::apply_mesa_dll_directory();
+                        unsafe {
+                            MessageBoxW(
+                                None,
+                                w!("Bibliotecas Mesa3D instaladas com sucesso!\nO Gerenciador de Tarefas será reiniciado agora."),
+                                w!("Sucesso"),
+                                MB_OK | MB_ICONINFORMATION,
+                            );
+                        }
+                        if let Ok(exe) = std::env::current_exe() {
+                            let _ = native::run_command(&format!("\"{}\"", exe.display()));
+                        }
+                    }
+                    Err(download_err) => {
+                        let err_w: Vec<u16> = format!("Falha ao baixar arquivos Mesa3D:\n{download_err}").encode_utf16().chain(std::iter::once(0)).collect();
+                        unsafe {
+                            MessageBoxW(
+                                None,
+                                windows::core::PCWSTR(err_w.as_ptr()),
+                                w!("Erro no Download"),
+                                MB_OK | MB_ICONERROR,
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
     res
 }

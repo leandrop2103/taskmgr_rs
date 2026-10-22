@@ -2399,6 +2399,71 @@ pub fn settings_ui(
                             s.show_shortcuts_dialog = true;
                         }
                     });
+
+                ui.add_space(12.0);
+
+                // Card: Compatibilidade com Hardware Antigo (Mesa3D)
+                egui::Frame::new()
+                    .fill(theme::PANEL_BG)
+                    .corner_radius(8.0)
+                    .stroke(Stroke::new(1.0, theme::GRID_LINE))
+                    .inner_margin(egui::Margin::symmetric(16, 14))
+                    .show(ui, |ui| {
+                        ui.set_min_width(card_w);
+                        ui.label(
+                            egui::RichText::new("Compatibilidade com Hardware Antigo (Mesa3D Software Rendering)")
+                                .size(14.5)
+                                .strong(),
+                        );
+                        ui.label(
+                            egui::RichText::new(
+                                "Permite executar o TaskMgr Rs em computadores com placas de vídeo antigas ou máquinas virtuais sem suporte a OpenGL 3.3/DirectX 12, renderizando a interface via CPU.",
+                            )
+                            .size(12.0)
+                            .color(theme::TEXT_DIM),
+                        );
+                        ui.add_space(8.0);
+                        let installed = crate::mesa::is_mesa_installed();
+                        let dir = crate::mesa::get_mesa_dir();
+                        if installed {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "✓ Bibliotecas Mesa3D instaladas em {}",
+                                    dir.display()
+                                ))
+                                .size(12.0)
+                                .color(Color32::from_rgb(0x58, 0xd6, 0x8d)),
+                            );
+                            ui.add_space(6.0);
+                            if theme::fluent_button(ui, "\u{E74D}", "Remover Bibliotecas Mesa3D", true).clicked() {
+                                let _ = std::fs::remove_file(dir.join("opengl32.dll"));
+                                let _ = std::fs::remove_file(dir.join("libgallium_wgl.dll"));
+                                let _ = std::fs::remove_file(dir.join("dxil.dll"));
+                            }
+                        } else {
+                            ui.label(
+                                egui::RichText::new("Aceleração nativa por GPU ativa. Bibliotecas de compatibilidade Mesa3D não estão instaladas.")
+                                    .size(12.0)
+                                    .color(theme::TEXT_DIM),
+                            );
+                            ui.add_space(6.0);
+                            if theme::fluent_button_ex(
+                                ui,
+                                "\u{E896}",
+                                Some(theme::ACCENT),
+                                "Baixar e Configurar Mesa3D (~65 MB)",
+                                true,
+                                BtnKind::Primary,
+                            )
+                            .clicked()
+                            {
+                                std::thread::spawn(|| {
+                                    let _ = crate::mesa::download_mesa_dlls(|_, _| {});
+                                    let _ = crate::mesa::apply_mesa_dll_directory();
+                                });
+                            }
+                        }
+                    });
             });
         });
     });

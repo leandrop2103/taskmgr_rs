@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Networking::WinInet::*;
 use windows::core::{HSTRING, PCWSTR};
 
-pub const GITHUB_REPO: &str = "lpl2103/taskmgr_rs";
+pub const GITHUB_REPO: &str = "leandrop2103/taskmgr_rs";
+pub const FALLBACK_REPOS: &[&str] = &["leandrop2103/taskmgr_rs", "lpl2103/taskmgr_rs"];
 pub const APP_VERSION: &str = env!("APP_VERSION");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,52 +89,64 @@ impl Updater {
         }
 
         std::thread::spawn(move || {
-            let api_url = format!("https://api.github.com/repos/{}/releases/latest", GITHUB_REPO);
-            match http_get_bytes(&api_url) {
-                Ok(bytes) => {
-                    let body = String::from_utf8_lossy(&bytes);
-                    if let Some((tag, dl_url)) = extract_release_info(&body) {
-                        let remote_v = parse_version(&tag);
-                        let local_v = parse_version(APP_VERSION);
-                        let clean_ver = tag.trim_start_matches(['v', 'V']).to_string();
+            let mut last_err = String::new();
+            let mut release_found = false;
 
-                        if remote_v > local_v {
-                            if auto_install && !dl_url.is_empty() {
-                                {
+            for &repo in FALLBACK_REPOS {
+                let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+                match http_get_bytes(&api_url) {
+                    Ok(bytes) => {
+                        let body = String::from_utf8_lossy(&bytes);
+                        if let Some((tag, dl_url)) = extract_release_info(&body) {
+                            release_found = true;
+                            let remote_v = parse_version(&tag);
+                            let local_v = parse_version(APP_VERSION);
+                            let clean_ver = tag.trim_start_matches(['v', 'V']).to_string();
+
+                            if remote_v > local_v {
+                                if auto_install && !dl_url.is_empty() {
+                                    {
+                                        let mut st = status_arc.lock().unwrap_or_else(|e| e.into_inner());
+                                        *st = UpdateStatus::Downloading {
+                                            version: clean_ver.clone(),
+                                        };
+                                    }
+                                    match download_and_replace(&dl_url) {
+                                        Ok(()) => {
+                                            let mut st = status_arc.lock().unwrap_or_else(|e| e.into_inner());
+                                            *st = UpdateStatus::ReadyToRestart { version: clean_ver };
+                                        }
+                                        Err(e) => {
+                                            let mut st = status_arc.lock().unwrap_or_else(|e| e.into_inner());
+                                            *st = UpdateStatus::Error(e);
+                                        }
+                                    }
+                                } else {
                                     let mut st = status_arc.lock().unwrap_or_else(|e| e.into_inner());
-                                    *st = UpdateStatus::Downloading {
-                                        version: clean_ver.clone(),
+                                    *st = UpdateStatus::UpdateAvailable {
+                                        version: clean_ver,
+                                        download_url: dl_url,
                                     };
-                                }
-                                match download_and_replace(&dl_url) {
-                                    Ok(()) => {
-                                        let mut st = status_arc.lock().unwrap_or_else(|e| e.into_inner());
-                                        *st = UpdateStatus::ReadyToRestart { version: clean_ver };
-                                    }
-                                    Err(e) => {
-                                        let mut st = status_arc.lock().unwrap_or_else(|e| e.into_inner());
-                                        *st = UpdateStatus::Error(e);
-                                    }
                                 }
                             } else {
                                 let mut st = status_arc.lock().unwrap_or_else(|e| e.into_inner());
-                                *st = UpdateStatus::UpdateAvailable {
-                                    version: clean_ver,
-                                    download_url: dl_url,
-                                };
+                                *st = UpdateStatus::UpToDate;
                             }
-                        } else {
-                            let mut st = status_arc.lock().unwrap_or_else(|e| e.into_inner());
-                            *st = UpdateStatus::UpToDate;
+                            break;
                         }
-                    } else {
-                        let mut st = status_arc.lock().unwrap_or_else(|e| e.into_inner());
-                        *st = UpdateStatus::UpToDate;
+                    }
+                    Err(e) => {
+                        last_err = e;
                     }
                 }
-                Err(e) => {
-                    let mut st = status_arc.lock().unwrap_or_else(|e| e.into_inner());
-                    *st = UpdateStatus::Error(e);
+            }
+
+            if !release_found {
+                let mut st = status_arc.lock().unwrap_or_else(|e| e.into_inner());
+                if !last_err.is_empty() {
+                    *st = UpdateStatus::Error(last_err);
+                } else {
+                    *st = UpdateStatus::UpToDate;
                 }
             }
         });
@@ -226,7 +239,7 @@ fn download_and_replace(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
+pub fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
     unsafe {
         let agent = HSTRING::from(format!("taskmgr_rs/{}", APP_VERSION));
         let h_inet = InternetOpenW(

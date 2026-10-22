@@ -284,7 +284,6 @@ enum Action {
     Dump(u32, String),
     DumpFull(u32, String),
     Restart(u32, String, String),
-    InjectDll(u32, String),
     ExportCsv,
     Eco(Vec<u32>),
     SetPriority(Vec<u32>, PROCESS_CREATION_FLAGS, &'static str),
@@ -369,8 +368,6 @@ pub struct ProcState {
     pub show_page_faults_col: bool,
     pub enable_high_usage_watchdog: bool,
     pub sustained_high_usage: HashMap<u32, std::time::Instant>,
-    pub inject_dll_dialog: Option<(u32, String)>,
-    pub inject_dll_input: String,
     pub cached_thread_counts: HashMap<u32, u32>,
     pub last_thread_counts_refresh: Option<std::time::Instant>,
     pub proc_histories: HashMap<u32, [VecDeque<f32>; 5]>,
@@ -455,8 +452,6 @@ impl Default for ProcState {
             show_page_faults_col: false,
             enable_high_usage_watchdog: true,
             sustained_high_usage: HashMap::new(),
-            inject_dll_dialog: None,
-            inject_dll_input: String::new(),
             cached_thread_counts: HashMap::new(),
             last_thread_counts_refresh: None,
             proc_histories: HashMap::new(),
@@ -2402,11 +2397,6 @@ impl ProcState {
                             actions.push(Action::Restart(target_pid, path.clone(), cmd.clone()));
                             ui.close();
                         }
-                        if target_pid > 0 && ui.button("💉  Injetar DLL...").clicked() {
-                            self.inject_dll_dialog = Some((target_pid, g_exe.clone()));
-                            self.inject_dll_input.clear();
-                            ui.close();
-                        }
                         if ui.button("\u{EC42}  Modo de eficiência").clicked() {
                             actions.push(Action::Eco(pids.clone()));
                             ui.close();
@@ -3259,51 +3249,6 @@ impl ProcState {
             self.find_handle_dialog_open = open;
         }
 
-        // Modal Window: Injetar DLL em Processo Remoto
-        if let Some((target_pid, exe_name)) = self.inject_dll_dialog.clone() {
-            let mut open = true;
-            egui::Window::new(format!("💉 Injetar DLL — {} (PID {})", exe_name, target_pid))
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .default_width(520.0)
-                .show(ui.ctx(), |ui| {
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new("Caminho completo do arquivo DLL a ser injetado:").size(12.0));
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.inject_dll_input)
-                                .hint_text(r"C:\caminho\para\sua_dll.dll")
-                                .desired_width(380.0)
-                        );
-                        if ui.button("Procurar...").clicked() {
-                            if let Some(picked) = native::pick_dll_file() {
-                                self.inject_dll_input = picked;
-                            }
-                        }
-                    });
-                    ui.add_space(8.0);
-                    let can_inject = !self.inject_dll_input.trim().is_empty() && std::path::Path::new(self.inject_dll_input.trim()).exists();
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled(can_inject, egui::Button::new("💉 Injetar DLL")).clicked() {
-                            actions.push(Action::InjectDll(target_pid, self.inject_dll_input.trim().to_string()));
-                            self.inject_dll_dialog = None;
-                        }
-                        if ui.button("Cancelar").clicked() {
-                            self.inject_dll_dialog = None;
-                        }
-                    });
-                    if !can_inject && !self.inject_dll_input.trim().is_empty() {
-                        ui.label(egui::RichText::new("⚠️ Arquivo DLL não encontrado no caminho especificado.").size(11.0).color(Color32::from_rgb(255, 100, 100)));
-                    }
-                    ui.add_space(4.0);
-                });
-            if !open {
-                self.inject_dll_dialog = None;
-            }
-        }
-
         self.mem_display = mem_display;
         self.disk_display = disk_display;
         self.net_display = net_display;
@@ -3375,15 +3320,6 @@ impl ProcState {
                     *toast = Some(match native::restart_process(pid, &path, &cmd) {
                         Ok(()) => format!("Processo {pid} reiniciado com sucesso."),
                         Err(e) => format!("Falha ao reiniciar processo: {e}"),
-                    });
-                }
-                Action::InjectDll(pid, dll) => {
-                    *toast = Some(match native::inject_dll_to_process(pid, &dll) {
-                        Ok(()) => {
-                            self.last_module_fetch_pid = None; // trigger refresh of modules
-                            format!("DLL injetada com sucesso no processo {pid}.")
-                        }
-                        Err(e) => format!("Falha na injeção de DLL: {e}"),
                     });
                 }
                 Action::ExportCsv => {
