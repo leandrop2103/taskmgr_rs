@@ -215,13 +215,13 @@ pub fn flush_system_working_sets() -> (usize, u64) {
         if Process32FirstW(snap, &mut entry).is_ok() {
             loop {
                 let pid = entry.th32ProcessID;
-                if pid > 4 {
-                    if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, false, pid) {
-                        if EmptyWorkingSet(h).as_bool() {
-                            procs_trimmed += 1;
-                        }
-                        let _ = CloseHandle(h);
+                if pid > 4
+                    && let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, false, pid)
+                {
+                    if EmptyWorkingSet(h).as_bool() {
+                        procs_trimmed += 1;
                     }
+                    let _ = CloseHandle(h);
                 }
                 if Process32NextW(snap, &mut entry).is_err() {
                     break;
@@ -259,6 +259,13 @@ struct SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX_INFO {
 }
 
 pub fn get_cpu_core_topology() -> crate::lasso::CpuCoreTopology {
+    static TOPOLOGY_CACHE: std::sync::OnceLock<crate::lasso::CpuCoreTopology> = std::sync::OnceLock::new();
+    TOPOLOGY_CACHE
+        .get_or_init(query_cpu_core_topology)
+        .clone()
+}
+
+fn query_cpu_core_topology() -> crate::lasso::CpuCoreTopology {
     let num_cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(8)
@@ -325,47 +332,43 @@ pub fn get_cpu_core_topology() -> crate::lasso::CpuCoreTopology {
 
 pub fn suspend_process(pid: u32) -> Result<(), String> {
     unsafe {
-        let h = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid).map_err(|e| e.to_string())?;
         type NtSuspendProcessFn = unsafe extern "system" fn(windows::Win32::Foundation::HANDLE) -> i32;
         let ntdll = windows::Win32::System::LibraryLoader::GetModuleHandleA(windows::core::s!("ntdll.dll"))
             .map_err(|e| e.to_string())?;
-        let proc = windows::Win32::System::LibraryLoader::GetProcAddress(ntdll, windows::core::s!("NtSuspendProcess"));
-        let res = if let Some(p) = proc {
-            let func: NtSuspendProcessFn = std::mem::transmute(p);
-            let status = func(h);
-            if status >= 0 {
-                Ok(())
-            } else {
-                Err(format!("NtSuspendProcess falhou com status: 0x{:08X}", status as u32))
-            }
-        } else {
-            Err("NtSuspendProcess não encontrado em ntdll.dll".into())
+        let Some(p) = windows::Win32::System::LibraryLoader::GetProcAddress(ntdll, windows::core::s!("NtSuspendProcess"))
+        else {
+            return Err("NtSuspendProcess não encontrado em ntdll.dll".into());
         };
+        let h = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid).map_err(|e| e.to_string())?;
+        let func: NtSuspendProcessFn = std::mem::transmute(p);
+        let status = func(h);
         let _ = CloseHandle(h);
-        res
+        if status >= 0 {
+            Ok(())
+        } else {
+            Err(format!("NtSuspendProcess falhou com status: 0x{:08X}", status as u32))
+        }
     }
 }
 
 pub fn resume_process(pid: u32) -> Result<(), String> {
     unsafe {
-        let h = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid).map_err(|e| e.to_string())?;
         type NtResumeProcessFn = unsafe extern "system" fn(windows::Win32::Foundation::HANDLE) -> i32;
         let ntdll = windows::Win32::System::LibraryLoader::GetModuleHandleA(windows::core::s!("ntdll.dll"))
             .map_err(|e| e.to_string())?;
-        let proc = windows::Win32::System::LibraryLoader::GetProcAddress(ntdll, windows::core::s!("NtResumeProcess"));
-        let res = if let Some(p) = proc {
-            let func: NtResumeProcessFn = std::mem::transmute(p);
-            let status = func(h);
-            if status >= 0 {
-                Ok(())
-            } else {
-                Err(format!("NtResumeProcess falhou com status: 0x{:08X}", status as u32))
-            }
-        } else {
-            Err("NtResumeProcess não encontrado em ntdll.dll".into())
+        let Some(p) = windows::Win32::System::LibraryLoader::GetProcAddress(ntdll, windows::core::s!("NtResumeProcess"))
+        else {
+            return Err("NtResumeProcess não encontrado em ntdll.dll".into());
         };
+        let h = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid).map_err(|e| e.to_string())?;
+        let func: NtResumeProcessFn = std::mem::transmute(p);
+        let status = func(h);
         let _ = CloseHandle(h);
-        res
+        if status >= 0 {
+            Ok(())
+        } else {
+            Err(format!("NtResumeProcess falhou com status: 0x{:08X}", status as u32))
+        }
     }
 }
 
@@ -465,7 +468,7 @@ pub fn create_process_dump_ex(pid: u32, exe_name: &str, full_dump: bool) -> Resu
         let proc_addr = windows::Win32::System::LibraryLoader::GetProcAddress(dbghelp, windows::core::s!("MiniDumpWriteDump"));
         let res = if let Some(f) = proc_addr {
             let func: MiniDumpWriteDumpFn = std::mem::transmute(f);
-            let dump_type: u32 = if full_dump { 0x00000002 } else { 0x00000000 | 0x00000001 };
+            let dump_type: u32 = if full_dump { 0x00000002 } else { 0x00000001 };
             let ok = func(h_proc, pid, h_file, dump_type, std::ptr::null(), std::ptr::null(), std::ptr::null());
             if ok.as_bool() {
                 Ok(full_path.clone())
@@ -546,29 +549,7 @@ pub fn set_taskmgr_replaced(enable: bool) -> Result<(), String> {
 }
 
 pub fn enable_debug_privilege() {
-    use windows::Win32::Security::{
-        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
-        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
-    };
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    unsafe {
-        let mut token = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token).is_ok() {
-            let wide_name: Vec<u16> = "SeDebugPrivilege".encode_utf16().chain(std::iter::once(0)).collect();
-            let mut luid = windows::Win32::Foundation::LUID::default();
-            if LookupPrivilegeValueW(None, PCWSTR(wide_name.as_ptr()), &mut luid).is_ok() {
-                let tp = TOKEN_PRIVILEGES {
-                    PrivilegeCount: 1,
-                    Privileges: [LUID_AND_ATTRIBUTES {
-                        Luid: luid,
-                        Attributes: SE_PRIVILEGE_ENABLED,
-                    }],
-                };
-                let _ = AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None);
-            }
-            let _ = CloseHandle(token);
-        }
-    }
+    let _ = enable_privilege("SeDebugPrivilege");
 }
 
 #[derive(Clone, Debug, Default)]
@@ -778,11 +759,6 @@ pub fn total_threads() -> u32 {
         let _ = CloseHandle(snap);
         total
     }
-}
-
-#[allow(dead_code)]
-pub fn total_handles(_pids: impl IntoIterator<Item = u32>) -> u32 {
-    get_performance_info().handle_count
 }
 
 #[derive(Clone, Copy)]
@@ -1345,12 +1321,12 @@ pub fn list_services() -> Vec<Svc> {
                             continue;
                         }
                     }
-                    if let Ok(img) = sub.get_value::<String, _>("ImagePath") {
-                        if let Some((_, rest)) = img.split_once("-k ") {
-                            let grp = rest.split_whitespace().next().unwrap_or("");
-                            if !grp.is_empty() {
-                                map.insert(name.to_lowercase(), grp.to_string());
-                            }
+                    if let Ok(img) = sub.get_value::<String, _>("ImagePath")
+                        && let Some((_, rest)) = img.split_once("-k ")
+                    {
+                        let grp = rest.split_whitespace().next().unwrap_or("");
+                        if !grp.is_empty() {
+                            map.insert(name.to_lowercase(), grp.to_string());
                         }
                     }
                 }
@@ -1714,14 +1690,14 @@ unsafe fn hicon_to_rgba(
 
         // Win32 DIB is BGRA, convert to RGBA
         let mut has_alpha = false;
-        for chunk in buf.chunks_exact_mut(4) {
+        for chunk in buf.as_chunks_mut::<4>().0 {
             chunk.swap(0, 2); // B <-> R
             if chunk[3] > 0 {
                 has_alpha = true;
             }
         }
         if !has_alpha {
-            for chunk in buf.chunks_exact_mut(4) {
+            for chunk in buf.as_chunks_mut::<4>().0 {
                 if chunk[0] != 0 || chunk[1] != 0 || chunk[2] != 0 {
                     chunk[3] = 255;
                 }
@@ -1768,10 +1744,11 @@ pub fn extract_generic_icon_rgba() -> Option<(usize, usize, Vec<u8>)> {
             std::mem::size_of::<SHFILEINFOW>() as u32,
             SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
         );
-        if res != 0 && !shfi.hIcon.is_invalid() {
-            if let Some(r) = hicon_to_rgba(shfi.hIcon) {
-                return Some(r);
-            }
+        if res != 0
+            && !shfi.hIcon.is_invalid()
+            && let Some(r) = hicon_to_rgba(shfi.hIcon)
+        {
+            return Some(r);
         }
     }
     fallback_generic_icon_rgba()
@@ -1784,7 +1761,7 @@ pub fn fallback_generic_icon_rgba() -> Option<(usize, usize, Vec<u8>)> {
     for y in 0..size {
         for x in 0..size {
             let idx = (y * size + x) * 4;
-            if x >= 2 && x <= 21 && y >= 2 && y <= 21 {
+            if (2..=21).contains(&x) && (2..=21).contains(&y) {
                 if (x == 2 && y == 2) || (x == 21 && y == 2) || (x == 2 && y == 21) || (x == 21 && y == 21) {
                     continue;
                 }
@@ -1926,8 +1903,10 @@ pub fn decode_granted_access(access: u32, type_name: &str) -> String {
             }
         }
         "Key" => {
-            let r = access & 0x20019 != 0 || access & 0x0001 != 0;
-            let w = access & 0x20006 != 0 || access & 0x0002 != 0;
+            // Avoid matching STANDARD_RIGHTS_READ (0x20000) in KEY_WRITE (0x20006),
+            // which would misclassify read-only KEY_READ (0x20019) handles as Read/Write.
+            let r = access & 0x8000_0019 != 0;
+            let w = access & 0x4000_0006 != 0;
             if r && w {
                 "Leitura/Gravação".to_string()
             } else if r {
@@ -2534,22 +2513,22 @@ pub fn optimize_system_memory(pids: &[u32], purge_standby: bool) -> (u64, usize)
     if purge_standby {
         unsafe {
             let ntdll = windows::Win32::System::LibraryLoader::GetModuleHandleW(windows::core::w!("ntdll.dll"));
-            if let Ok(h_mod) = ntdll {
-                if let Some(proc_addr) = windows::Win32::System::LibraryLoader::GetProcAddress(
+            if let Ok(h_mod) = ntdll
+                && let Some(proc_addr) = windows::Win32::System::LibraryLoader::GetProcAddress(
                     h_mod,
                     windows::core::s!("NtSetSystemInformation"),
-                ) {
-                    type NtSetSystemInformationFn = unsafe extern "system" fn(u32, *const c_void, u32) -> i32;
-                    let nt_set_sys_info: NtSetSystemInformationFn = std::mem::transmute(proc_addr);
-                    // 80 = SystemMemoryListInformation
-                    // 2 = MemoryEmptyWorkingSets, 3 = MemoryFlushModifiedList, 4 = MemoryPurgeStandbyList
-                    let cmd_empty_ws: u32 = 2;
-                    let _ = nt_set_sys_info(80, &cmd_empty_ws as *const u32 as *const c_void, 4);
-                    let cmd_flush_mod: u32 = 3;
-                    let _ = nt_set_sys_info(80, &cmd_flush_mod as *const u32 as *const c_void, 4);
-                    let cmd_purge_standby: u32 = 4;
-                    let _ = nt_set_sys_info(80, &cmd_purge_standby as *const u32 as *const c_void, 4);
-                }
+                )
+            {
+                type NtSetSystemInformationFn = unsafe extern "system" fn(u32, *const c_void, u32) -> i32;
+                let nt_set_sys_info: NtSetSystemInformationFn = std::mem::transmute(proc_addr);
+                // 80 = SystemMemoryListInformation
+                // 2 = MemoryEmptyWorkingSets, 3 = MemoryFlushModifiedList, 4 = MemoryPurgeStandbyList
+                let cmd_empty_ws: u32 = 2;
+                let _ = nt_set_sys_info(80, &cmd_empty_ws as *const u32 as *const c_void, 4);
+                let cmd_flush_mod: u32 = 3;
+                let _ = nt_set_sys_info(80, &cmd_flush_mod as *const u32 as *const c_void, 4);
+                let cmd_purge_standby: u32 = 4;
+                let _ = nt_set_sys_info(80, &cmd_purge_standby as *const u32 as *const c_void, 4);
             }
         }
     }
@@ -2729,6 +2708,10 @@ pub fn read_hosts_file() -> Vec<HostsEntry> {
     let Ok(content) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
+    parse_hosts_content(&content)
+}
+
+pub fn parse_hosts_content(content: &str) -> Vec<HostsEntry> {
     let mut entries = Vec::new();
     for raw_line in content.lines() {
         let line = raw_line.trim();
@@ -2739,16 +2722,17 @@ pub fn read_hosts_file() -> Vec<HostsEntry> {
         if line.starts_with('#') {
             let uncommented = line.trim_start_matches('#').trim();
             let mut parts = uncommented.split_whitespace();
-            if let (Some(ip), Some(host)) = (parts.next(), parts.next()) {
-                if (ip.contains('.') || ip.contains(':')) && !ip.starts_with(|c: char| c.is_alphabetic()) {
-                    let comment = parts.collect::<Vec<_>>().join(" ");
-                    entries.push(HostsEntry {
-                        ip: ip.to_string(),
-                        host: host.to_string(),
-                        enabled: false,
-                        comment,
-                    });
-                }
+            if let (Some(ip), Some(host)) = (parts.next(), parts.next())
+                && (ip.contains('.') || ip.contains(':'))
+                && !ip.starts_with(|c: char| c.is_alphabetic())
+            {
+                let comment = parts.collect::<Vec<_>>().join(" ");
+                entries.push(HostsEntry {
+                    ip: ip.to_string(),
+                    host: host.to_string(),
+                    enabled: false,
+                    comment,
+                });
             }
             continue;
         }
@@ -2893,6 +2877,77 @@ pub fn get_process_page_faults(pid: u32) -> u32 {
         } else {
             0
         }
+    }
+}
+
+/// Zero-allocation case-insensitive comparison for sorting UI tables without heap allocations.
+pub fn cmp_ignore_ascii_case(a: &str, b: &str) -> std::cmp::Ordering {
+    for (ba, bb) in a.bytes().zip(b.bytes()) {
+        let o = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+        if o != std::cmp::Ordering::Equal {
+            return o;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// Formats an integer with localized thousands separators via `crate::i18n`.
+pub fn fmt_thousands(num: u64) -> String {
+    crate::i18n::fmt_thousands(num)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cmp_ignore_ascii_case() {
+        assert_eq!(cmp_ignore_ascii_case("Alpha", "alpha"), std::cmp::Ordering::Equal);
+        assert_eq!(cmp_ignore_ascii_case("abc", "ABD"), std::cmp::Ordering::Less);
+        assert_eq!(cmp_ignore_ascii_case("chrome.exe", "Chrome"), std::cmp::Ordering::Greater);
+    }
+
+    #[test]
+    fn test_fmt_thousands() {
+        assert_eq!(crate::i18n::fmt_thousands_for(0, crate::i18n::Lang::PtBr), "0");
+        assert_eq!(crate::i18n::fmt_thousands_for(999, crate::i18n::Lang::PtBr), "999");
+        assert_eq!(crate::i18n::fmt_thousands_for(1_000, crate::i18n::Lang::PtBr), "1.000");
+        assert_eq!(crate::i18n::fmt_thousands_for(1_234_567, crate::i18n::Lang::PtBr), "1.234.567");
+        assert_eq!(crate::i18n::fmt_thousands_for(1_234_567, crate::i18n::Lang::EnUs), "1,234,567");
+    }
+
+    #[test]
+    fn test_parse_hosts_content() {
+        let sample = "\
+# Copyright (c) Microsoft Corp.
+127.0.0.1 localhost # loopback
+# 192.168.1.10 dev.local disabled entry
+::1 ip6-localhost
+";
+        let entries = parse_hosts_content(sample);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].ip, "127.0.0.1");
+        assert_eq!(entries[0].host, "localhost");
+        assert!(entries[0].enabled);
+        assert_eq!(entries[0].comment, "loopback");
+
+        assert_eq!(entries[1].ip, "192.168.1.10");
+        assert_eq!(entries[1].host, "dev.local");
+        assert!(!entries[1].enabled);
+
+        assert_eq!(entries[2].ip, "::1");
+        assert!(entries[2].enabled);
+    }
+
+    #[test]
+    fn test_decode_granted_access() {
+        assert_eq!(decode_granted_access(0x001F_01FF, "File"), "Controle Total");
+        assert_eq!(decode_granted_access(0x0012_0089, "File"), "Leitura");
+        assert_eq!(decode_granted_access(0x0012_0116, "File"), "Gravação");
+        assert_eq!(decode_granted_access(0x0002_0019, "Key"), "Leitura");
+        assert_eq!(decode_granted_access(0x0002_0006, "Key"), "Gravação");
+        assert_eq!(decode_granted_access(0x0002_001F, "Key"), "Leitura/Gravação");
+        assert_eq!(decode_granted_access(0x0000_0006, "Section"), "Mapeamento R/W");
     }
 }
 

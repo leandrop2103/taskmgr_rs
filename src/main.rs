@@ -2,6 +2,7 @@
 
 mod autoruns;
 mod gpu;
+mod i18n;
 mod lasso;
 mod mesa;
 mod native;
@@ -94,7 +95,7 @@ pub struct App {
     saved_window_size: Option<egui::Vec2>,
     pub probalance: lasso::ProBalanceEngine,
     pub rules_engine: lasso::ProcessRulesEngine,
-    pub cpu_topology: lasso::CpuCoreTopology,
+    last_lang: i18n::Lang,
 }
 
 impl App {
@@ -157,7 +158,7 @@ impl App {
             saved_window_size: None,
             probalance: lasso::ProBalanceEngine::default(),
             rules_engine: lasso::ProcessRulesEngine::default(),
-            cpu_topology: native::get_cpu_core_topology(),
+            last_lang: i18n::current_lang(),
         };
         app.refresh();
         app
@@ -167,10 +168,11 @@ impl App {
         self.mini_mode = !self.mini_mode;
         if self.mini_mode {
             let cur_size = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
-            if let Some(sz) = cur_size {
-                if sz.x > 500.0 && sz.y > 350.0 {
-                    self.saved_window_size = Some(sz);
-                }
+            if let Some(sz) = cur_size
+                && sz.x > 500.0
+                && sz.y > 350.0
+            {
+                self.saved_window_size = Some(sz);
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(370.0, 290.0)));
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
@@ -213,17 +215,52 @@ impl App {
         self.procs
             .update(&self.sys, self.last_dt, &self.gpu, disk_act, net_mbps);
         self.history.update(&self.sys, self.last_dt);
-        self.resmon_mem.update(&self.sys);
-        self.resmon_disk.update(&self.sys, &self.disks, disk_act);
-        self.resmon_net.update(&self.sys, net_rx_bps, net_tx_bps);
+        if self.tab == Tab::ResmonMemory {
+            self.resmon_mem.update(&self.sys);
+        } else {
+            self.resmon_mem.update_charts_only();
+        }
+        if self.tab == Tab::ResmonDisk {
+            self.resmon_disk.update(&self.sys, &self.disks, disk_act);
+        } else {
+            let total_disk_bps = (self.procs.total_disk_mbps() * 1_048_576.0).max(0.0) as u64;
+            self.resmon_disk.update_charts_only(disk_act, total_disk_bps);
+        }
+        if self.tab == Tab::ResmonNetwork {
+            self.resmon_net.update(&self.sys, net_rx_bps, net_tx_bps);
+        } else {
+            self.resmon_net.update_charts_only(net_rx_bps, net_tx_bps);
+        }
 
         let fg_pid = native::get_foreground_process_id();
         let raw_procs = self.procs.get_raw_proc_metrics();
         if let Some(msg) = self.probalance.tick(&raw_procs, fg_pid) {
             self.set_toast(Some(msg));
         }
-        for (pid, exe, _) in &raw_procs {
-            self.rules_engine.apply_to_process(*pid, exe);
+        if !self.rules_engine.rules.is_empty() {
+            for (pid, exe, _) in &raw_procs {
+                self.rules_engine.apply_to_process(*pid, exe);
+            }
+        }
+    }
+
+    fn select_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        match tab {
+            Tab::Startup => self.startup.reload(),
+            Tab::Services => self.services.reload(),
+            Tab::Logon if !self.logon.loaded => self.logon.reload(),
+            Tab::ScheduledTasks if !self.scheduled_tasks.loaded => self.scheduled_tasks.reload(),
+            Tab::ResmonMemory => self.resmon_mem.update(&self.sys),
+            Tab::ResmonDisk => {
+                let disk_act = self.perf.max_disk_active_pct();
+                self.resmon_disk.update(&self.sys, &self.disks, disk_act);
+            }
+            Tab::ResmonNetwork => {
+                let (rx, tx) = self.perf.total_net_rx_tx_bps();
+                self.resmon_net.update(&self.sys, rx, tx);
+            }
+            _ => {}
         }
     }
 
@@ -257,20 +294,20 @@ impl App {
                         );
                     }
                     ui.label(
-                        egui::RichText::new("Mini-Monitor")
+                        egui::RichText::new(i18n::t("Mini-Monitor"))
                             .size(13.0)
                             .strong()
                             .color(theme::TEXT),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if theme::action_button(ui, "\u{E740}", "Expandir", BtnKind::Accent, true)
-                            .on_hover_text("Voltar ao modo completo (Ctrl + M)")
+                            .on_hover_text(i18n::t("Voltar ao modo completo (Ctrl + M)"))
                             .clicked()
                         {
                             exit_mini = true;
                         }
                         if theme::action_button(ui, "\u{E945}", "Otimizar RAM", BtnKind::Default, true)
-                            .on_hover_text("Esvaziar Working Sets e limpar Cache Standby")
+                            .on_hover_text(i18n::t("Esvaziar Working Sets e limpar Cache Standby"))
                             .clicked()
                         {
                             optimize_ram = true;
@@ -293,7 +330,8 @@ impl App {
                 let net_kb = (rx_bps + tx_bps) as f32 / 1024.0;
                 let gpu_pct = self.gpu.total;
 
-                let rows: [(&str, String, f32, egui::Color32, Option<&std::collections::VecDeque<f32>>); 5] = [
+                type MiniRow<'a> = (&'static str, String, f32, egui::Color32, Option<&'a std::collections::VecDeque<f32>>);
+                let rows: [MiniRow<'_>; 5] = [
                     (
                         "CPU",
                         format!("{:.0}%", cpu_pct),
@@ -391,9 +429,13 @@ impl App {
 
         if optimize_ram {
             let pids: Vec<u32> = self.sys.processes().keys().map(|p| p.as_u32()).collect();
-            let (freed, count) = native::optimize_system_memory(&pids, true);
-            let freed_mb = freed / (1024 * 1024);
-            self.set_toast(Some(format!("RAM otimizada: ~{freed_mb} MB liberados ({count} processos)")));
+            let (freed_mb, count) = native::optimize_system_memory(&pids, true);
+            let msg = match i18n::current_lang() {
+                i18n::Lang::PtBr => format!("RAM otimizada: ~{freed_mb} MB liberados ({count} processos)"),
+                i18n::Lang::EnUs => format!("RAM optimized: ~{freed_mb} MB freed ({count} processes)"),
+                i18n::Lang::EsEs => format!("RAM optimizada: ~{freed_mb} MB liberados ({count} procesos)"),
+            };
+            self.set_toast(Some(msg));
         }
         if exit_mini {
             self.toggle_mini_mode(ctx);
@@ -404,6 +446,15 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let cur_lang = i18n::current_lang();
+        if cur_lang != self.last_lang {
+            self.last_lang = cur_lang;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                "{} v{}",
+                i18n::t("Gerenciador de Tarefas"),
+                APP_VERSION
+            )));
+        }
         let interval = Duration::from_millis(self.settings.interval_ms);
         if !self.settings.paused && self.last_refresh.elapsed() >= interval {
             self.refresh();
@@ -419,7 +470,7 @@ impl eframe::App for App {
         if ui.input(|i| i.key_pressed(egui::Key::F1)) {
             self.settings.show_shortcuts_dialog = true;
         }
-        if ui.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::M)) {
+        if ui.input(|i| (i.modifiers.ctrl || i.modifiers.command) && !i.modifiers.shift && i.key_pressed(egui::Key::M)) {
             self.toggle_mini_mode(&ctx);
         }
         if self.mini_mode {
@@ -439,7 +490,7 @@ impl eframe::App for App {
                 Tab::ScheduledTasks => self.scheduled_tasks.reload(),
                 _ => {}
             }
-            self.set_toast(Some("Dados atualizados com sucesso (F5)".into()));
+            self.set_toast(Some(i18n::t("Dados atualizados com sucesso (F5)").into()));
         }
         if ui.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::N)) {
             self.new_task = Some(String::new());
@@ -463,22 +514,7 @@ impl eframe::App for App {
         });
 
         if let Some(new_tab) = tab_num {
-            self.tab = new_tab;
-            match new_tab {
-                Tab::Startup => self.startup.reload(),
-                Tab::Services => self.services.reload(),
-                Tab::Logon => {
-                    if !self.logon.loaded {
-                        self.logon.reload();
-                    }
-                }
-                Tab::ScheduledTasks => {
-                    if !self.scheduled_tasks.loaded {
-                        self.scheduled_tasks.reload();
-                    }
-                }
-                _ => {}
-            }
+            self.select_tab(new_tab);
         }
 
         if self.settings.always_on_top != self.on_top_applied {
@@ -513,7 +549,7 @@ impl eframe::App for App {
                         ui.add_space(4.0);
                     }
                     ui.label(
-                        egui::RichText::new("Gerenciador de Tarefas")
+                        egui::RichText::new(i18n::t("Gerenciador de Tarefas"))
                             .size(13.0)
                             .strong()
                             .color(theme::TEXT),
@@ -532,13 +568,13 @@ impl eframe::App for App {
                     ui.add_sized(
                         [box_w, 30.0],
                         egui::TextEdit::singleline(&mut self.search)
-                            .hint_text("\u{E721}  Digite um nome, editor ou PID para pesquisar")
+                            .hint_text(i18n::t("\u{E721}  Digite um nome, editor ou PID para pesquisar"))
                             .margin(egui::Margin::symmetric(10, 6)),
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if theme::action_button(ui, "\u{E73F}", "Mini-Monitor", BtnKind::Subtle, true)
-                            .on_hover_text("Alternar para o Modo Mini-Monitor Flutuante Always-on-Top (Ctrl + M)")
+                            .on_hover_text(i18n::t("Alternar para o Modo Mini-Monitor Flutuante Always-on-Top (Ctrl + M)"))
                             .clicked()
                         {
                             trigger_mini = true;
@@ -547,9 +583,9 @@ impl eframe::App for App {
                         let pin_icon = if self.settings.always_on_top { "\u{E840}" } else { "\u{E718}" };
                         let pin_label = if self.settings.always_on_top { "Fixado" } else { "Fixar" };
                         let pin_tooltip = if self.settings.always_on_top {
-                            "Desafixar da tela (Janela sempre visível: Ativado)"
+                            i18n::t("Desafixar da tela (Janela sempre visível: Ativado)")
                         } else {
-                            "Fixar no topo (Janela sempre visível / Always on Top)"
+                            i18n::t("Fixar no topo (Janela sempre visível / Always on Top)")
                         };
                         let pin_kind = if self.settings.always_on_top { BtnKind::Accent } else { BtnKind::Subtle };
                         if theme::action_button(ui, pin_icon, pin_label, pin_kind, true)
@@ -557,12 +593,16 @@ impl eframe::App for App {
                             .clicked()
                         {
                             self.settings.always_on_top = !self.settings.always_on_top;
-                            let status = if self.settings.always_on_top { "ativado" } else { "desativado" };
-                            self.set_toast(Some(format!("Sempre visível (Always on Top) {status}.")));
+                            let status = if self.settings.always_on_top {
+                                i18n::t("Ativado")
+                            } else {
+                                i18n::t("Desativado")
+                            };
+                            self.set_toast(Some(format!("Always on Top: {status}.")));
                         }
 
                         if theme::action_button(ui, "\u{E74D}", "Limpar RAM", BtnKind::Subtle, true)
-                            .on_hover_text("SmartTrim: Esvaziar Working Sets e otimizar memória de processos em segundo plano")
+                            .on_hover_text(i18n::t("SmartTrim: Esvaziar Working Sets e otimizar memória de processos em segundo plano"))
                             .clicked()
                         {
                             let mem_before = self.sys.used_memory();
@@ -574,10 +614,13 @@ impl eframe::App for App {
                             } else {
                                 0.0
                             };
-                            self.set_toast(Some(format!(
-                                "SmartTrim: {} processos otimizados. {:.1} MB liberados!",
-                                trimmed, freed_mb
-                            )));
+                            let freed_s = i18n::fmt_decimal(freed_mb, 1);
+                            let msg = match i18n::current_lang() {
+                                i18n::Lang::PtBr => format!("SmartTrim: {trimmed} processos otimizados. {freed_s} MB liberados!"),
+                                i18n::Lang::EnUs => format!("SmartTrim: {trimmed} processes trimmed. {freed_s} MB freed!"),
+                                i18n::Lang::EsEs => format!("SmartTrim: {trimmed} procesos optimizados. ¡{freed_s} MB liberados!"),
+                            };
+                            self.set_toast(Some(msg));
                         }
 
                         match &upd_state {
@@ -660,30 +703,15 @@ impl eframe::App for App {
                 }
                 ui.add_space(4.0);
                 for (t, icon, label) in Tab::ALL {
-                    if nav_button(ui, icon, label, self.tab == t, self.sidebar_open).clicked() {
-                        self.tab = t;
-                        match t {
-                            Tab::Startup => self.startup.reload(),
-                            Tab::Services => self.services.reload(),
-                            Tab::Logon => {
-                                if !self.logon.loaded {
-                                    self.logon.reload();
-                                }
-                            }
-                            Tab::ScheduledTasks => {
-                                if !self.scheduled_tasks.loaded {
-                                    self.scheduled_tasks.reload();
-                                }
-                            }
-                            _ => {}
-                        }
+                    if nav_button(ui, icon, i18n::t(label), self.tab == t, self.sidebar_open).clicked() {
+                        self.select_tab(t);
                     }
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     if nav_button(
                         ui,
                         "\u{E713}",
-                        "Configurações",
+                        i18n::t("Configurações"),
                         self.tab == Tab::Settings,
                         self.sidebar_open,
                     )
@@ -812,21 +840,25 @@ impl eframe::App for App {
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(&ctx, |ui| {
                     ui.add_space(4.0);
-                    ui.label(
+                    ui.label(i18n::t(
                         "Digite o nome de um programa, pasta, documento ou recurso da Internet e o Windows o abrirá para você.",
-                    );
+                    ));
                     ui.add_space(6.0);
                     let r = ui.add(
                         egui::TextEdit::singleline(text)
                             .desired_width(380.0)
-                            .hint_text("Abrir: ex. cmd.exe, powershell, notepad"),
+                            .hint_text(i18n::tr3(
+                                "Abrir: ex. cmd.exe, powershell, notepad",
+                                "Open: e.g. cmd.exe, powershell, notepad",
+                                "Abrir: ej. cmd.exe, powershell, notepad",
+                            )),
                     );
                     r.request_focus();
                     let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.add_space(6.0);
                     ui.checkbox(
                         &mut self.new_task_admin,
-                        "Criar esta tarefa com privilégios administrativos",
+                        i18n::t("Criar esta tarefa com privilégios administrativos."),
                     );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -898,7 +930,22 @@ fn nav_button(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool, wide: 
     resp
 }
 
+fn write_crash_log(msg: &str) {
+    let dir = mesa::get_mesa_dir();
+    let path = if std::fs::create_dir_all(&dir).is_ok() {
+        dir.join("crash.log")
+    } else {
+        std::path::PathBuf::from("crash.log")
+    };
+    if std::fs::write(&path, msg).is_err() {
+        let _ = std::fs::write("crash.log", msg);
+    }
+}
+
 fn main() -> eframe::Result {
+    // Initialize i18n/l10n from saved preference or automatic Windows location detection
+    let _ = i18n::init();
+
     // If Mesa3D is installed or requested, activate it before graphics initialization
     let args: Vec<String> = std::env::args().collect();
     let force_mesa = args.iter().any(|a| a == "--mesa" || a == "--software-render");
@@ -908,14 +955,14 @@ fn main() -> eframe::Result {
 
     std::panic::set_hook(Box::new(|info| {
         let msg = format!("PANIC: {info}\nBacktrace: {:?}", std::backtrace::Backtrace::capture());
-        let _ = std::fs::write("crash.log", msg);
+        write_crash_log(&msg);
     }));
 
     native::enable_debug_privilege();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1080.0, 680.0])
         .with_min_inner_size([340.0, 240.0])
-        .with_title(format!("Gerenciador de Tarefas v{}", APP_VERSION));
+        .with_title(format!("{} v{}", i18n::t("Gerenciador de Tarefas"), APP_VERSION));
 
     if APP_ICON_RGBA.len() == 64 * 64 * 4 {
         viewport = viewport.with_icon(std::sync::Arc::new(egui::IconData {
@@ -936,7 +983,7 @@ fn main() -> eframe::Result {
     );
     if let Err(ref e) = res {
         let err_str = format!("{e:?}");
-        let _ = std::fs::write("crash.log", format!("run_native error: {err_str}"));
+        write_crash_log(&format!("run_native error: {err_str}"));
 
         // If Mesa3D is not installed yet and opening failed, prompt user to download Mesa3D
         if !mesa::is_mesa_installed() {

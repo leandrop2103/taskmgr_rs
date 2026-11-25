@@ -59,12 +59,12 @@ pub enum IoPriority {
 #[allow(dead_code)]
 impl IoPriority {
     pub fn label(self) -> &'static str {
-        match self {
+        crate::i18n::t(match self {
             IoPriority::VeryLow => "Muito Baixa (Ociosa)",
             IoPriority::Low => "Baixa",
             IoPriority::Normal => "Normal (Padrão)",
             IoPriority::High => "Alta",
-        }
+        })
     }
 
     pub fn from_u32(v: u32) -> Self {
@@ -90,13 +90,13 @@ pub enum MemoryPriority {
 #[allow(dead_code)]
 impl MemoryPriority {
     pub fn label(self) -> &'static str {
-        match self {
+        crate::i18n::t(match self {
             MemoryPriority::VeryLow => "Muito Baixa (1)",
             MemoryPriority::Low => "Baixa (2)",
             MemoryPriority::Medium => "Média (3)",
             MemoryPriority::BelowNormal => "Abaixo do Normal (4)",
             MemoryPriority::Normal => "Normal (5 - Padrão)",
-        }
+        })
     }
 
     pub fn from_u32(v: u32) -> Self {
@@ -322,10 +322,11 @@ impl ProBalanceEngine {
                 to_restore.push((pid, throttle.original_priority, throttle.exe_name.clone(), true));
                 continue;
             }
-            if let Some((_, _, cpu)) = raw_procs.iter().find(|p| p.0 == pid) {
-                if *cpu < 30.0 && throttle.throttled_at.elapsed() > Duration::from_secs(3) {
-                    to_restore.push((pid, throttle.original_priority, throttle.exe_name.clone(), false));
-                }
+            if let Some((_, _, cpu)) = raw_procs.iter().find(|p| p.0 == pid)
+                && *cpu < 30.0
+                && throttle.throttled_at.elapsed() > Duration::from_secs(3)
+            {
+                to_restore.push((pid, throttle.original_priority, throttle.exe_name.clone(), false));
             }
         }
 
@@ -351,26 +352,25 @@ impl ProBalanceEngine {
                 // Process is hogging CPU in the background!
                 if let Ok(orig_prio) = crate::native::get_priority(pid) {
                     // Only throttle if currently Normal or Higher
-                    if orig_prio == NORMAL_PRIORITY_CLASS
+                    if (orig_prio == NORMAL_PRIORITY_CLASS
                         || orig_prio == ABOVE_NORMAL_PRIORITY_CLASS
-                        || orig_prio == HIGH_PRIORITY_CLASS
+                        || orig_prio == HIGH_PRIORITY_CLASS)
+                        && crate::native::set_priority(pid, BELOW_NORMAL_PRIORITY_CLASS).is_ok()
                     {
-                        if crate::native::set_priority(pid, BELOW_NORMAL_PRIORITY_CLASS).is_ok() {
-                            let msg = format!(
-                                "ProBalance ativado: {exe_name} (PID {pid}, CPU {:.0}%) ajustado para 'Abaixo do normal'.",
-                                cpu
-                            );
-                            self.add_log(msg.clone());
-                            toast_message = Some(msg);
-                            self.active_throttles.insert(
-                                pid,
-                                ProBalanceThrottle {
-                                    original_priority: orig_prio,
-                                    throttled_at: Instant::now(),
-                                    exe_name: exe_name.clone(),
-                                },
-                            );
-                        }
+                        let msg = format!(
+                            "ProBalance ativado: {exe_name} (PID {pid}, CPU {:.0}%) ajustado para 'Abaixo do normal'.",
+                            cpu
+                        );
+                        self.add_log(msg.clone());
+                        toast_message = Some(msg);
+                        self.active_throttles.insert(
+                            pid,
+                            ProBalanceThrottle {
+                                original_priority: orig_prio,
+                                throttled_at: Instant::now(),
+                                exe_name: exe_name.clone(),
+                            },
+                        );
                     }
                 }
             }
@@ -379,10 +379,67 @@ impl ProBalanceEngine {
         toast_message
     }
 
-    fn add_log(&mut self, entry: String) {
+    pub fn add_log(&mut self, entry: String) {
         if self.events_log.len() >= 50 {
             self.events_log.remove(0);
         }
         self.events_log.push(entry);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_priorities_from_u32() {
+        assert_eq!(IoPriority::from_u32(0), IoPriority::VeryLow);
+        assert_eq!(IoPriority::from_u32(1), IoPriority::Low);
+        assert_eq!(IoPriority::from_u32(2), IoPriority::Normal);
+        assert_eq!(IoPriority::from_u32(3), IoPriority::High);
+        assert_eq!(IoPriority::from_u32(99), IoPriority::Normal);
+
+        assert_eq!(MemoryPriority::from_u32(1), MemoryPriority::VeryLow);
+        assert_eq!(MemoryPriority::from_u32(5), MemoryPriority::Normal);
+        assert_eq!(MemoryPriority::from_u32(99), MemoryPriority::Normal);
+    }
+
+    #[test]
+    fn test_rules_tsv_round_trip() {
+        let tmp = std::env::temp_dir().join(format!("taskmgr_rules_test_{}.tsv", std::process::id()));
+        let mut map = HashMap::new();
+        map.insert(
+            "demo.exe".to_string(),
+            ProcessRule {
+                exe_name: "Demo.exe".to_string(),
+                priority: Some(0x20),
+                io_priority: Some(1),
+                affinity: Some(0b1111),
+                efficiency: Some(true),
+                game_power: Some(false),
+            },
+        );
+        save_rules(&tmp, &map);
+        let loaded = load_rules(&tmp);
+        let _ = fs::remove_file(&tmp);
+
+        let r = loaded.get("demo.exe").expect("loaded rule");
+        assert_eq!(r.exe_name, "Demo.exe");
+        assert_eq!(r.priority, Some(0x20));
+        assert_eq!(r.io_priority, Some(1));
+        assert_eq!(r.affinity, Some(0b1111));
+        assert_eq!(r.efficiency, Some(true));
+        assert_eq!(r.game_power, Some(false));
+    }
+
+    #[test]
+    fn test_probalance_log_cap() {
+        let mut pb = ProBalanceEngine::default();
+        for i in 0..75 {
+            pb.add_log(format!("event {i}"));
+        }
+        assert_eq!(pb.events_log.len(), 50);
+        assert_eq!(pb.events_log.first().map(String::as_str), Some("event 25"));
+        assert_eq!(pb.events_log.last().map(String::as_str), Some("event 74"));
     }
 }

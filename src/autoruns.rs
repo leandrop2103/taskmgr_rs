@@ -84,7 +84,7 @@ fn format_system_time(st: std::time::SystemTime) -> String {
         return "n/a".to_string();
     };
     let secs = dur.as_secs();
-    let ft_val = (secs as u64 + 11644473600) * 10_000_000;
+    let ft_val = (secs + 11644473600) * 10_000_000;
     let ft = FILETIME {
         dwLowDateTime: (ft_val & 0xFFFFFFFF) as u32,
         dwHighDateTime: (ft_val >> 32) as u32,
@@ -95,17 +95,10 @@ fn format_system_time(st: std::time::SystemTime) -> String {
         if FileTimeToSystemTime(&ft, &mut utc_st) != 0
             && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc_st, &mut loc_st) != 0
         {
-            let days = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"];
-            let months = [
-                "", "Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov",
-                "Dez",
-            ];
-            let d_idx = (loc_st.wDayOfWeek as usize).min(6);
-            let m_idx = (loc_st.wMonth as usize).min(12);
             return format!(
                 "{} {} {:02} {:02}:{:02}:{:02} {}",
-                days[d_idx],
-                months[m_idx],
+                crate::i18n::day_short(loc_st.wDayOfWeek),
+                crate::i18n::month_short(loc_st.wMonth),
                 loc_st.wDay,
                 loc_st.wHour,
                 loc_st.wMinute,
@@ -156,18 +149,18 @@ fn inspect_file(
 
     let mut resolved_path = image_path.clone();
     let mut p = PathBuf::from(&resolved_path);
-    if !p.exists() {
-        if let Ok(sysroot) = std::env::var("SystemRoot") {
-            let s1 = Path::new(&sysroot).join("System32").join(&image_path);
-            if s1.exists() {
-                resolved_path = s1.to_string_lossy().to_string();
-                p = s1;
-            } else {
-                let s2 = Path::new(&sysroot).join(&image_path);
-                if s2.exists() {
-                    resolved_path = s2.to_string_lossy().to_string();
-                    p = s2;
-                }
+    if !p.exists()
+        && let Ok(sysroot) = std::env::var("SystemRoot")
+    {
+        let s1 = Path::new(&sysroot).join("System32").join(&image_path);
+        if s1.exists() {
+            resolved_path = s1.to_string_lossy().to_string();
+            p = s1;
+        } else {
+            let s2 = Path::new(&sysroot).join(&image_path);
+            if s2.exists() {
+                resolved_path = s2.to_string_lossy().to_string();
+                p = s2;
             }
         }
     }
@@ -460,7 +453,7 @@ fn render_autoruns_header(
         p_hdr.text(
             Pos2::new(col_x + 8.0, hdr_rect.center().y),
             egui::Align2::LEFT_CENTER,
-            titles[i],
+            crate::i18n::t_dyn(titles[i]).as_ref(),
             FontId::proportional(12.0),
             theme::TEXT_DIM,
         );
@@ -495,21 +488,41 @@ fn render_autoruns_header(
     }
 }
 
+#[derive(Default)]
+struct AutorunRowActions {
+    toggle: Option<String>,
+    run_cmd: Option<String>,
+    open_loc: Option<String>,
+    open_reg: Option<String>,
+    delete: Option<String>,
+}
+
+struct AutorunRowLayout<'a> {
+    is_selected: bool,
+    table_w: f32,
+    xs: &'a [f32; 7],
+    is_scheduled_task: bool,
+}
+
 fn render_autorun_item_row(
     ui: &mut egui::Ui,
     item: &AutorunItem,
-    is_selected: bool,
-    table_w: f32,
-    xs: &[f32; 7],
+    layout: AutorunRowLayout<'_>,
     icon_tex: Option<&egui::TextureHandle>,
     vt: &mut VtScanner,
-    toggle_target: &mut Option<String>,
-    run_cmd_target: &mut Option<String>,
-    open_loc_target: &mut Option<String>,
-    open_reg_target: &mut Option<String>,
-    delete_target: &mut Option<String>,
-    is_scheduled_task: bool,
+    actions: &mut AutorunRowActions,
 ) -> (bool, egui::Response) {
+    let AutorunRowLayout {
+        is_selected,
+        table_w,
+        xs,
+        is_scheduled_task,
+    } = layout;
+    let toggle_target = &mut actions.toggle;
+    let run_cmd_target = &mut actions.run_cmd;
+    let open_loc_target = &mut actions.open_loc;
+    let open_reg_target = &mut actions.open_reg;
+    let delete_target = &mut actions.delete;
     let row_h = 24.0;
     let (row_rect, row_resp) = ui.allocate_exact_size(
         egui::vec2(table_w, row_h),
@@ -564,12 +577,10 @@ fn render_autorun_item_row(
                 ui.ctx().copy_text(item.raw_command.clone());
                 ui.close();
             }
-            if delete_target.is_some() {
-                ui.separator();
-                if ui.button("\u{E74D}  Excluir tarefa agendada  (Del / Ctrl+D)").clicked() {
-                    *delete_target = Some(item.id.clone());
-                    ui.close();
-                }
+            ui.separator();
+            if ui.button("\u{E74D}  Excluir tarefa agendada  (Del / Ctrl+D)").clicked() {
+                *delete_target = Some(item.id.clone());
+                ui.close();
             }
         } else {
             let en_label = if item.enabled { "Desativar" } else { "Ativar" };
@@ -601,12 +612,10 @@ fn render_autorun_item_row(
                 ui.ctx().copy_text(item.image_path.clone());
                 ui.close();
             }
-            if delete_target.is_some() {
-                ui.separator();
-                if ui.button("\u{E74D}  Excluir entrada  (Del / Ctrl+D)").clicked() {
-                    *delete_target = Some(item.id.clone());
-                    ui.close();
-                }
+            ui.separator();
+            if ui.button("\u{E74D}  Excluir entrada  (Del / Ctrl+D)").clicked() {
+                *delete_target = Some(item.id.clone());
+                ui.close();
             }
         }
     });
@@ -826,12 +835,12 @@ impl LogonState {
         toast: &mut Option<String>,
         vt: &mut VtScanner,
     ) {
-        if let Ok(mut lock) = self.pending_groups.try_lock() {
-            if let Some(new_groups) = lock.take() {
-                self.groups = new_groups;
-                self.loaded = true;
-                self.last_reload = Some(std::time::Instant::now());
-            }
+        if let Ok(mut lock) = self.pending_groups.try_lock()
+            && let Some(new_groups) = lock.take()
+        {
+            self.groups = new_groups;
+            self.loaded = true;
+            self.last_reload = Some(std::time::Instant::now());
         }
 
         if !self.loaded {
@@ -859,27 +868,23 @@ impl LogonState {
             global_search.trim().to_lowercase()
         };
 
-        let mut toggle_target: Option<String> = None;
-        let mut delete_target: Option<String> = None;
-        let mut run_cmd_target: Option<String> = None;
-        let mut open_loc_target: Option<String> = None;
-        let mut open_reg_target: Option<String> = None;
+        let mut row_actions = AutorunRowActions::default();
 
-        // Shortcut Ctrl+M toggles hide Microsoft entries
-        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::M)) {
+        // Shortcut Ctrl+Shift+M toggles hide Microsoft entries (avoids conflict with global Ctrl+M Mini-Monitor)
+        if ui.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.modifiers.shift && i.key_pressed(egui::Key::M)) {
             self.hide_microsoft = !self.hide_microsoft;
             *toast = Some(if self.hide_microsoft {
-                "Ocultar Microsoft: Ativado".into()
+                crate::i18n::t("Ocultar Microsoft: Ativado").into()
             } else {
-                "Ocultar Microsoft: Desativado".into()
+                crate::i18n::t("Ocultar Microsoft: Desativado").into()
             });
         }
 
         // Shortcut Delete or Ctrl+D to delete selected logon entry
-        if let Some(it) = self.selected_item() {
-            if ui.input(|i| i.key_pressed(egui::Key::Delete) || (i.modifiers.command && i.key_pressed(egui::Key::D))) {
-                delete_target = Some(it.id.clone());
-            }
+        if let Some(it) = self.selected_item()
+            && ui.input(|i| i.key_pressed(egui::Key::Delete) || (i.modifiers.command && i.key_pressed(egui::Key::D)))
+        {
+            row_actions.delete = Some(it.id.clone());
         }
 
         // Top Toolbar
@@ -903,7 +908,7 @@ impl LogonState {
                 ui,
                 "\u{E71E}",
                 if self.hide_microsoft { Some(theme::ACCENT) } else { None },
-                if self.hide_microsoft { "Ocultar Microsoft [Ativo]" } else { "Ocultar Microsoft [Ctrl+M]" },
+                if self.hide_microsoft { "Ocultar Microsoft [Ativo]" } else { "Ocultar Microsoft [Ctrl+Shift+M]" },
                 true,
                 if self.hide_microsoft { theme::BtnKind::Primary } else { theme::BtnKind::Normal },
             );
@@ -952,7 +957,7 @@ impl LogonState {
                 )
                 .clicked()
                 {
-                    delete_target = Some(it.id.clone());
+                    row_actions.delete = Some(it.id.clone());
                 }
                 let is_reg = matches!(
                     it.location_type,
@@ -1082,17 +1087,15 @@ impl LogonState {
                                 let (clicked, _) = render_autorun_item_row(
                                     ui,
                                     item,
-                                    is_selected,
-                                    table_w,
-                                    &xs,
+                                    AutorunRowLayout {
+                                        is_selected,
+                                        table_w,
+                                        xs: &xs,
+                                        is_scheduled_task: false,
+                                    },
                                     icon_tex.as_ref(),
                                     vt,
-                                    &mut toggle_target,
-                                    &mut run_cmd_target,
-                                    &mut open_loc_target,
-                                    &mut open_reg_target,
-                                    &mut delete_target,
-                                    false,
+                                    &mut row_actions,
                                 );
                                 if clicked {
                                     self.selected_id = Some(item.id.clone());
@@ -1101,6 +1104,14 @@ impl LogonState {
                         }
                     });
             });
+
+        let AutorunRowActions {
+            toggle: toggle_target,
+            run_cmd: run_cmd_target,
+            open_loc: open_loc_target,
+            open_reg: open_reg_target,
+            delete: delete_target,
+        } = row_actions;
 
         // Handle context actions outside of borrow
         if let Some(id) = toggle_target {
@@ -1270,12 +1281,12 @@ impl ScheduledTasksState {
         toast: &mut Option<String>,
         vt: &mut VtScanner,
     ) {
-        if let Ok(mut lock) = self.pending_tasks.try_lock() {
-            if let Some(new_tasks) = lock.take() {
-                self.tasks = new_tasks;
-                self.loaded = true;
-                self.last_reload = Some(std::time::Instant::now());
-            }
+        if let Ok(mut lock) = self.pending_tasks.try_lock()
+            && let Some(new_tasks) = lock.take()
+        {
+            self.tasks = new_tasks;
+            self.loaded = true;
+            self.last_reload = Some(std::time::Instant::now());
         }
 
         if !self.loaded {
@@ -1303,26 +1314,23 @@ impl ScheduledTasksState {
             global_search.trim().to_lowercase()
         };
 
-        let mut toggle_target: Option<String> = None;
-        let mut run_task_target: Option<String> = None;
-        let mut open_loc_target: Option<String> = None;
-        let mut delete_target: Option<String> = None;
+        let mut row_actions = AutorunRowActions::default();
 
-        // Shortcut Ctrl+M toggles hide Microsoft entries
-        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::M)) {
+        // Shortcut Ctrl+Shift+M toggles hide Microsoft entries (avoids conflict with global Ctrl+M Mini-Monitor)
+        if ui.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.modifiers.shift && i.key_pressed(egui::Key::M)) {
             self.hide_microsoft = !self.hide_microsoft;
             *toast = Some(if self.hide_microsoft {
-                "Ocultar Microsoft: Ativado".into()
+                crate::i18n::t("Ocultar Microsoft: Ativado").into()
             } else {
-                "Ocultar Microsoft: Desativado".into()
+                crate::i18n::t("Ocultar Microsoft: Desativado").into()
             });
         }
 
         // Shortcut Delete or Ctrl+D to delete selected scheduled task
-        if let Some(it) = self.selected_item() {
-            if ui.input(|i| i.key_pressed(egui::Key::Delete) || (i.modifiers.command && i.key_pressed(egui::Key::D))) {
-                delete_target = Some(it.id.clone());
-            }
+        if let Some(it) = self.selected_item()
+            && ui.input(|i| i.key_pressed(egui::Key::Delete) || (i.modifiers.command && i.key_pressed(egui::Key::D)))
+        {
+            row_actions.delete = Some(it.id.clone());
         }
 
         // Top Toolbar
@@ -1346,7 +1354,7 @@ impl ScheduledTasksState {
                 ui,
                 "\u{E71E}",
                 if self.hide_microsoft { Some(theme::ACCENT) } else { None },
-                if self.hide_microsoft { "Ocultar Microsoft [Ativo]" } else { "Ocultar Microsoft [Ctrl+M]" },
+                if self.hide_microsoft { "Ocultar Microsoft [Ativo]" } else { "Ocultar Microsoft [Ctrl+Shift+M]" },
                 true,
                 if self.hide_microsoft { theme::BtnKind::Primary } else { theme::BtnKind::Normal },
             );
@@ -1357,7 +1365,7 @@ impl ScheduledTasksState {
             let sel_task = self.selected_item();
             if let Some(it) = sel_task.as_ref() {
                 if theme::fluent_button(ui, "\u{E768}", "Executar Agora", true).clicked() {
-                    run_task_target = Some(it.id.clone());
+                    row_actions.run_cmd = Some(it.id.clone());
                 }
 
                 if theme::fluent_button_ex(
@@ -1370,7 +1378,7 @@ impl ScheduledTasksState {
                 )
                 .clicked()
                 {
-                    delete_target = Some(it.id.clone());
+                    row_actions.delete = Some(it.id.clone());
                 }
             }
 
@@ -1400,12 +1408,11 @@ impl ScheduledTasksState {
                 }
             }
 
-            if let Some(it) = sel_task.as_ref() {
-                if !it.image_path.is_empty()
-                    && theme::fluent_button(ui, "\u{E8DA}", "Abrir Local", true).clicked()
-                {
-                    native::open_location(&it.image_path);
-                }
+            if let Some(it) = sel_task.as_ref()
+                && !it.image_path.is_empty()
+                && theme::fluent_button(ui, "\u{E8DA}", "Abrir Local", true).clicked()
+            {
+                native::open_location(&it.image_path);
             }
         });
 
@@ -1505,17 +1512,15 @@ impl ScheduledTasksState {
                             let (clicked, _) = render_autorun_item_row(
                                 ui,
                                 item,
-                                is_selected,
-                                table_w,
-                                &xs,
+                                AutorunRowLayout {
+                                    is_selected,
+                                    table_w,
+                                    xs: &xs,
+                                    is_scheduled_task: true,
+                                },
                                 icon_tex.as_ref(),
                                 vt,
-                                &mut toggle_target,
-                                &mut run_task_target,
-                                &mut open_loc_target,
-                                &mut None,
-                                &mut delete_target,
-                                true,
+                                &mut row_actions,
                             );
                             if clicked {
                                 self.selected_id = Some(item.id.clone());
@@ -1523,6 +1528,14 @@ impl ScheduledTasksState {
                         }
                     });
             });
+
+        let AutorunRowActions {
+            toggle: toggle_target,
+            run_cmd: run_task_target,
+            open_loc: open_loc_target,
+            delete: delete_target,
+            ..
+        } = row_actions;
 
         if let Some(id) = toggle_target {
             if let Err(e) = self.toggle_task_enabled(&id) {
@@ -1695,7 +1708,7 @@ fn render_autorun_bottom_panel(
     ui.painter().text(
         Pos2::new(right_x, top_y),
         egui::Align2::LEFT_TOP,
-        &format!("Tamanho:  {}", item.file_size_str),
+        format!("Tamanho:  {}", item.file_size_str),
         FontId::proportional(11.5),
         theme::TEXT,
     );
@@ -1704,7 +1717,7 @@ fn render_autorun_bottom_panel(
     ui.painter().text(
         Pos2::new(right_x, top_y + 18.0),
         egui::Align2::LEFT_TOP,
-        &format!("Data:        {}", item.timestamp_str),
+        format!("Data:        {}", item.timestamp_str),
         FontId::proportional(11.5),
         theme::TEXT,
     );
@@ -1713,7 +1726,7 @@ fn render_autorun_bottom_panel(
     ui.painter().text(
         Pos2::new(right_x, top_y + 36.0),
         egui::Align2::LEFT_TOP,
-        &format!("Versão:    {}", item.file_version),
+        format!("Versão:    {}", item.file_version),
         FontId::proportional(11.5),
         theme::TEXT,
     );
@@ -1731,7 +1744,7 @@ fn render_autorun_bottom_panel(
     ui.painter().text(
         Pos2::new(right_x, top_y + 54.0),
         egui::Align2::LEFT_TOP,
-        &format!("VT:           {vt_status}"),
+        format!("VT:           {vt_status}"),
         FontId::proportional(11.5),
         theme::TEXT_DIM,
     );
@@ -1934,35 +1947,35 @@ fn load_reg_run_items(
         }
     }
 
-    items.sort_by(|a, b| a.entry_name.to_lowercase().cmp(&b.entry_name.to_lowercase()));
+    items.sort_by(|a, b| native::cmp_ignore_ascii_case(&a.entry_name, &b.entry_name));
     items
 }
 
 fn load_safeboot_alternateshell() -> Vec<AutorunItem> {
     let mut items = Vec::new();
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    if let Ok(k) = hklm.open_subkey_with_flags(r"SYSTEM\CurrentControlSet\Control\SafeBoot", KEY_READ) {
-        if let Ok(alt) = k.get_value::<String, _>("AlternateShell") {
-            let (image_path, desc, pub_str, is_verified, missing, size_str, ver, time_str) =
-                inspect_file(&alt, "cmd.exe");
-            items.push(AutorunItem {
-                id: "SafeBoot::AlternateShell".into(),
-                entry_name: alt.clone(),
-                description: desc,
-                publisher: pub_str,
-                is_verified,
-                image_path,
-                raw_command: alt,
-                file_missing: missing,
-                file_size_str: size_str,
-                file_version: ver,
-                timestamp_str: time_str,
-                enabled: true,
-                location_type: EntryLocationType::RegistryHklm,
-                location_path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\AlternateShell".into(),
-                registry_value_name: "AlternateShell".into(),
-            });
-        }
+    if let Ok(k) = hklm.open_subkey_with_flags(r"SYSTEM\CurrentControlSet\Control\SafeBoot", KEY_READ)
+        && let Ok(alt) = k.get_value::<String, _>("AlternateShell")
+    {
+        let (image_path, desc, pub_str, is_verified, missing, size_str, ver, time_str) =
+            inspect_file(&alt, "cmd.exe");
+        items.push(AutorunItem {
+            id: "SafeBoot::AlternateShell".into(),
+            entry_name: alt.clone(),
+            description: desc,
+            publisher: pub_str,
+            is_verified,
+            image_path,
+            raw_command: alt,
+            file_missing: missing,
+            file_size_str: size_str,
+            file_version: ver,
+            timestamp_str: time_str,
+            enabled: true,
+            location_type: EntryLocationType::RegistryHklm,
+            location_path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\AlternateShell".into(),
+            registry_value_name: "AlternateShell".into(),
+        });
     }
     items
 }
@@ -1972,45 +1985,45 @@ fn load_active_setup_items(root: HKEY, subkey_rel: &str, disp_label: &str) -> Ve
     let base_hive = RegKey::predef(root);
     if let Ok(parent_key) = base_hive.open_subkey_with_flags(subkey_rel, KEY_READ) {
         for sub_name in parent_key.enum_keys().flatten() {
-            if let Ok(child) = parent_key.open_subkey_with_flags(&sub_name, KEY_READ) {
-                if let Ok(stub_path) = child.get_value::<String, _>("StubPath") {
-                    if stub_path.trim().is_empty() {
-                        continue;
-                    }
-                    let def_name: String = child.get_value("").unwrap_or_else(|_| {
-                        child.get_value("ComponentID").unwrap_or_else(|_| sub_name.clone())
-                    });
-                    let clean_name = if def_name.trim().is_empty() {
-                        sub_name.clone()
-                    } else {
-                        def_name
-                    };
-
-                    let (image_path, desc, pub_str, is_verified, missing, size_str, ver, time_str) =
-                        inspect_file(&stub_path, &clean_name);
-
-                    items.push(AutorunItem {
-                        id: format!("{disp_label}::{sub_name}"),
-                        entry_name: clean_name,
-                        description: desc,
-                        publisher: pub_str,
-                        is_verified,
-                        image_path,
-                        raw_command: stub_path,
-                        file_missing: missing,
-                        file_size_str: size_str,
-                        file_version: ver,
-                        timestamp_str: time_str,
-                        enabled: true,
-                        location_type: EntryLocationType::RegistryHklm,
-                        location_path: disp_label.to_string(),
-                        registry_value_name: sub_name,
-                    });
+            if let Ok(child) = parent_key.open_subkey_with_flags(&sub_name, KEY_READ)
+                && let Ok(stub_path) = child.get_value::<String, _>("StubPath")
+            {
+                if stub_path.trim().is_empty() {
+                    continue;
                 }
+                let def_name: String = child.get_value("").unwrap_or_else(|_| {
+                    child.get_value("ComponentID").unwrap_or_else(|_| sub_name.clone())
+                });
+                let clean_name = if def_name.trim().is_empty() {
+                    sub_name.clone()
+                } else {
+                    def_name
+                };
+
+                let (image_path, desc, pub_str, is_verified, missing, size_str, ver, time_str) =
+                    inspect_file(&stub_path, &clean_name);
+
+                items.push(AutorunItem {
+                    id: format!("{disp_label}::{sub_name}"),
+                    entry_name: clean_name,
+                    description: desc,
+                    publisher: pub_str,
+                    is_verified,
+                    image_path,
+                    raw_command: stub_path,
+                    file_missing: missing,
+                    file_size_str: size_str,
+                    file_version: ver,
+                    timestamp_str: time_str,
+                    enabled: true,
+                    location_type: EntryLocationType::RegistryHklm,
+                    location_path: disp_label.to_string(),
+                    registry_value_name: sub_name,
+                });
             }
         }
     }
-    items.sort_by(|a, b| a.entry_name.to_lowercase().cmp(&b.entry_name.to_lowercase()));
+    items.sort_by(|a, b| native::cmp_ignore_ascii_case(&a.entry_name, &b.entry_name));
     items
 }
 
@@ -2092,7 +2105,7 @@ fn load_startup_folder_items(folder: &Path) -> Vec<AutorunItem> {
         scan_dir(&dis_dir, false, &mut items);
     }
 
-    items.sort_by(|a, b| a.entry_name.to_lowercase().cmp(&b.entry_name.to_lowercase()));
+    items.sort_by(|a, b| native::cmp_ignore_ascii_case(&a.entry_name, &b.entry_name));
     items
 }
 
@@ -2106,7 +2119,7 @@ fn load_scheduled_tasks() -> Vec<AutorunItem> {
     if root.exists() {
         scan_task_dir_recursive(root, "", &mut items);
     }
-    items.sort_by(|a, b| a.entry_name.to_lowercase().cmp(&b.entry_name.to_lowercase()));
+    items.sort_by(|a, b| native::cmp_ignore_ascii_case(&a.entry_name, &b.entry_name));
     items
 }
 
@@ -2132,15 +2145,19 @@ fn parse_task_xml_file(path: &Path, task_name: &str) -> Option<AutorunItem> {
     let xml_str = if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
         // UTF-16LE with BOM
         let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect();
         String::from_utf16_lossy(&u16s)
     } else if bytes.len() >= 2 && bytes[1] == 0x00 {
         // UTF-16LE without BOM
         let u16s: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect();
         String::from_utf16_lossy(&u16s)
     } else {

@@ -1,62 +1,117 @@
-# TaskMgr Rs — Gerenciador de Tarefas Moderno para Windows em Rust 🦀
+<div align="center">
 
-Um Gerenciador de Tarefas e Monitor de Recursos avançado, leve e de alta performance para Windows 10 e Windows 11, desenvolvido inteiramente em **Rust** com interface moderna Fluent Design.
+# TaskMgr Rs — Modern Windows Task Manager in Rust 🦀
 
-Inspirado no **Windows 11 Task Manager**, **Sysinternals Process Explorer** e **Process Lasso**, combinando velocidade nativa com monitoramento em tempo real e controle total do sistema operacional.
+**English** | **[Português (Brasil)](README.pt-BR.md)**
 
----
+</div>
 
-## ⚡ Principais Funcionalidades
+A fast, lightweight, high-performance Task Manager and Resource Monitor for Windows 10 and Windows 11, built entirely in **Rust** with a modern Fluent Design interface.
 
-- **Gerenciador de Processos Completo:**
-  - Árvore de processos hierárquica e agrupamento por Aplicativos, Segundo Plano e Windows.
-  - Métricas em tempo real de CPU, Memória, Disco, Rede e GPU com micrográficos (sparklines).
-  - Controle de processos: Finalizar, Finalizar árvore, Suspender, Retomar, Reiniciar, Criar MiniDump / Full Dump.
-  - Modo de Eficiência (EcoQoS) com suporte a múltiplos processos.
-  - Exportação de lista de processos para CSV.
-
-- **Otimizações Inspiradas no Process Lasso:**
-  - **ProBalance (Process Balance):** Mitigação dinâmica de processos que consomem CPU excessiva em segundo plano, evitando travamentos do mouse e congelamentos do sistema.
-  - **SmartTrim & Limpeza Rápida de RAM:** Esvaziamento de Working Sets em 1 clique na barra superior e na aba Desempenho para liberação imediata de memória física.
-  - **Prioridade de E/S de Disco e Prioridade de Memória:** Configuração nativa de prioridades de disco (Muito Baixa a Alta) e paginação de memória (1 a 5).
-  - **Afinidade de CPU para P-Cores e E-Cores:** Detecção automática de processadores híbridos (Intel Core 12ª-14ª geração e AMD) com presets rápidos para núcleos de desempenho e eficiência.
-
-- **Monitor de Recursos (ResMon Integrado):**
-  - Abas especializadas de Memória, Disco e Rede com gráficos de osciloscópio e detalhamento de cache/reserva do kernel.
-
-- **Inspeção de DLLs e Handles Abertos (Sysinternals Process Explorer):**
-  - Painel inferior com visualização detalhada de módulos DLL carregados e Handles abertos (arquivos, chaves de registro, eventos, threads).
-  - Propriedades completas com cálculo de hash SHA-256, inspeção de cabeçalhos PE, conexões TCP/IP (IPv4 e IPv6) e strings (ASCII e UTF-16).
-
-- **Scanner VirusTotal Integrado:**
-  - Consulta automática de reputação de executáveis e DLLs na API v3 do VirusTotal via SHA-256, sem envio de arquivos.
-
-- **Inicialização e Logon (Sysinternals Autoruns):**
-  - Gerenciamento de inicialização do Windows, entradas de Logon do registro e Tarefas Agendadas.
-
-- **Compatibilidade com Hardware Antigo (Mesa3D):**
-  - Fallback automático para renderização por software via Mesa3D (`opengl32.dll`, `libgallium_wgl.dll`, `dxil.dll`) em computadores antigos, máquinas virtuais ou sistemas sem drivers gráficos compatíveis com DirectX 12 / OpenGL 3.3.
-
-- **Mini-Monitor Flutuante (Always-on-Top):**
-  - Modo compacto acionado via `Ctrl + M` ou botão na barra superior para acompanhar consumo de recursos durante jogos ou trabalhos pesados.
+Inspired by **Windows 11 Task Manager**, **Sysinternals Process Explorer**, **Sysinternals Autoruns**, and **Process Lasso**, combining native Win32/NT speed with real-time system diagnostics and full control over running processes.
 
 ---
 
-## 🛠️ Tecnologias Utilizadas
+## ⚡ Key Features
 
-- **Linguagem:** Rust (Edição 2024)
-- **Interface Gráfica:** `egui` / `eframe` (Glow OpenGL)
-- **Coleta de Métricas:** `sysinfo`, Win32 API (`windows-rs`), PDH (Performance Data Helper), DXGI
-- **Compilação:** MSVC com CRT estático (`+crt-static`) para portabilidade total sem dependências externas.
+- **Full-Featured Process Manager:**
+  - Hierarchical process tree and grouping by Apps, Background processes, and Windows processes.
+  - Real-time CPU, Memory, Disk, Network, and GPU metrics with quad-strip mesh sparklines (supporting collapsed groups and individual PIDs).
+  - Process actions: End task, End process tree, Suspend, Resume, Restart, Create MiniDump / Full Dump, Empty Working Set.
+  - Efficiency Mode (EcoQoS) with multi-process support.
+  - Sustained high-usage Watchdog alerts and CSV export.
+
+- **Process Lasso-Inspired Optimizations:**
+  - **ProBalance (Process Balance):** Dynamically throttles runaway background CPU consumers to eliminate stutter and keep the desktop responsive.
+  - **SmartTrim & 1-Click RAM Optimizer:** Empties process Working Sets and purges the Standby list from the top bar, Mini-Monitor, or Performance tab.
+  - **Disk I/O Priority & Memory Priority:** Native NT configuration for I/O priority (Very Low to High) and page priority (1 to 5).
+  - **P-Core / E-Core CPU Affinity:** Automatic hybrid CPU topology detection (Intel 12th–14th Gen & AMD hybrid) cached via `OnceLock`, with 1-click presets and persistent per-process rules.
+
+- **Integrated Resource Monitor (ResMon):**
+  - Modularized dedicated tabs (`src/resmon/`) for **Memory**, **Disk**, and **Network** with 60-second oscilloscopes, kernel cache/standby breakdown, loaded Kernel Drivers (Ring 0) viewer, TCP/UDP socket inspector, DNS cache flush, and `hosts` file inspector.
+  - Smart lazy updates: inactive ResMon tabs keep oscilloscopes running with minimal overhead while deferring heavy per-process/socket enumeration until the tab is open.
+
+- **Deep Process & DLL Inspection (Process Explorer Style):**
+  - Lower pane for loaded **Modules (DLLs)** (`Ctrl + D`) and open **Handles** (`Ctrl + H`), plus global **Find Handle / Locked File / DLL** (`Ctrl + F`).
+  - Complete Properties window with real **Authenticode signature verification** (`WinVerifyTrust`), SHA-256 hashing, PE headers & mitigations (DEP/ASLR/CFG), TCP/IPv4/IPv6 endpoints, ASCII/UTF-16 string extraction (Image & Memory), and **real remote PEB environment variable reading** (`NtQueryInformationProcess` + `ReadProcessMemory`).
+
+- **Integrated VirusTotal Scanner:**
+  - Computes executable and DLL SHA-256 hashes locally in the background and checks reputation via VirusTotal API v3 without uploading files.
+
+- **Startup, Logon & Scheduled Tasks (Autoruns Style):**
+  - Manage Windows Startup apps, Registry Logon entries, and Task Scheduler tasks, with `Ctrl + Shift + M` to toggle **"Hide Microsoft"** entries.
+
+- **Internationalization (i18n) & Localization (l10n):**
+  - Supports **English (US)**, **Portuguese (Brazil)**, and **Spanish** with zero heap allocations on static UI lookups.
+  - **Automatic detection based on PC location** (`GetUserGeoID` / `GetGeoInfoW` ISO2 + `GetUserDefaultLocaleName` fallback):
+    - Portuguese-speaking countries → Portuguese (Brazil)
+    - Spanish-speaking countries → Spanish
+    - All other countries → English (US)
+  - Live language switcher in **Settings** (persisted to `%APPDATA%\TaskMgrRs\language.cfg`) with localized number/decimal separators and dates.
+
+- **Legacy Hardware Compatibility (Mesa3D):**
+  - Automatic fallback to Mesa3D software OpenGL rendering (`opengl32.dll`, `libgallium_wgl.dll`, `dxil.dll` in `%LOCALAPPDATA%\taskmgr`) for older GPUs or VMs without OpenGL 3.3 / DirectX 12 support, with thread-safe download guards.
+
+- **Floating Mini-Monitor (Always-on-Top):**
+  - Compact overlay toggled via `Ctrl + M` or the top bar button for live telemetry and 1-click RAM optimization.
 
 ---
 
-## 📥 Instalação e Uso
+## 🛡️ Recent Security, Stability & Performance Improvements
 
-Baixe o executável pré-compilado na aba [Releases](https://github.com/leandrop2103/taskmgr_rs/releases) e execute como Administrador para acesso a todos os privilégios do kernel.
+- Fixed native heap leak in `GetThreadDescription` (missing `LocalFree`) and handle leaks on early error paths in `suspend_process` / `resume_process`.
+- Replaced unsafe `cmd /c start` URL launches with native `ShellExecuteW` and percent-encoded queries to prevent shell metacharacter injection.
+- Fixed unreachable context-menu delete actions in Autoruns / Scheduled Tasks and corrected `KEY_READ` / `KEY_WRITE` bitmask decoding in `decode_granted_access`.
+- Added HTTP 2xx status validation (`HttpQueryInfoW`) in WinInet downloads/updater and moved `crash.log` to `%LOCALAPPDATA%\taskmgr\crash.log`.
+- Replaced `egui::Shape::convex_polygon` with quad-strip `egui::Mesh` in sparklines and oscilloscopes, eliminated `O(N log N)` allocations in table sorting, and deferred PID tooltips to hover-only evaluation.
+- Added automated unit test suite (22 tests) and GitHub Actions CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) enforcing zero Clippy warnings (`-D warnings`).
 
 ---
 
-## 📄 Licença
+## ⌨️ Main Keyboard Shortcuts
 
-Distribuído sob a licença MIT. Consulte o arquivo [LICENSE](LICENSE) para obter mais informações.
+| Shortcut | Action |
+| :--- | :--- |
+| `Ctrl + 1..9` / `Ctrl + 0` | Switch between tabs / Settings |
+| `Ctrl + M` | Toggle floating Mini-Monitor |
+| `Ctrl + Shift + M` | Toggle *Hide Microsoft* in Logon / Scheduled Tasks |
+| `Ctrl + D` / `Ctrl + H` | Toggle lower Modules (DLL) / Open Handles pane |
+| `Ctrl + F` | Find Handle, Locked File, or DLL |
+| `Ctrl + N` | Run new task |
+| `Ctrl + L` | Toggle Overall vs Logical Processors graph (Performance) |
+| `F5` / `F1` | Refresh all data / Show all shortcuts |
+
+---
+
+## 🛠️ Tech Stack & Building
+
+- **Language:** Rust (Edition 2024)
+- **GUI:** `egui` / `eframe` (Glow OpenGL)
+- **System & Win32 APIs:** `sysinfo`, `windows-rs`, `winreg`, PDH, WinInet, WinTrust, IP Helper
+- **Static CRT:** MSVC `+crt-static` for standalone portability
+
+### Build & Run Tests
+
+```powershell
+# Compile release binary
+cargo build --release
+
+# Run Clippy (zero warnings)
+cargo clippy --all-targets --all-features -- -D warnings
+
+# Run unit tests (RunAsInvoker avoids UAC error 740 in non-elevated terminals)
+$env:__COMPAT_LAYER = 'RunAsInvoker'
+cargo test
+```
+
+---
+
+## 📥 Installation
+
+Download the precompiled binary from [Releases](https://github.com/leandrop2103/taskmgr_rs/releases) and run it as Administrator for full kernel inspection privileges.
+
+---
+
+## 📄 License
+
+Distributed under the MIT License. See [LICENSE](LICENSE) for details.

@@ -110,10 +110,10 @@ impl Gpu {
                     if !val.is_finite() {
                         continue;
                     }
-                    if let Some(rest) = name.strip_prefix("pid_") {
-                        if let Some(pid) = rest.split('_').next().and_then(|s| s.parse::<u32>().ok()) {
-                            *per_pid.entry(pid).or_default() += val;
-                        }
+                    if let Some(rest) = name.strip_prefix("pid_")
+                        && let Some(pid) = rest.split('_').next().and_then(|s| s.parse::<u32>().ok())
+                    {
+                        *per_pid.entry(pid).or_default() += val;
                     }
                     if let Some(t) = name.rsplit("engtype_").next() {
                         *per_type.entry(t.to_string()).or_default() += val;
@@ -131,48 +131,48 @@ impl Gpu {
             }
 
             // 2. GPU Adapter Dedicated Memory Usage
-            if self.has_ded_mem {
-                if let Some(items) = read_counter_array(self.ded_mem_counter) {
-                    let max_ded = items
-                        .into_iter()
-                        .map(|(_, v)| v.max(0.0) as u64)
-                        .max()
-                        .unwrap_or(0);
-                    if max_ded > 0 {
-                        self.dedicated_used_bytes = max_ded;
-                    }
+            if self.has_ded_mem
+                && let Some(items) = read_counter_array(self.ded_mem_counter)
+            {
+                let max_ded = items
+                    .into_iter()
+                    .map(|(_, v)| v.max(0.0) as u64)
+                    .max()
+                    .unwrap_or(0);
+                if max_ded > 0 {
+                    self.dedicated_used_bytes = max_ded;
                 }
             }
 
             // 3. GPU Adapter Shared Memory Usage
-            if self.has_shared_mem {
-                if let Some(items) = read_counter_array(self.shared_mem_counter) {
-                    let max_sh = items
-                        .into_iter()
-                        .map(|(_, v)| v.max(0.0) as u64)
-                        .max()
-                        .unwrap_or(0);
-                    self.shared_used_bytes = max_sh;
-                }
+            if self.has_shared_mem
+                && let Some(items) = read_counter_array(self.shared_mem_counter)
+            {
+                let max_sh = items
+                    .into_iter()
+                    .map(|(_, v)| v.max(0.0) as u64)
+                    .max()
+                    .unwrap_or(0);
+                self.shared_used_bytes = max_sh;
             }
 
             // 4. Per-Process GPU Local Memory Usage
-            if self.has_proc_mem {
-                if let Some(items) = read_counter_array(self.proc_mem_counter) {
-                    let mut per_pid_mem: HashMap<u32, u64> = HashMap::new();
-                    for (name, v) in items {
-                        let bytes = v.max(0.0) as u64;
-                        if bytes == 0 {
-                            continue;
-                        }
-                        if let Some(rest) = name.strip_prefix("pid_") {
-                            if let Some(pid) = rest.split('_').next().and_then(|s| s.parse::<u32>().ok()) {
-                                *per_pid_mem.entry(pid).or_default() += bytes;
-                            }
-                        }
+            if self.has_proc_mem
+                && let Some(items) = read_counter_array(self.proc_mem_counter)
+            {
+                let mut per_pid_mem: HashMap<u32, u64> = HashMap::new();
+                for (name, v) in items {
+                    let bytes = v.max(0.0) as u64;
+                    if bytes == 0 {
+                        continue;
                     }
-                    self.per_pid_mem = per_pid_mem;
+                    if let Some(rest) = name.strip_prefix("pid_")
+                        && let Some(pid) = rest.split('_').next().and_then(|s| s.parse::<u32>().ok())
+                    {
+                        *per_pid_mem.entry(pid).or_default() += bytes;
+                    }
                 }
+                self.per_pid_mem = per_pid_mem;
             }
         }
     }
@@ -240,8 +240,9 @@ fn query_gpu_info() -> (String, String, String, u64, String, String) {
         if !sub.chars().all(|c| c.is_ascii_digit()) {
             continue;
         }
-        if let Ok(s) = k.open_subkey(&sub) {
-            if let Ok(desc) = s.get_value::<String, _>("DriverDesc") {
+        if let Ok(s) = k.open_subkey(&sub)
+            && let Ok(desc) = s.get_value::<String, _>("DriverDesc")
+        {
                 if desc.contains("Basic") || desc.contains("Remote") || desc.contains("Indirect") {
                     continue;
                 }
@@ -289,7 +290,6 @@ fn query_gpu_info() -> (String, String, String, u64, String, String) {
                 if best.as_ref().map(|b| mem > b.3).unwrap_or(true) {
                     best = Some(candidate);
                 }
-            }
         }
     }
     best.unwrap_or_else(|| {

@@ -1,5 +1,5 @@
 //! Automatic GitHub release updater using native Win32 WinInet APIs.
-//! Checks `https://api.github.com/repos/lpl2103/taskmgr_rs/releases/latest` in a background thread,
+//! Checks `https://api.github.com/repos/leandrop2103/taskmgr_rs/releases/latest` (with fallback) in a background thread,
 //! downloads the compiled `taskmgr_rs.exe` asset when a newer version is available, swaps the binary,
 //! and allows immediate restart.
 
@@ -198,12 +198,12 @@ fn extract_release_info(json: &str) -> Option<(String, String)> {
     let mut search_slice = json;
     while let Some(pos) = search_slice.find("\"browser_download_url\"") {
         let sub = &search_slice[pos..];
-        if let Some(url) = extract_json_string(sub, "browser_download_url") {
-            if url.ends_with(".exe") || dl_url.is_empty() {
-                dl_url = url.to_string();
-                if url.ends_with(".exe") {
-                    break;
-                }
+        if let Some(url) = extract_json_string(sub, "browser_download_url")
+            && (url.ends_with(".exe") || dl_url.is_empty())
+        {
+            dl_url = url.to_string();
+            if url.ends_with(".exe") {
+                break;
             }
         }
         search_slice = &sub[22..];
@@ -269,7 +269,24 @@ pub fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
         );
         if h_url.is_null() {
             let _ = InternetCloseHandle(h_inet);
-            return Err("Não foi possível conectar ao GitHub.".to_string());
+            return Err("Não foi possível conectar ao servidor.".to_string());
+        }
+
+        let mut status_code: u32 = 0;
+        let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
+        if HttpQueryInfoW(
+            h_url,
+            HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER,
+            Some(&mut status_code as *mut u32 as *mut std::ffi::c_void),
+            &mut status_len,
+            None,
+        )
+        .is_ok()
+            && !(200..300).contains(&status_code)
+        {
+            let _ = InternetCloseHandle(h_url);
+            let _ = InternetCloseHandle(h_inet);
+            return Err(format!("Servidor retornou erro HTTP {status_code}."));
         }
 
         let mut out = Vec::new();
@@ -296,5 +313,38 @@ pub fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
         let _ = InternetCloseHandle(h_url);
         let _ = InternetCloseHandle(h_inet);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_version() {
+        assert_eq!(parse_version("v1.2.3"), (1, 2, 3));
+        assert_eq!(parse_version("V10.0.15"), (10, 0, 15));
+        assert_eq!(parse_version("1.1.13"), (1, 1, 13));
+        assert_eq!(parse_version("invalid"), (0, 0, 0));
+        assert!(parse_version("v1.1.14") > parse_version("1.1.13"));
+    }
+
+    #[test]
+    fn test_extract_release_info() {
+        let json = r#"{
+            "tag_name": "v1.2.0",
+            "assets": [
+                {"browser_download_url": "https://example.com/checksums.txt"},
+                {"browser_download_url": "https://example.com/taskmgr_rs.exe"}
+            ]
+        }"#;
+        let (tag, url) = extract_release_info(json).expect("release info");
+        assert_eq!(tag, "v1.2.0");
+        assert_eq!(url, "https://example.com/taskmgr_rs.exe");
+    }
+
+    #[test]
+    fn test_extract_release_info_missing_tag() {
+        assert!(extract_release_info(r#"{"message": "Not Found"}"#).is_none());
     }
 }

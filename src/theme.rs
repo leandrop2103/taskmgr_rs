@@ -1,4 +1,4 @@
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Sense, Stroke};
 
 pub const TITLE_BG: Color32 = Color32::from_rgb(0x1f, 0x1f, 0x1f);
 pub const CONTENT_BG: Color32 = Color32::from_rgb(0x19, 0x19, 0x19);
@@ -128,6 +128,8 @@ pub fn fluent_button_ex(
     enabled: bool,
     kind: BtnKind,
 ) -> egui::Response {
+    let label = crate::i18n::t_dyn(label);
+    let label = label.as_ref();
     let font_label = FontId::proportional(12.5);
     let font_icon = FontId::proportional(13.5);
 
@@ -277,7 +279,6 @@ pub fn fluent_button_ex(
         );
     }
 
-    let _ = Rect::NOTHING;
     resp
 }
 

@@ -11,8 +11,8 @@
 //! - Strings (Printable ASCII & UTF-16 strings extracted from executable image with filter)
 
 use crate::gpu::Gpu;
-use crate::native;
-use crate::theme::{self, BtnKind};
+use crate::native::{self, fmt_thousands};
+use crate::theme;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke};
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -166,10 +166,11 @@ impl ProcPropsWindow {
                 .map(|c| c.to_string_lossy().to_string())
                 .unwrap_or_default();
         }
-        if current_dir.is_empty() && !path.is_empty() {
-            if let Some(parent) = std::path::Path::new(&path).parent() {
-                current_dir = format!("{}\\", parent.display());
-            }
+        if current_dir.is_empty()
+            && !path.is_empty()
+            && let Some(parent) = std::path::Path::new(&path).parent()
+        {
+            current_dir = format!("{}\\", parent.display());
         }
         if cmdline.is_empty() && !path.is_empty() {
             cmdline = format!("\"{}\"", path);
@@ -192,16 +193,18 @@ impl ProcPropsWindow {
         let started_text = query_process_start_time(pid);
         let (dep_status, aslr_status, cfg_status, stack_prot) = query_process_mitigations(pid);
 
-        let env_vars: Vec<(String, String)> = {
-            let mut v: Vec<(String, String)> = std::env::vars().collect();
-            v.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
-            v
-        };
+        let env_vars = query_process_environment(pid);
 
-        let verified_label = if company_name.is_empty() {
+        let verified_label = if !path.is_empty() && native::verify_file_signature(&path) {
+            if company_name.is_empty() {
+                "(Verificado) Assinatura digital válida".to_string()
+            } else {
+                format!("(Verificado) {}", company_name)
+            }
+        } else if company_name.is_empty() {
             "Não verificado".to_string()
         } else {
-            format!("(Verificado) {}", company_name)
+            format!("(Não verificado) {}", company_name)
         };
 
         let mut win = Self {
@@ -676,13 +679,24 @@ impl ProcPropsWindow {
 
             ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
                 if procexp_action_btn(ui, "Verificar", 112.0).clicked() {
-                    self.verified_label = if !self.company_name.is_empty() {
-                        format!("(Verificado) {}", self.company_name)
-                    } else if std::path::Path::new(&self.path).exists() {
-                        "(Verificado) Microsoft Windows / Binário Assinado".to_string()
+                    if self.path.is_empty() || !std::path::Path::new(&self.path).exists() {
+                        self.verified_label = "Não foi possível localizar o executável".to_string();
+                        *toast = Some("Arquivo executável não encontrado no disco.".to_string());
+                    } else if native::verify_file_signature(&self.path) {
+                        self.verified_label = if !self.company_name.is_empty() {
+                            format!("(Verificado) {}", self.company_name)
+                        } else {
+                            "(Verificado) Assinatura digital válida".to_string()
+                        };
+                        *toast = Some("Assinatura digital Authenticode válida!".to_string());
                     } else {
-                        "Não foi possível verificar assinatura".to_string()
-                    };
+                        self.verified_label = if !self.company_name.is_empty() {
+                            format!("(Não verificado) {}", self.company_name)
+                        } else {
+                            "Não verificado (sem assinatura válida)".to_string()
+                        };
+                        *toast = Some("Arquivo não possui assinatura digital válida.".to_string());
+                    }
                 }
                 ui.add_space(6.0);
                 if procexp_action_btn(ui, "Trazer p/ Frente", 112.0).clicked() {
@@ -963,14 +977,27 @@ impl ProcPropsWindow {
 
     fn ui_env_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label("Filtro:");
+            ui.label(crate::i18n::t("Filtro:"));
             ui.add(
                 egui::TextEdit::singleline(&mut self.env_filter)
-                    .hint_text("Pesquisar variável ou valor...")
+                    .hint_text(crate::i18n::t("Pesquisar variável ou valor..."))
                     .desired_width(280.0),
             );
         });
         ui.separator();
+        if self.env_vars.is_empty() {
+            ui.add_space(30.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    egui::RichText::new(crate::i18n::t(
+                        "Nenhuma variável de ambiente disponível (processo protegido ou acesso negado).",
+                    ))
+                    .size(12.5)
+                    .color(theme::TEXT_DIM),
+                );
+            });
+            return;
+        }
         let q = self.env_filter.to_lowercase();
         let font = FontId::proportional(12.0);
         egui::ScrollArea::vertical()
@@ -982,8 +1009,8 @@ impl ProcPropsWindow {
                     .min_col_width(140.0)
                     .max_col_width(360.0)
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new("Variável").strong());
-                        ui.label(egui::RichText::new("Valor").strong());
+                        ui.label(egui::RichText::new(crate::i18n::t("Variável")).strong());
+                        ui.label(egui::RichText::new(crate::i18n::t("Valor")).strong());
                         ui.end_row();
 
                         for (k, v) in &self.env_vars {
@@ -1101,7 +1128,7 @@ fn procexp_tab_btn(ui: &mut egui::Ui, label: &str, selected: bool, width: f32) -
     p.text(
         rect.center(),
         Align2::CENTER_CENTER,
-        label,
+        crate::i18n::t_dyn(label).as_ref(),
         FontId::proportional(12.0),
         if selected { theme::TEXT } else { theme::TEXT_DIM },
     );
@@ -1131,11 +1158,10 @@ fn procexp_action_btn(ui: &mut egui::Ui, label: &str, width: f32) -> egui::Respo
     p.text(
         rect.center(),
         Align2::CENTER_CENTER,
-        label,
+        crate::i18n::t_dyn(label).as_ref(),
         FontId::proportional(12.0),
         theme::TEXT,
     );
-    let _ = BtnKind::Normal;
     resp
 }
 
@@ -1223,23 +1249,6 @@ fn draw_mini_series(ui: &mut egui::Ui, data: &VecDeque<f32>, scale: f32, height:
         Stroke::new(1.0, Color32::from_rgb(0x3a, 0x3a, 0x3a)),
         egui::StrokeKind::Inside,
     );
-}
-
-fn fmt_thousands(mut n: u64) -> String {
-    if n == 0 {
-        return "0".to_string();
-    }
-    let mut parts = Vec::new();
-    while n > 0 {
-        if n >= 1000 {
-            parts.push(format!("{:03}", n % 1000));
-        } else {
-            parts.push(n.to_string());
-        }
-        n /= 1000;
-    }
-    parts.reverse();
-    parts.join(".")
 }
 
 fn filetime_to_u64(ft: FILETIME) -> u64 {
@@ -1408,7 +1417,7 @@ fn query_pe_header_info(path: &str) -> (String, bool) {
     ]);
 
     // Check if PE timestamp is within a reasonable epoch (between 1990 and 2045)
-    let ts_str = if ts >= 631_152_000 && ts <= 2_366_841_600 {
+    let ts_str = if (631_152_000..=2_366_841_600).contains(&ts) {
         format_unix_timestamp(ts as u64)
     } else {
         // Fall back to file modification time if PE TimeDateStamp is zeroed or synthetic
@@ -1439,9 +1448,13 @@ fn format_unix_timestamp(secs: u64) -> String {
         dwHighDateTime: (ft_val >> 32) as u32,
     };
     if let Some(st) = filetime_to_local_systemtime(&ft) {
-        return format!(
-            "{:02}/{:02}/{:04} {:02}:{:02}:{:02}",
-            st.wDay, st.wMonth, st.wYear, st.wHour, st.wMinute, st.wSecond
+        return crate::i18n::fmt_date_time(
+            st.wDay,
+            st.wMonth,
+            st.wYear,
+            st.wHour,
+            st.wMinute,
+            st.wSecond,
         );
     }
     "n/a".to_string()
@@ -1753,10 +1766,13 @@ fn query_process_threads(target_pid: u32) -> Vec<ThreadEntry> {
                             k_ms = filetime_to_u64(kt) / 10_000;
                             u_ms = filetime_to_u64(ut) / 10_000;
                         }
-                        if let Ok(pwstr) = GetThreadDescription(ht) {
-                            if !pwstr.is_null() {
-                                desc = pwstr.to_string().unwrap_or_default();
-                            }
+                        if let Ok(pwstr) = GetThreadDescription(ht)
+                            && !pwstr.is_null()
+                        {
+                            desc = pwstr.to_string().unwrap_or_default();
+                            let _ = windows::Win32::Foundation::LocalFree(Some(
+                                windows::Win32::Foundation::HLOCAL(pwstr.0 as *mut c_void),
+                            ));
                         }
                         let _ = CloseHandle(ht);
                     }
@@ -2082,6 +2098,185 @@ fn extract_image_strings(path: &str) -> Vec<String> {
         extract_strings_from_bytes(&buf, &mut out, 25_000, 4);
     }
     out
+}
+
+/// Parses a Windows UTF-16LE double-NUL-terminated environment block (`KEY=VALUE\0...\0\0`).
+fn parse_utf16_env_block(u16s: &[u16]) -> Vec<(String, String)> {
+    let mut vars = Vec::new();
+    let mut start = 0usize;
+    while start < u16s.len() {
+        let end = u16s[start..]
+            .iter()
+            .position(|&c| c == 0)
+            .map(|rel| start + rel)
+            .unwrap_or(u16s.len());
+        if end == start {
+            break; // Double-NUL terminator reached
+        }
+        let entry = String::from_utf16_lossy(&u16s[start..end]);
+        // Skip hidden per-drive Windows entries like "=C:=C:\..." by searching for '=' after index 0
+        if let Some(eq_rel) = entry.get(1..).and_then(|s| s.find('=')) {
+            let eq = eq_rel + 1;
+            let k = &entry[..eq];
+            let v = &entry[eq + 1..];
+            if !k.is_empty() {
+                vars.push((k.to_string(), v.to_string()));
+            }
+        }
+        start = end + 1;
+    }
+    vars.sort_by(|a, b| native::cmp_ignore_ascii_case(&a.0, &b.0));
+    vars
+}
+
+/// Reads the real remote process environment variables from `PEB -> ProcessParameters -> Environment`.
+/// Returns an empty list if the process is protected or memory access is denied.
+fn query_process_environment(pid: u32) -> Vec<(String, String)> {
+    if pid == std::process::id() {
+        let mut v: Vec<(String, String)> = std::env::vars().collect();
+        v.sort_by(|a, b| native::cmp_ignore_ascii_case(&a.0, &b.0));
+        return v;
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessBasicInformation {
+        reserved1: *mut c_void,
+        peb_base_address: *mut c_void,
+        reserved2: [*mut c_void; 2],
+        unique_process_id: usize,
+        reserved3: *mut c_void,
+    }
+
+    type NtQueryInformationProcessFn =
+        unsafe extern "system" fn(HANDLE, u32, *mut c_void, u32, *mut u32) -> i32;
+
+    unsafe {
+        let Ok(ntdll) = windows::Win32::System::LibraryLoader::GetModuleHandleA(windows::core::s!("ntdll.dll")) else {
+            return Vec::new();
+        };
+        let Some(proc_addr) = windows::Win32::System::LibraryLoader::GetProcAddress(
+            ntdll,
+            windows::core::s!("NtQueryInformationProcess"),
+        ) else {
+            return Vec::new();
+        };
+        let nt_query: NtQueryInformationProcessFn = std::mem::transmute(proc_addr);
+
+        let Ok(h) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) else {
+            return Vec::new();
+        };
+
+        let mut pbi = ProcessBasicInformation::default();
+        let mut ret_len = 0u32;
+        let status = nt_query(
+            h,
+            0, // ProcessBasicInformation
+            &mut pbi as *mut _ as *mut c_void,
+            std::mem::size_of::<ProcessBasicInformation>() as u32,
+            &mut ret_len,
+        );
+        if status < 0 || pbi.peb_base_address.is_null() {
+            let _ = CloseHandle(h);
+            return Vec::new();
+        }
+
+        // On 64-bit Windows, PEB.ProcessParameters is at offset 0x20
+        let peb_addr = pbi.peb_base_address as usize;
+        let mut params_ptr: usize = 0;
+        let mut bytes_read = 0usize;
+        if ReadProcessMemory(
+            h,
+            (peb_addr + 0x20) as *const c_void,
+            &mut params_ptr as *mut usize as *mut c_void,
+            std::mem::size_of::<usize>(),
+            &mut bytes_read,
+        ) == 0
+            || params_ptr == 0
+        {
+            let _ = CloseHandle(h);
+            return Vec::new();
+        }
+
+        // In 64-bit RTL_USER_PROCESS_PARAMETERS:
+        // - Environment pointer is at offset 0x80
+        // - EnvironmentSize (Windows 7+) is at offset 0x3F0
+        let mut env_ptr: usize = 0;
+        if ReadProcessMemory(
+            h,
+            (params_ptr + 0x80) as *const c_void,
+            &mut env_ptr as *mut usize as *mut c_void,
+            std::mem::size_of::<usize>(),
+            &mut bytes_read,
+        ) == 0
+            || env_ptr == 0
+        {
+            let _ = CloseHandle(h);
+            return Vec::new();
+        }
+
+        let mut env_size: usize = 0;
+        let _ = ReadProcessMemory(
+            h,
+            (params_ptr + 0x3F0) as *const c_void,
+            &mut env_size as *mut usize as *mut c_void,
+            std::mem::size_of::<usize>(),
+            &mut bytes_read,
+        );
+
+        let max_bytes = 512 * 1024usize;
+        let mut raw_u16: Vec<u16> = Vec::new();
+
+        if env_size >= 4 && env_size <= max_bytes {
+            let mut buf = vec![0u8; env_size];
+            if ReadProcessMemory(
+                h,
+                env_ptr as *const c_void,
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len(),
+                &mut bytes_read,
+            ) != 0
+                && bytes_read >= 2
+            {
+                raw_u16 = buf[..bytes_read]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| u16::from_le_bytes(c))
+                    .collect();
+            }
+        } else {
+            // Fallback: read in 4 KB pages until double-NUL terminator or 256 KB cap
+            let mut offset = 0usize;
+            let mut page = [0u8; 4096];
+            while offset < 256 * 1024 {
+                let mut got = 0usize;
+                if ReadProcessMemory(
+                    h,
+                    (env_ptr + offset) as *const c_void,
+                    page.as_mut_ptr() as *mut c_void,
+                    page.len(),
+                    &mut got,
+                ) == 0
+                    || got < 2
+                {
+                    break;
+                }
+                let prev_len = raw_u16.len();
+                for &c in page[..got].as_chunks::<2>().0 {
+                    raw_u16.push(u16::from_le_bytes(c));
+                }
+                let check_from = prev_len.saturating_sub(1);
+                if raw_u16[check_from..].windows(2).any(|w| w[0] == 0 && w[1] == 0) {
+                    break;
+                }
+                offset += got;
+            }
+        }
+
+        let _ = CloseHandle(h);
+        parse_utf16_env_block(&raw_u16)
+    }
 }
 
 fn extract_memory_strings(pid: u32) -> Vec<String> {
@@ -2500,10 +2695,7 @@ impl DllPropsWindow {
                 );
             }
             if procexp_action_btn(ui, "Pesquisar Online", 130.0).clicked() {
-                let url = format!("https://www.google.com/search?q={}", self.name);
-                let _ = std::process::Command::new("cmd")
-                    .args(["/c", "start", "", &url])
-                    .spawn();
+                native::search_online(&self.name);
             }
         });
     }
@@ -2514,9 +2706,10 @@ impl DllPropsWindow {
             kv_row(ui, "Hash SHA-256:", &self.sha256_hash, 120.0);
             ui.add_space(6.0);
 
-            let (vt_color, vt_icon) = if self.vt_status.starts_with("0/") || self.vt_status.contains("limpo") {
+            let vt_low = self.vt_status.to_lowercase();
+            let (vt_color, vt_icon) = if self.vt_status.starts_with("0/") || vt_low.contains("limpo") {
                 (Color32::from_rgb(0x58, 0xd6, 0x8d), "🛡")
-            } else if self.vt_status.contains("detectado") || self.vt_status.contains("malicioso") {
+            } else if vt_low.contains("ameaça") || vt_low.contains("detectado") || vt_low.contains("malicioso") {
                 (Color32::from_rgb(0xff, 0x6b, 0x6b), "⚠")
             } else {
                 (theme::TEXT_DIM, "🔍")
@@ -2536,9 +2729,7 @@ impl DllPropsWindow {
                 ui.add_space(8.0);
                 if procexp_action_btn(ui, "Ver Análise Completa no VirusTotal", 240.0).clicked() {
                     let url = format!("https://www.virustotal.com/gui/file/{}", self.sha256_hash);
-                    let _ = std::process::Command::new("cmd")
-                        .args(["/c", "start", "", &url])
-                        .spawn();
+                    let _ = native::run_command(&url);
                 }
             }
         });
@@ -2817,5 +3008,48 @@ fn parse_pe_dll_mitigations(path: &str) -> (String, String, String) {
         (aslr, dep, cfg)
     } else {
         ("Habilitado".into(), "Habilitado".into(), "Desabilitado".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fmt_duration_100ns() {
+        assert_eq!(fmt_duration_100ns(0), "0:00:00.000");
+        // 1 hour, 2 minutes, 3 seconds, 456 ms = 3723.456s
+        let ticks = (3723 * 1000 + 456) * 10_000;
+        assert_eq!(fmt_duration_100ns(ticks), "1:02:03.456");
+    }
+
+    #[test]
+    fn test_extract_strings_from_bytes_ascii_and_utf16() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"\x00\x01HelloWorld123\x00\x02ab\x00\x00");
+        for ch in "WideTest".encode_utf16() {
+            data.extend_from_slice(&ch.to_le_bytes());
+        }
+        data.extend_from_slice(&[0, 0]);
+        let mut out = Vec::new();
+        extract_strings_from_bytes(&data, &mut out, 100, 4);
+        assert!(out.iter().any(|s| s == "HelloWorld123"));
+        assert!(out.iter().any(|s| s == "WideTest"));
+        assert!(!out.iter().any(|s| s == "ab"));
+    }
+
+    #[test]
+    fn test_parse_utf16_env_block() {
+        let mut block: Vec<u16> = Vec::new();
+        for entry in ["=C:=C:\\Windows", "PATH=C:\\Windows;C:\\Tools", "ALPHA=1=2"] {
+            block.extend(entry.encode_utf16());
+            block.push(0);
+        }
+        block.push(0);
+        let parsed = parse_utf16_env_block(&block);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0], ("=C:".to_string(), "C:\\Windows".to_string()));
+        assert_eq!(parsed[1], ("ALPHA".to_string(), "1=2".to_string()));
+        assert_eq!(parsed[2], ("PATH".to_string(), "C:\\Windows;C:\\Tools".to_string()));
     }
 }

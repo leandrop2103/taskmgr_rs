@@ -47,13 +47,19 @@ pub enum VtScanResult {
 impl VtScanResult {
     pub fn display_text(&self) -> String {
         match self {
-            VtScanResult::Queued => "Na fila...".to_string(),
-            VtScanResult::Scanning => "Analisando...".to_string(),
-            VtScanResult::Clean { positives, total, .. } => format!("{positives}/{total} Limpo"),
-            VtScanResult::Detected { positives, total, .. } => format!("{positives}/{total} Ameaça"),
-            VtScanResult::NotFound { .. } => "Não listado".to_string(),
-            VtScanResult::RateLimited => "Aguardando cota...".to_string(),
-            VtScanResult::Error(_) => " Sem acesso".to_string(),
+            VtScanResult::Queued => crate::i18n::t("Aguardando...").to_string(),
+            VtScanResult::Scanning => crate::i18n::t("Analisando...").to_string(),
+            VtScanResult::Clean { positives, total, .. } => {
+                let lbl = crate::i18n::tr3("Limpo", "Clean", "Limpio");
+                format!("{positives}/{total} {lbl}")
+            }
+            VtScanResult::Detected { positives, total, .. } => {
+                let lbl = crate::i18n::tr3("Ameaça", "Threat", "Amenaza");
+                format!("{positives}/{total} {lbl}")
+            }
+            VtScanResult::NotFound { .. } => crate::i18n::t("Não listado").to_string(),
+            VtScanResult::RateLimited => crate::i18n::t("Aguardando cota...").to_string(),
+            VtScanResult::Error(_) => crate::i18n::tr3("Sem acesso", "No access", "Sin acceso").to_string(),
         }
     }
 
@@ -81,8 +87,6 @@ impl VtScanResult {
 pub struct VtScanner {
     pub enabled: bool,
     pub api_key: String,
-    #[allow(dead_code)]
-    pub show_key: bool,
     pub key_status: Arc<Mutex<VtKeyStatus>>,
     pub results: Arc<Mutex<HashMap<String, VtScanResult>>>,
     submitted: HashSet<String>,
@@ -172,7 +176,6 @@ impl Default for VtScanner {
         Self {
             enabled: is_enabled,
             api_key: cfg.api_key,
-            show_key: false,
             key_status,
             results,
             submitted: HashSet::new(),
@@ -658,14 +661,62 @@ pub fn sha256_file(path: &str) -> Option<String> {
     let bit_len = total_len.wrapping_mul(8);
     rem.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in rem.chunks_exact(64) {
-        let mut block = [0u8; 64];
-        block.copy_from_slice(chunk);
-        sha256_compress(&mut state, &block);
+    for block in rem.as_chunks::<64>().0 {
+        sha256_compress(&mut state, block);
     }
 
     Some(format!(
         "{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
         state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7]
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sha256_bytes(data: &[u8]) -> String {
+        let mut state: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        ];
+        let mut rem = data.to_vec();
+        rem.push(0x80);
+        while (rem.len() % 64) != 56 {
+            rem.push(0x00);
+        }
+        rem.extend_from_slice(&((data.len() as u64).wrapping_mul(8)).to_be_bytes());
+        for block in rem.as_chunks::<64>().0 {
+            sha256_compress(&mut state, block);
+        }
+        format!(
+            "{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+            state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7]
+        )
+    }
+
+    #[test]
+    fn test_sha256_nist_vectors() {
+        assert_eq!(
+            sha256_bytes(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_bytes(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn test_normalize_vt_path() {
+        assert_eq!(
+            normalize_vt_path("  \"C:/Windows/System32/CMD.EXE\"  "),
+            r"c:\windows\system32\cmd.exe"
+        );
+    }
+
+    #[test]
+    fn test_parse_vt_stats() {
+        let sample = r#"{"data":{"attributes":{"last_analysis_stats":{"malicious":2,"suspicious":1,"undetected":60,"harmless":5}}}}"#;
+        assert_eq!(parse_vt_stats(sample), Some((3, 68)));
+    }
 }

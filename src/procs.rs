@@ -41,14 +41,19 @@ pub fn draw_mini_sparkline(
     }
 
     if points.len() >= 2 {
-        let mut poly = points.clone();
-        poly.push(Pos2::new(rect.right(), rect.bottom()));
-        poly.push(Pos2::new(rect.left(), rect.bottom()));
-        painter.add(egui::Shape::convex_polygon(
-            poly,
-            color.linear_multiply(0.20),
-            Stroke::NONE,
-        ));
+        let fill = color.linear_multiply(0.20);
+        let mut mesh = egui::Mesh::default();
+        for pair in points.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let idx = mesh.vertices.len() as u32;
+            mesh.colored_vertex(a, fill);
+            mesh.colored_vertex(b, fill);
+            mesh.colored_vertex(Pos2::new(b.x, rect.bottom()), fill);
+            mesh.colored_vertex(Pos2::new(a.x, rect.bottom()), fill);
+            mesh.add_triangle(idx, idx + 1, idx + 2);
+            mesh.add_triangle(idx, idx + 2, idx + 3);
+        }
+        painter.add(egui::Shape::mesh(mesh));
     }
 
     for pair in points.windows(2) {
@@ -467,9 +472,7 @@ impl Default for ProcState {
 impl ProcState {
     pub fn update(&mut self, sys: &sysinfo::System, dt: f32, gpu: &Gpu, disk_active_pct: f32, net_mbps: f32) {
         let now = std::time::Instant::now();
-        if self.service_pids.is_empty()
-            || self.last_svc_refresh.map(|t| t.elapsed().as_secs() >= 5).unwrap_or(true)
-        {
+        if self.last_svc_refresh.map(|t| t.elapsed().as_secs() >= 5).unwrap_or(true) {
             self.service_pids = native::list_services()
                 .into_iter()
                 .filter(|s| s.pid > 0)
@@ -478,9 +481,7 @@ impl ProcState {
             self.last_svc_refresh = Some(now);
         }
 
-        if self.visible_pids.is_empty()
-            || self.last_visible_refresh.map(|t| t.elapsed().as_secs() >= 3).unwrap_or(true)
-        {
+        if self.last_visible_refresh.map(|t| t.elapsed().as_secs() >= 3).unwrap_or(true) {
             self.visible_pids = native::get_visible_window_pids();
             self.last_visible_refresh = Some(now);
         }
@@ -497,15 +498,15 @@ impl ProcState {
                 }
             }
             for &old_pid in &self.known_pids {
-                if !current_pids.contains(&old_pid) {
-                    if let Some(old_p) = self.all_raw_procs.iter().find(|p| p.pid == old_pid).cloned() {
-                        let mut dead_p = old_p;
-                        dead_p.cpu = 0.0;
-                        dead_p.disk = 0.0;
-                        dead_p.net = 0.0;
-                        dead_p.gpu = 0.0;
-                        self.dead_procs.insert(old_pid, (dead_p, now));
-                    }
+                if !current_pids.contains(&old_pid)
+                    && let Some(old_p) = self.all_raw_procs.iter().find(|p| p.pid == old_pid).cloned()
+                {
+                    let mut dead_p = old_p;
+                    dead_p.cpu = 0.0;
+                    dead_p.disk = 0.0;
+                    dead_p.net = 0.0;
+                    dead_p.gpu = 0.0;
+                    self.dead_procs.insert(old_pid, (dead_p, now));
                 }
             }
             self.known_pids = current_pids;
@@ -601,10 +602,11 @@ impl ProcState {
 
         self.prev_other_io = new_prev_io;
         self.all_raw_procs = raw_procs;
+        self.total_mem = sys.total_memory().max(1);
 
         // Watchdog for sustained high resource consumption
         if self.enable_high_usage_watchdog {
-            let total_mem = self.total_mem.max(1);
+            let total_mem = self.total_mem;
             for p in &self.all_raw_procs {
                 let mem_pct = (p.mem as f32 / total_mem as f32) * 100.0;
                 if p.cpu >= 85.0 || mem_pct >= 85.0 {
@@ -667,11 +669,10 @@ impl ProcState {
             self.icons.retain(|k, _| active_groups.contains(k.as_str()));
         }
         for g in &mut groups {
-            g.procs.sort_by(|a, b| b.mem.cmp(&a.mem));
+            g.procs.sort_by_key(|a| std::cmp::Reverse(a.mem));
             g.gpu = g.gpu.min(100.0);
         }
         self.total_cpu = groups.iter().map(|g| g.cpu).sum::<f32>().min(100.0);
-        self.total_mem = sys.total_memory().max(1);
         self.total_mem_pct = sys.used_memory() as f32 / self.total_mem as f32 * 100.0;
         self.total_disk = groups.iter().map(|g| g.disk).sum();
         self.disk_active_pct = disk_active_pct;
@@ -690,8 +691,8 @@ impl ProcState {
         let (k, desc) = (self.sort, self.desc);
         self.groups.sort_by(|a, b| {
             let o = match k {
-                Key::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                Key::Exe => a.exe.to_lowercase().cmp(&b.exe.to_lowercase()),
+                Key::Name => native::cmp_ignore_ascii_case(&a.name, &b.name),
+                Key::Exe => native::cmp_ignore_ascii_case(&a.exe, &b.exe),
                 Key::Pid => a
                     .procs
                     .first()
@@ -707,14 +708,13 @@ impl ProcState {
                 Key::Disk => a.disk.partial_cmp(&b.disk).unwrap_or(std::cmp::Ordering::Equal),
                 Key::Net => a.net.partial_cmp(&b.net).unwrap_or(std::cmp::Ordering::Equal),
                 Key::Gpu => a.gpu.partial_cmp(&b.gpu).unwrap_or(std::cmp::Ordering::Equal),
-                Key::Vt => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                Key::Vt => native::cmp_ignore_ascii_case(&a.name, &b.name),
             };
             if desc { o.reverse() } else { o }
         });
         self.all_raw_procs.sort_by(|a, b| {
             let o = match k {
-                Key::Name => a.exe.to_lowercase().cmp(&b.exe.to_lowercase()),
-                Key::Exe => a.exe.to_lowercase().cmp(&b.exe.to_lowercase()),
+                Key::Name | Key::Exe | Key::Vt => native::cmp_ignore_ascii_case(&a.exe, &b.exe),
                 Key::Pid => a.pid.cmp(&b.pid),
                 Key::Cmd => a.cmd.cmp(&b.cmd),
                 Key::Cpu => a.cpu.partial_cmp(&b.cpu).unwrap_or(std::cmp::Ordering::Equal),
@@ -722,7 +722,6 @@ impl ProcState {
                 Key::Disk => a.disk.partial_cmp(&b.disk).unwrap_or(std::cmp::Ordering::Equal),
                 Key::Net => a.net.partial_cmp(&b.net).unwrap_or(std::cmp::Ordering::Equal),
                 Key::Gpu => a.gpu.partial_cmp(&b.gpu).unwrap_or(std::cmp::Ordering::Equal),
-                Key::Vt => a.exe.to_lowercase().cmp(&b.exe.to_lowercase()),
             };
             if desc { o.reverse() } else { o }
         });
@@ -730,6 +729,10 @@ impl ProcState {
 
     pub fn get_raw_proc_metrics(&self) -> Vec<(u32, String, f32)> {
         self.all_raw_procs.iter().map(|p| (p.pid, p.exe.clone(), p.cpu)).collect()
+    }
+
+    pub fn total_disk_mbps(&self) -> f32 {
+        self.total_disk
     }
 
     pub fn sel_pids(&self) -> Vec<u32> {
@@ -993,7 +996,7 @@ impl ProcState {
         }
 
         // Enforce safe minimum column widths so headers and values never collide
-        for i in 0..ncols {
+        for (i, width) in self.col_widths.iter_mut().enumerate().take(ncols) {
             let min_w = match i {
                 0 => 160.0, // Nome
                 1 => 75.0,  // Nome do processo (Exe)
@@ -1002,8 +1005,8 @@ impl ProcState {
                 4 if vt.enabled => 90.0, // VirusTotal (before resource values)
                 _ => 70.0,  // Metrics (CPU, Memória, Disco, Rede, GPU)
             };
-            if self.col_widths[i] < min_w {
-                self.col_widths[i] = min_w;
+            if *width < min_w {
+                *width = min_w;
             }
         }
 
@@ -1059,8 +1062,8 @@ impl ProcState {
         let mem_hdr_val = match mem_display {
             MetricDisplay::Percentage => format!("{:.0}%", self.total_mem_pct),
             MetricDisplay::Value => {
-                let gb = (self.total_mem as f32 * (self.total_mem_pct / 100.0)) / 1_073_741_824.0;
-                format!("{:.1} GB", gb).replace('.', ",")
+                let gb = (self.total_mem as f64 * (self.total_mem_pct as f64 / 100.0)) / 1_073_741_824.0;
+                format!("{} GB", crate::i18n::fmt_decimal(gb, 1))
             }
         };
 
@@ -1069,7 +1072,7 @@ impl ProcState {
                 let pct = self.disk_active_pct.max((self.total_disk * 5.0).min(100.0));
                 format!("{:.0}%", pct)
             }
-            MetricDisplay::Value => format!("{:.1} MB/s", self.total_disk).replace('.', ","),
+            MetricDisplay::Value => format!("{} MB/s", crate::i18n::fmt_decimal(self.total_disk as f64, 1)),
         };
 
         let net_hdr_val = match net_display {
@@ -1079,7 +1082,7 @@ impl ProcState {
             }
             MetricDisplay::Value => {
                 if self.net_total_mbps >= 0.1 {
-                    format!("{:.1} Mbps", self.net_total_mbps).replace('.', ",")
+                    format!("{} Mbps", crate::i18n::fmt_decimal(self.net_total_mbps as f64, 1))
                 } else {
                     "0 Mbps".to_string()
                 }
@@ -1089,17 +1092,17 @@ impl ProcState {
         let gpu_hdr_val = match gpu_display {
             MetricDisplay::Percentage => format!("{:.0}%", self.total_gpu),
             MetricDisplay::Value => {
-                let used_gb = self.total_gpu_mem as f32 / 1_073_741_824.0;
-                format!("{:.1} GB", used_gb).replace('.', ",")
+                let used_gb = self.total_gpu_mem as f64 / 1_073_741_824.0;
+                format!("{} GB", crate::i18n::fmt_decimal(used_gb, 1))
             }
         };
 
         let metrics = [
-            (format!("{:.0}%", self.total_cpu), "CPU"),
-            (mem_hdr_val, "Memória"),
-            (disk_hdr_val, "Disco"),
-            (net_hdr_val, "Rede"),
-            (gpu_hdr_val, "GPU"),
+            (format!("{:.0}%", self.total_cpu), crate::i18n::t("CPU")),
+            (mem_hdr_val, crate::i18n::t("Memória")),
+            (disk_hdr_val, crate::i18n::t("Disco")),
+            (net_hdr_val, crate::i18n::t("Rede")),
+            (gpu_hdr_val, crate::i18n::t("GPU")),
         ];
 
         let top_val_y = hrect.top() + 17.0;
@@ -1248,14 +1251,14 @@ impl ProcState {
                     if is_sorted { theme::ACCENT } else { theme::TEXT_DIM },
                 );
             } else {
-                let title_str = match i {
+                let title_str = crate::i18n::t(match i {
                     0 => "Nome",
                     1 => "Nome do processo",
                     2 => "PID",
                     3 => "Linha de comando",
                     4 if vt.enabled => "VirusTotal",
                     _ => "",
-                };
+                });
                 let raw_text = format!("{}{}", arrow, title_str);
                 let text = ellipsize(ui, &raw_text, &font_hdr_lbl, max_cell_w);
                 p_cell.text(
@@ -1556,15 +1559,15 @@ impl ProcState {
         }
 
         // Ensure generic process icon is loaded
-        if self.generic_icon.is_none() {
-            if let Some((w, h, rgba)) = native::extract_generic_icon_rgba() {
-                let color_img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
-                self.generic_icon = Some(ui.ctx().load_texture(
-                    "generic_proc_icon",
-                    color_img,
-                    egui::TextureOptions::LINEAR,
-                ));
-            }
+        if self.generic_icon.is_none()
+            && let Some((w, h, rgba)) = native::extract_generic_icon_rgba()
+        {
+            let color_img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+            self.generic_icon = Some(ui.ctx().load_texture(
+                "generic_proc_icon",
+                color_img,
+                egui::TextureOptions::LINEAR,
+            ));
         }
 
         // Cache icons for visible processes & enqueue VirusTotal scans if enabled
@@ -2086,34 +2089,37 @@ impl ProcState {
                         );
 
                         if col_idx == 2 && target_pid > 0 {
-                            if let Some(p_info) = self.all_raw_procs.iter().find(|p| p.pid == target_pid) {
-                                let uptime_str = if p_info.start_time > 0 {
-                                    let now_secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                                    if now_secs >= p_info.start_time {
-                                        let diff = now_secs - p_info.start_time;
-                                        let h = diff / 3600;
-                                        let m = (diff % 3600) / 60;
-                                        let s = diff % 60;
-                                        format!("{:02}:{:02}:{:02}", h, m, s)
+                            ui.interact(
+                                cell_rect,
+                                ui.id().with(("pid_tip", target_pid, i)),
+                                Sense::hover(),
+                            )
+                            .on_hover_ui(|ui| {
+                                if let Some(p_info) = self.all_raw_procs.iter().find(|p| p.pid == target_pid) {
+                                    let uptime_str = if p_info.start_time > 0 {
+                                        let now_secs = std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_secs())
+                                            .unwrap_or(0);
+                                        if now_secs >= p_info.start_time {
+                                            let diff = now_secs - p_info.start_time;
+                                            let h = diff / 3600;
+                                            let m = (diff % 3600) / 60;
+                                            let s = diff % 60;
+                                            format!("{:02}:{:02}:{:02}", h, m, s)
+                                        } else {
+                                            "Recente".to_string()
+                                        }
                                     } else {
-                                        "Recente".to_string()
-                                    }
-                                } else {
-                                    "-".to_string()
-                                };
-                                let tip = format!(
-                                    "PID: {}\nThreads: {}\nHandles: {}\nFalhas de Página: {}\nTempo de Execução: {}",
-                                    target_pid, p_info.threads, p_info.handles, p_info.page_faults, uptime_str
-                                );
-                                ui.interact(
-                                    cell_rect,
-                                    ui.id().with(("pid_tip", target_pid, i)),
-                                    Sense::hover(),
-                                )
-                                .on_hover_ui(move |ui| {
+                                        "-".to_string()
+                                    };
+                                    let tip = format!(
+                                        "PID: {}\nThreads: {}\nHandles: {}\nFalhas de Página: {}\nTempo de Execução: {}",
+                                        target_pid, p_info.threads, p_info.handles, p_info.page_faults, uptime_str
+                                    );
                                     ui.label(egui::RichText::new(tip).monospace().size(11.5));
-                                });
-                            }
+                                }
+                            });
                         }
 
                         if col_idx == 3 && !t.is_empty() {
@@ -2276,7 +2282,9 @@ impl ProcState {
 
                         // Real-time mini sparklines for all metric columns (Windows 11 Fluent style)
                         if self.show_column_charts && cell.width() >= 64.0 {
-                            let hist_opt = if target_pid > 0 {
+                            let hist_opt = if matches!(sel_key, Sel::Group(_)) {
+                                self.group_histories.get(&g_exe).map(|arr| &arr[m])
+                            } else if target_pid > 0 {
                                 self.proc_histories.get(&target_pid).map(|arr| &arr[m])
                             } else {
                                 self.group_histories.get(&g_exe).map(|arr| &arr[m])
@@ -2324,15 +2332,14 @@ impl ProcState {
                         if target_pid > 0 {
                             clicked_pid = Some(target_pid);
                         }
-                        if expandable {
-                            if let Some(pos) = resp.interact_pointer_pos() {
-                                if pos.x < x0 + indent + 10.0 {
-                                    if let Some(t_pid) = tree_pid {
-                                        actions.push(Action::ToggleTree(t_pid));
-                                    } else {
-                                        actions.push(Action::Toggle(g_exe.clone()));
-                                    }
-                                }
+                        if expandable
+                            && let Some(pos) = resp.interact_pointer_pos()
+                            && pos.x < x0 + indent + 10.0
+                        {
+                            if let Some(t_pid) = tree_pid {
+                                actions.push(Action::ToggleTree(t_pid));
+                            } else {
+                                actions.push(Action::Toggle(g_exe.clone()));
                             }
                         }
                     }
@@ -2551,11 +2558,11 @@ impl ProcState {
                         self.sort_current_modules(vt);
                         self.last_module_fetch_pid = Some(spid);
                     }
-                } else if self.lower_pane_mode == LowerPaneMode::Handles {
-                    if self.last_handle_fetch_pid != Some(spid) {
-                        self.selected_proc_handles = native::get_process_handles(spid);
-                        self.last_handle_fetch_pid = Some(spid);
-                    }
+                } else if self.lower_pane_mode == LowerPaneMode::Handles
+                    && self.last_handle_fetch_pid != Some(spid)
+                {
+                    self.selected_proc_handles = native::get_process_handles(spid);
+                    self.last_handle_fetch_pid = Some(spid);
                 }
             } else {
                 if self.last_module_fetch_pid.is_some() {
@@ -2900,18 +2907,19 @@ impl ProcState {
                                         native::open_location(&m.path);
                                         ui.close();
                                     }
-                                    if let Some(sha) = &vt_sha {
-                                        if ui.button("🌐  Abrir no VirusTotal").clicked() {
-                                            let url = format!("https://www.virustotal.com/gui/file/{}", sha);
-                                            let _ = std::process::Command::new("cmd").args(["/c", "start", "", &url]).spawn();
-                                            ui.close();
-                                        }
+                                    if let Some(sha) = &vt_sha
+                                        && ui.button("🌐  Abrir no VirusTotal").clicked()
+                                    {
+                                        let url = format!("https://www.virustotal.com/gui/file/{}", sha);
+                                        let _ = native::run_command(&url);
+                                        ui.close();
                                     }
-                                    if vt.is_active() && !m.path.is_empty() {
-                                        if ui.button("🛡  Reverificar no VirusTotal").clicked() {
-                                            vt.enqueue_path(&m.path);
-                                            ui.close();
-                                        }
+                                    if vt.is_active()
+                                        && !m.path.is_empty()
+                                        && ui.button("🛡  Reverificar no VirusTotal").clicked()
+                                    {
+                                        vt.enqueue_path(&m.path);
+                                        ui.close();
                                     }
                                     ui.separator();
                                     if let Some(spid) = sel_pid {
@@ -2936,15 +2944,14 @@ impl ProcState {
                                         ui.ctx().copy_text(m.name.clone());
                                         ui.close();
                                     }
-                                    if let Some(sha) = &vt_sha {
-                                        if ui.button("📋  Copiar Hash SHA-256").clicked() {
-                                            ui.ctx().copy_text(sha.clone());
-                                            ui.close();
-                                        }
+                                    if let Some(sha) = &vt_sha
+                                        && ui.button("📋  Copiar Hash SHA-256").clicked()
+                                    {
+                                        ui.ctx().copy_text(sha.clone());
+                                        ui.close();
                                     }
                                     if ui.button("\u{E721}  Pesquisar online").clicked() {
-                                        let url = format!("https://www.google.com/search?q={}", m.name);
-                                        let _ = std::process::Command::new("cmd").args(["/c", "start", "", &url]).spawn();
+                                        native::search_online(&m.name);
                                         ui.close();
                                     }
                                 });
@@ -3088,16 +3095,16 @@ impl ProcState {
                             }
                         });
 
-                    if let Some(hval) = close_handle_req {
-                        if let Some(spid) = sel_pid {
-                            match native::close_remote_handle(spid, hval) {
-                                Ok(()) => {
-                                    self.selected_proc_handles.retain(|h| h.handle_val != hval);
-                                    *toast = Some(format!("Handle 0x{:X} fechado com sucesso", hval));
-                                }
-                                Err(e) => {
-                                    *toast = Some(format!("Erro ao fechar handle: {e}"));
-                                }
+                    if let Some(hval) = close_handle_req
+                        && let Some(spid) = sel_pid
+                    {
+                        match native::close_remote_handle(spid, hval) {
+                            Ok(()) => {
+                                self.selected_proc_handles.retain(|h| h.handle_val != hval);
+                                *toast = Some(format!("Handle 0x{:X} fechado com sucesso", hval));
+                            }
+                            Err(e) => {
+                                *toast = Some(format!("Erro ao fechar handle: {e}"));
                             }
                         }
                     }
@@ -3121,11 +3128,13 @@ impl ProcState {
                                 .desired_width(440.0)
                         );
                         let enter = re.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if enter || ui.button("🔍 Pesquisar").clicked() {
-                            if !self.find_handle_query.trim().is_empty() {
-                                let sys_pids: Vec<(u32, String)> = self.all_raw_procs.iter().map(|p| (p.pid, p.exe.clone())).collect();
-                                self.find_unified_results = native::search_handles_and_modules(&self.find_handle_query.trim(), &sys_pids);
-                            }
+                        if (enter || ui.button("🔍 Pesquisar").clicked())
+                            && !self.find_handle_query.trim().is_empty()
+                        {
+                            let sys_pids: Vec<(u32, String)> =
+                                self.all_raw_procs.iter().map(|p| (p.pid, p.exe.clone())).collect();
+                            self.find_unified_results =
+                                native::search_handles_and_modules(self.find_handle_query.trim(), &sys_pids);
                         }
                         if ui.button("Limpar").clicked() {
                             self.find_handle_query.clear();
@@ -3188,11 +3197,11 @@ impl ProcState {
                                     }
                                 }
                                 path_resp.context_menu(|ui| {
-                                    if let Some(hval) = r.handle_val {
-                                        if ui.button("\u{E711}  Fechar Handle").clicked() {
-                                            handle_to_close = Some((r.pid, hval));
-                                            ui.close();
-                                        }
+                                    if let Some(hval) = r.handle_val
+                                        && ui.button("\u{E711}  Fechar Handle").clicked()
+                                    {
+                                        handle_to_close = Some((r.pid, hval));
+                                        ui.close();
                                     }
                                     if ui.button("❌  Finalizar Processo").clicked() {
                                         actions.push(Action::Kill(vec![r.pid]));
@@ -3427,23 +3436,26 @@ fn resource_values_menu(
     net: &mut MetricDisplay,
     gpu: &mut MetricDisplay,
 ) {
-    ui.label(egui::RichText::new("Valores do recurso").strong());
+    use crate::i18n::{t, tr3};
+    let pct_lbl = tr3("Porcentagem", "Percentage", "Porcentaje");
+    let val_lbl = t("Valores");
+    ui.label(egui::RichText::new(tr3("Valores do recurso", "Resource values", "Valores de recursos")).strong());
     ui.separator();
-    ui.menu_button("Memória", |ui| {
-        ui.radio_value(mem, MetricDisplay::Percentage, "Porcentagem");
-        ui.radio_value(mem, MetricDisplay::Value, "Valores");
+    ui.menu_button(t("Memória"), |ui| {
+        ui.radio_value(mem, MetricDisplay::Percentage, pct_lbl);
+        ui.radio_value(mem, MetricDisplay::Value, val_lbl);
     });
-    ui.menu_button("Disco", |ui| {
-        ui.radio_value(disk, MetricDisplay::Percentage, "Porcentagem");
-        ui.radio_value(disk, MetricDisplay::Value, "Valores");
+    ui.menu_button(t("Disco"), |ui| {
+        ui.radio_value(disk, MetricDisplay::Percentage, pct_lbl);
+        ui.radio_value(disk, MetricDisplay::Value, val_lbl);
     });
-    ui.menu_button("Rede", |ui| {
-        ui.radio_value(net, MetricDisplay::Percentage, "Porcentagem");
-        ui.radio_value(net, MetricDisplay::Value, "Valores");
+    ui.menu_button(t("Rede"), |ui| {
+        ui.radio_value(net, MetricDisplay::Percentage, pct_lbl);
+        ui.radio_value(net, MetricDisplay::Value, val_lbl);
     });
-    ui.menu_button("GPU", |ui| {
-        ui.radio_value(gpu, MetricDisplay::Percentage, "Porcentagem");
-        ui.radio_value(gpu, MetricDisplay::Value, "Valores");
+    ui.menu_button(t("GPU"), |ui| {
+        ui.radio_value(gpu, MetricDisplay::Percentage, pct_lbl);
+        ui.radio_value(gpu, MetricDisplay::Value, val_lbl);
     });
 }
 

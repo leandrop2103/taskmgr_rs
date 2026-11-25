@@ -396,11 +396,11 @@ impl PerfState {
             },
             Item {
                 sel: Sel::Mem,
-                title: "Memória".into(),
+                title: crate::i18n::t("Memória").into(),
                 sub: format!(
-                    "{:.1}/{:.1} GB ({:.0}%)",
-                    gib(sys.used_memory()),
-                    gib(sys.total_memory()),
+                    "{}/{} GB ({:.0}%)",
+                    crate::i18n::fmt_decimal(gib(sys.used_memory()) as f64, 1),
+                    crate::i18n::fmt_decimal(gib(sys.total_memory()) as f64, 1),
                     mem_pct
                 ),
                 lines: vec![self.mem.clone()],
@@ -607,7 +607,7 @@ impl PerfState {
 
             let max_c = n.min(24);
             for c in 1..=max_c {
-                let r = (n + c - 1) / c;
+                let r = n.div_ceil(c);
                 let gap = if r >= 6 || c >= 8 {
                     3.0
                 } else if r >= 3 || c >= 4 {
@@ -832,10 +832,10 @@ impl PerfState {
                             }
                         }
 
-                        if let Some(guid) = clicked_guid {
-                            if native::set_active_power_plan(&guid) {
-                                self.power_plans = native::list_power_plans();
-                            }
+                        if let Some(guid) = clicked_guid
+                            && native::set_active_power_plan(&guid)
+                        {
+                            self.power_plans = native::list_power_plans();
                         }
                     });
                 });

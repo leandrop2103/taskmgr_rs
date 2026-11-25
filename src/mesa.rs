@@ -3,12 +3,44 @@
 //! 1. `dxil.dll`
 //! 2. `libgallium_wgl.dll`
 //! 3. `opengl32.dll`
+//!
 //! Stores them in `%LOCALAPPDATA%\taskmgr` and injects the directory into Windows DLL search order
 //! using `SetDllDirectoryW` and `PATH`.
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
-use windows::core::{PCWSTR, BOOL};
+use std::sync::atomic::{AtomicBool, Ordering};
+use windows::core::{BOOL, PCWSTR};
+
+static MESA_DOWNLOADING: AtomicBool = AtomicBool::new(false);
+
+pub fn is_downloading() -> bool {
+    MESA_DOWNLOADING.load(Ordering::Acquire)
+}
+
+/// Starts Mesa3D download in a background thread if no download is currently active.
+/// Returns `true` if a new download started, `false` if one is already in progress.
+pub fn start_background_download() -> bool {
+    if MESA_DOWNLOADING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
+    std::thread::spawn(|| {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                MESA_DOWNLOADING.store(false, Ordering::Release);
+            }
+        }
+        let _guard = ResetGuard;
+        if download_mesa_dlls(|_, _| {}).is_ok() {
+            let _ = apply_mesa_dll_directory();
+        }
+    });
+    true
+}
 
 unsafe extern "system" {
     fn SetDllDirectoryW(lpPathName: PCWSTR) -> BOOL;
