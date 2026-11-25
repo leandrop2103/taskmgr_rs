@@ -38,7 +38,8 @@ jobs:
           __COMPAT_LAYER: RunAsInvoker
         run: cargo test --all-targets
 
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
       - name: Security audit (cargo audit)
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo audit
