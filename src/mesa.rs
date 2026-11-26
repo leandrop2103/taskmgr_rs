@@ -46,10 +46,25 @@ unsafe extern "system" {
     fn SetDllDirectoryW(lpPathName: PCWSTR) -> BOOL;
 }
 
-pub const MESA_FILES: [(&str, &str, u64); 3] = [
-    ("opengl32.dll", "https://github.com/leandrop2103/acesso_remoto_dist/releases/download/v1.0.0/opengl32.dll", 139_264),
-    ("dxil.dll", "https://github.com/leandrop2103/acesso_remoto_dist/releases/download/v1.0.0/dxil.dll", 3_831_600),
-    ("libgallium_wgl.dll", "https://github.com/leandrop2103/acesso_remoto_dist/releases/download/v1.0.0/libgallium_wgl.dll", 61_582_336),
+pub const MESA_FILES: [(&str, &str, u64, &str); 3] = [
+    (
+        "opengl32.dll",
+        "https://github.com/leandrop2103/acesso_remoto_dist/releases/download/v1.0.0/opengl32.dll",
+        139_264,
+        "bf9453838bf1ed553eac02b38c2014f2199be417ada8850b297c65326f8cbdca",
+    ),
+    (
+        "dxil.dll",
+        "https://github.com/leandrop2103/acesso_remoto_dist/releases/download/v1.0.0/dxil.dll",
+        3_831_600,
+        "feb57253eff0a622561e29b44cedbe86b89fc9a5bc8dc00fa2f98fafd712c2d8",
+    ),
+    (
+        "libgallium_wgl.dll",
+        "https://github.com/leandrop2103/acesso_remoto_dist/releases/download/v1.0.0/libgallium_wgl.dll",
+        61_582_336,
+        "78163c9a5fe4336424ffd935bd640dc7306f2c081d21024c8f0373e4e5d8114b",
+    ),
 ];
 
 /// Returns `%LOCALAPPDATA%\taskmgr` with fallback to `%APPDATA%\Local\taskmgr`.
@@ -110,7 +125,7 @@ pub fn download_mesa_dlls<F: Fn(f32, &str)>(progress_cb: F) -> Result<(), String
     let total_bytes: u64 = MESA_FILES.iter().map(|f| f.2).sum();
     let mut downloaded_bytes: u64 = 0;
 
-    for &(file_name, url, expected_size) in &MESA_FILES {
+    for &(file_name, url, expected_size, expected_sha256) in &MESA_FILES {
         let target_path = dir.join(file_name);
         if target_path.is_file() && std::fs::metadata(&target_path).map(|m| m.len() >= expected_size).unwrap_or(false) {
             downloaded_bytes += expected_size;
@@ -123,6 +138,13 @@ pub fn download_mesa_dlls<F: Fn(f32, &str)>(progress_cb: F) -> Result<(), String
         let bytes = crate::updater::http_get_bytes(url)?;
         if (bytes.len() as u64) < (expected_size / 2) {
             return Err(format!("Download incompleto do arquivo {file_name} ({} bytes recebidos)", bytes.len()));
+        }
+
+        let actual_sha = crate::virustotal::sha256_bytes(&bytes);
+        if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
+            return Err(format!(
+                "Falha de integridade SHA-256 em {file_name} (esperado {expected_sha256}, recebido {actual_sha})"
+            ));
         }
 
         let tmp_path = dir.join(format!("{file_name}.tmp"));

@@ -371,7 +371,7 @@ pub fn page_header(ui: &mut egui::Ui, title: &str, right: impl FnOnce(&mut egui:
     let title = title.as_ref();
     ui.add_space(6.0);
     let avail_w = ui.available_width();
-    if avail_w < 820.0 {
+    if avail_w < 1260.0 {
         ui.horizontal(|ui| {
             ui.add_space(14.0);
             ui.label(egui::RichText::new(title).size(18.0).strong());
@@ -983,7 +983,7 @@ fn delete_startup_item(item: &StartupItem) -> Result<(), String> {
 }
 
 pub struct StartupState {
-    items: Vec<StartupItem>,
+    pub items: Vec<StartupItem>,
     table: Table,
     icons: HashMap<String, Option<egui::TextureHandle>>,
     generic_icon: Option<egui::TextureHandle>,
@@ -1974,18 +1974,53 @@ pub struct Settings {
     pub taskmgr_replaced: bool,
     pub show_shortcuts_dialog: bool,
     pub lang_pref: crate::i18n::LangPref,
+    pub minimize_to_tray: bool,
+    pub start_minimized: bool,
+    pub autostart_windows: bool,
+    pub theme_mode: crate::config::ThemeMode,
+    pub game_mode_enabled: bool,
+    pub want_export_report: bool,
+    pub dirty: bool,
 }
-impl Default for Settings {
-    fn default() -> Self {
+
+impl Settings {
+    pub fn from_config(cfg: &crate::config::AppConfig) -> Self {
         Self {
-            interval_ms: 1000,
-            always_on_top: false,
+            interval_ms: cfg.interval_ms,
+            always_on_top: cfg.always_on_top,
             paused: false,
             taskmgr_replaced: native::is_taskmgr_replaced(),
             show_shortcuts_dialog: false,
             lang_pref: crate::i18n::load_lang_pref(),
+            minimize_to_tray: cfg.minimize_to_tray,
+            start_minimized: cfg.start_minimized,
+            autostart_windows: crate::tray::is_autostart_enabled(),
+            theme_mode: cfg.theme_mode,
+            game_mode_enabled: cfg.game_mode_enabled,
+            want_export_report: false,
+            dirty: false,
         }
     }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self::from_config(&crate::config::AppConfig::default())
+    }
+}
+
+fn settings_card(ui: &mut egui::Ui, _width: f32, content: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(theme::PANEL_BG)
+        .corner_radius(8.0)
+        .stroke(Stroke::new(1.0, theme::GRID_LINE))
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            let w = ui.available_width();
+            ui.set_width(w);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            content(ui);
+        });
 }
 
 pub fn settings_ui(
@@ -1998,548 +2033,559 @@ pub fn settings_ui(
 ) {
     use crate::i18n::{self, LangPref, t};
     page_header(ui, "Configurações", |_| {});
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.add_space(16.0);
-            ui.vertical(|ui| {
-                let card_w = (ui.available_width() - 32.0).min(720.0);
 
-                // Card 0: Idioma e Região (i18n / l10n)
-                egui::Frame::new()
-                    .fill(theme::PANEL_BG)
-                    .corner_radius(8.0)
-                    .stroke(Stroke::new(1.0, theme::GRID_LINE))
-                    .inner_margin(egui::Margin::symmetric(16, 14))
-                    .show(ui, |ui| {
-                        ui.set_min_width(card_w);
-                        ui.label(egui::RichText::new(t("Idioma e Região (i18n / l10n)")).size(14.5).strong());
-                        ui.label(
-                            egui::RichText::new(t(
-                                "Escolha o idioma da interface ou use a detecção automática baseada na localização do Windows.",
-                            ))
-                            .size(12.0)
-                            .color(theme::TEXT_DIM),
-                        );
-                        ui.add_space(8.0);
-                        let prev_pref = s.lang_pref;
-                        ui.horizontal_wrapped(|ui| {
-                            ui.selectable_value(&mut s.lang_pref, LangPref::Auto, t("Automático (Localização do PC)"));
-                            ui.selectable_value(&mut s.lang_pref, LangPref::PtBr, "Português (Brasil)");
-                            ui.selectable_value(&mut s.lang_pref, LangPref::EnUs, "English (US)");
-                            ui.selectable_value(&mut s.lang_pref, LangPref::EsEs, "Español");
-                        });
-                        if s.lang_pref != prev_pref {
-                            i18n::apply_pref(s.lang_pref, true);
-                        }
-                        ui.add_space(6.0);
-                        let country = i18n::detected_country_code().unwrap_or("--");
-                        let locale = i18n::detected_locale_name().unwrap_or("--");
-                        let active_lang = i18n::current_lang();
-                        let active_name = active_lang.native_name();
-                        let active_code = active_lang.code();
-                        let detected_name = i18n::detected_system_lang().native_name();
-                        let region_info = match active_lang {
-                            i18n::Lang::PtBr => format!(
-                                "Localização detectada: {country} ({locale}) → {detected_name} | Idioma ativo: {active_name} [{active_code}]"
-                            ),
-                            i18n::Lang::EnUs => format!(
-                                "Detected location: {country} ({locale}) → {detected_name} | Active language: {active_name} [{active_code}]"
-                            ),
-                            i18n::Lang::EsEs => format!(
-                                "Ubicación detectada: {country} ({locale}) → {detected_name} | Idioma activo: {active_name} [{active_code}]"
-                            ),
-                        };
-                        ui.label(egui::RichText::new(region_info).size(11.5).color(theme::ACCENT));
-                    });
+    let render_lang_theme = |ui: &mut egui::Ui, s: &mut Settings, w: f32| {
+        settings_card(ui, w, |ui| {
+            ui.label(egui::RichText::new(t("Idioma e Região (i18n / l10n)")).size(14.5).strong());
+            ui.label(
+                egui::RichText::new(t(
+                    "Escolha o idioma da interface ou use a detecção automática baseada na localização do Windows.",
+                ))
+                .size(12.0)
+                .color(theme::TEXT_DIM),
+            );
+            ui.add_space(8.0);
+            let prev_pref = s.lang_pref;
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut s.lang_pref, LangPref::Auto, t("Automático (Localização do PC)"));
+                ui.selectable_value(&mut s.lang_pref, LangPref::PtBr, "Português (Brasil)");
+                ui.selectable_value(&mut s.lang_pref, LangPref::EnUs, "English (US)");
+                ui.selectable_value(&mut s.lang_pref, LangPref::EsEs, "Español");
+            });
+            if s.lang_pref != prev_pref {
+                i18n::apply_pref(s.lang_pref, true);
+            }
+            ui.add_space(6.0);
+            let country = i18n::detected_country_code().unwrap_or("--");
+            let locale = i18n::detected_locale_name().unwrap_or("--");
+            let active_lang = i18n::current_lang();
+            let active_name = active_lang.native_name();
+            let active_code = active_lang.code();
+            let detected_name = i18n::detected_system_lang().native_name();
+            let region_info = match active_lang {
+                i18n::Lang::PtBr => format!(
+                    "Localização: {country} ({locale}) → {detected_name} | Ativo: {active_name} [{active_code}]"
+                ),
+                i18n::Lang::EnUs => format!(
+                    "Location: {country} ({locale}) → {detected_name} | Active: {active_name} [{active_code}]"
+                ),
+                i18n::Lang::EsEs => format!(
+                    "Ubicación: {country} ({locale}) → {detected_name} | Activo: {active_name} [{active_code}]"
+                ),
+            };
+            ui.label(egui::RichText::new(region_info).size(11.5).color(theme::ACCENT));
 
-                ui.add_space(12.0);
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(i18n::tr3("Tema Visual", "Visual Theme", "Tema Visual"))
+                    .size(13.5)
+                    .strong(),
+            );
+            ui.add_space(4.0);
+            let prev_theme = s.theme_mode;
+            ui.horizontal_wrapped(|ui| {
+                use crate::config::ThemeMode;
+                ui.selectable_value(&mut s.theme_mode, ThemeMode::Auto, i18n::tr3("Automático (Windows)", "Auto (Windows)", "Automático (Windows)"));
+                ui.selectable_value(&mut s.theme_mode, ThemeMode::Dark, i18n::tr3("Escuro", "Dark", "Oscuro"));
+                ui.selectable_value(&mut s.theme_mode, ThemeMode::Light, i18n::tr3("Claro", "Light", "Claro"));
+                ui.selectable_value(&mut s.theme_mode, ThemeMode::HighContrast, i18n::tr3("Alto Contraste", "High Contrast", "Alto Contraste"));
+            });
+            if s.theme_mode != prev_theme {
+                s.dirty = true;
+            }
+        });
+    };
 
-                // Card 1: Velocidade de atualização
-                egui::Frame::new()
-                    .fill(theme::PANEL_BG)
-                    .corner_radius(8.0)
-                    .stroke(Stroke::new(1.0, theme::GRID_LINE))
-                    .inner_margin(egui::Margin::symmetric(16, 14))
-                    .show(ui, |ui| {
-                        ui.set_min_width(card_w);
-                        ui.label(egui::RichText::new(t("Velocidade de atualização em tempo real")).size(14.5).strong());
-                        ui.label(
-                            egui::RichText::new(t("Escolha a frequência de atualização dos contadores do sistema"))
-                                .size(12.0)
-                                .color(theme::TEXT_DIM),
-                        );
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(&mut s.interval_ms, 500, t("Alta (0,5s)"));
-                            ui.selectable_value(&mut s.interval_ms, 1000, t("Normal (1,0s)"));
-                            ui.selectable_value(&mut s.interval_ms, 4000, t("Baixa (4,0s)"));
-                            ui.add_space(12.0);
-                            ui.checkbox(&mut s.paused, t("Pausar atualizações"));
-                        });
-                    });
+    let render_speed = |ui: &mut egui::Ui, s: &mut Settings, w: f32| {
+        settings_card(ui, w, |ui| {
+            ui.label(egui::RichText::new(t("Velocidade de atualização em tempo real")).size(14.5).strong());
+            ui.label(
+                egui::RichText::new(t("Escolha a frequência de atualização dos contadores do sistema"))
+                    .size(12.0)
+                    .color(theme::TEXT_DIM),
+            );
+            ui.add_space(8.0);
+            let prev_int = s.interval_ms;
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut s.interval_ms, 500, t("Alta (0,5s)"));
+                ui.selectable_value(&mut s.interval_ms, 1000, t("Normal (1,0s)"));
+                ui.selectable_value(&mut s.interval_ms, 4000, t("Baixa (4,0s)"));
+                ui.add_space(8.0);
+                ui.checkbox(&mut s.paused, t("Pausar atualizações"));
+            });
+            if s.interval_ms != prev_int {
+                s.dirty = true;
+            }
+        });
+    };
 
-                ui.add_space(12.0);
+    let render_window_sys = |ui: &mut egui::Ui, s: &mut Settings, w: f32| {
+        settings_card(ui, w, |ui| {
+            ui.label(egui::RichText::new(t("Gerenciamento de janelas e Sistema")).size(14.5).strong());
+            ui.add_space(6.0);
+            if ui.checkbox(&mut s.always_on_top, t("Sempre visível (Manter sobre outras janelas)")).changed() {
+                s.dirty = true;
+            }
+            if ui.checkbox(
+                &mut s.minimize_to_tray,
+                i18n::tr3(
+                    "Minimizar para a bandeja do sistema (System Tray) ao fechar",
+                    "Minimize to system tray on close",
+                    "Minimizar a la bandeja del sistema al cerrar",
+                ),
+            ).changed() {
+                s.dirty = true;
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .checkbox(
+                        &mut s.autostart_windows,
+                        i18n::tr3("Iniciar com o Windows", "Start with Windows", "Iniciar con Windows"),
+                    )
+                    .changed()
+                    && crate::tray::set_autostart_enabled(s.autostart_windows, s.start_minimized).is_err()
+                {
+                    s.autostart_windows = crate::tray::is_autostart_enabled();
+                }
+                if ui.checkbox(
+                    &mut s.start_minimized,
+                    i18n::tr3("Iniciar minimizado na bandeja", "Start minimized to tray", "Iniciar minimizado en bandeja"),
+                ).changed() {
+                    s.dirty = true;
+                    if s.autostart_windows {
+                        let _ = crate::tray::set_autostart_enabled(true, s.start_minimized);
+                    }
+                }
+            });
+            ui.add_space(6.0);
 
-                // Card 2: Gerenciamento de janelas e Sistema
-                egui::Frame::new()
-                    .fill(theme::PANEL_BG)
-                    .corner_radius(8.0)
-                    .stroke(Stroke::new(1.0, theme::GRID_LINE))
-                    .inner_margin(egui::Margin::symmetric(16, 14))
-                    .show(ui, |ui| {
-                        ui.set_min_width(card_w);
-                        ui.label(egui::RichText::new(t("Gerenciamento de janelas e Sistema")).size(14.5).strong());
-                        ui.add_space(6.0);
-                        ui.checkbox(&mut s.always_on_top, t("Sempre visível (Manter sobre outras janelas)"));
-                        ui.add_space(8.0);
+            let mut replaced = s.taskmgr_replaced;
+            if ui.checkbox(&mut replaced, t("Substituir o Gerenciador de Tarefas padrão do Windows (Ctrl + Shift + Esc)")).changed() {
+                match native::set_taskmgr_replaced(replaced) {
+                    Ok(()) => {
+                        s.taskmgr_replaced = replaced;
+                    }
+                    Err(e) => {
+                        s.taskmgr_replaced = native::is_taskmgr_replaced();
+                        eprintln!("Erro ao alterar IFEO: {e}");
+                    }
+                }
+            }
+            if s.taskmgr_replaced {
+                ui.label(
+                    egui::RichText::new(t("✓ TaskMgr Rs está configurado como o Gerenciador de Tarefas padrão."))
+                        .size(11.5)
+                        .color(Color32::from_rgb(0x58, 0xd6, 0x8d)),
+                );
+            }
+            ui.add_space(8.0);
+            if theme::fluent_button_ex(
+                ui,
+                "\u{E9F9}",
+                Some(theme::ACCENT),
+                i18n::tr3(
+                    "Exportar Relatório Técnico de Diagnóstico (HTML)",
+                    "Export System Diagnostic Report (HTML)",
+                    "Exportar Informe Técnico de Diagnóstico (HTML)",
+                ),
+                true,
+                BtnKind::Primary,
+            )
+            .clicked()
+            {
+                s.want_export_report = true;
+            }
+        });
+    };
 
-                        let mut replaced = s.taskmgr_replaced;
-                        if ui.checkbox(&mut replaced, t("Substituir o Gerenciador de Tarefas padrão do Windows (Ctrl + Shift + Esc)")).changed() {
-                            match native::set_taskmgr_replaced(replaced) {
-                                Ok(()) => {
-                                    s.taskmgr_replaced = replaced;
-                                }
-                                Err(e) => {
-                                    s.taskmgr_replaced = native::is_taskmgr_replaced();
-                                    eprintln!("Erro ao alterar IFEO: {e}");
-                                }
-                            }
-                        }
-                        if s.taskmgr_replaced {
-                            ui.label(
-                                egui::RichText::new(t("✓ TaskMgr Rs está configurado como o Gerenciador de Tarefas padrão."))
-                                    .size(11.5)
-                                    .color(Color32::from_rgb(0x58, 0xd6, 0x8d)),
-                            );
-                        }
-                    });
+    let render_lasso = |ui: &mut egui::Ui,
+                        s: &mut Settings,
+                        probalance: &mut crate::lasso::ProBalanceEngine,
+                        rules_engine: &mut crate::lasso::ProcessRulesEngine,
+                        w: f32| {
+        settings_card(ui, w, |ui| {
+            ui.label(
+                egui::RichText::new(t("Otimizações de Desempenho & ProBalance (Process Lasso)"))
+                    .size(14.5)
+                    .strong(),
+            );
+            ui.label(
+                egui::RichText::new(t(
+                    "Evita congelamentos e travamentos atenuando automaticamente o uso de CPU de processos em segundo plano quando a máquina estiver sob carga pesada.",
+                ))
+                .size(12.0)
+                .color(theme::TEXT_DIM),
+            );
+            ui.add_space(8.0);
+            if ui.checkbox(
+                &mut probalance.enabled,
+                t("Habilitar ProBalance (Atenuação dinâmica de processos invasores)"),
+            ).changed() {
+                s.dirty = true;
+            }
+            if ui.checkbox(
+                &mut s.game_mode_enabled,
+                i18n::tr3(
+                    "Modo Jogo Automático (Alternar Plano de Energia para Alto Desempenho)",
+                    "Automatic Game Mode (Switch Power Plan to High Performance)",
+                    "Modo Juego Automático (Cambiar Plan de Energía a Alto Rendimiento)",
+                ),
+            ).changed() {
+                s.dirty = true;
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(t("Limite de ativação de CPU:"));
+                if ui.add(egui::Slider::new(&mut probalance.cpu_threshold, 20.0..=95.0).suffix("%")).changed() {
+                    s.dirty = true;
+                }
+            });
+            ui.add_space(8.0);
+            let pb_stats = match i18n::current_lang() {
+                i18n::Lang::PtBr => format!(
+                    "Atenuações ativas: {} | Regras salvas: {}",
+                    probalance.active_throttles.len(),
+                    rules_engine.rules.len(),
+                ),
+                i18n::Lang::EnUs => format!(
+                    "Active throttles: {} | Saved rules: {}",
+                    probalance.active_throttles.len(),
+                    rules_engine.rules.len(),
+                ),
+                i18n::Lang::EsEs => format!(
+                    "Limitaciones activas: {} | Reglas guardadas: {}",
+                    probalance.active_throttles.len(),
+                    rules_engine.rules.len(),
+                ),
+            };
+            ui.label(egui::RichText::new(pb_stats).size(11.5).color(theme::ACCENT));
+            if !rules_engine.rules.is_empty() {
+                ui.add_space(6.0);
+                if theme::fluent_button(ui, "\u{E74D}", "Limpar Regras Salvas", true).clicked() {
+                    rules_engine.rules.clear();
+                    rules_engine.save();
+                }
+            }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(t("SmartTrim — Otimização de Memória RAM"))
+                    .size(13.0)
+                    .strong(),
+            );
+            ui.label(
+                egui::RichText::new(t(
+                    "Esvazia os conjuntos de trabalho (Working Sets) de processos em segundo plano liberando memória física imediatamente sem fechá-los.",
+                ))
+                .size(12.0)
+                .color(theme::TEXT_DIM),
+            );
+            ui.add_space(6.0);
+            if theme::fluent_button(ui, "\u{E74D}", "Executar Limpeza de RAM Agora", true).clicked() {
+                let (trimmed, _) = native::flush_system_working_sets();
+                probalance.add_log(format!("SmartTrim: {trimmed} processos/processes."));
+            }
+        });
+    };
 
-                ui.add_space(12.0);
+    let render_vt = |ui: &mut egui::Ui, vt: &mut crate::virustotal::VtScanner, w: f32| {
+        settings_card(ui, w, |ui| {
+            ui.label(
+                egui::RichText::new(t("Scanner VirusTotal (Reputação de Processos)"))
+                    .size(14.5)
+                    .strong(),
+            );
+            ui.label(
+                egui::RichText::new(t(
+                    "Calcula o hash SHA-256 dos executáveis em segundo plano e consulta sua reputação na API v3 do VirusTotal sem enviar o arquivo binário.",
+                ))
+                .size(12.0)
+                .color(theme::TEXT_DIM),
+            );
+            ui.add_space(8.0);
+            let mut enabled = vt.enabled;
+            if ui
+                .checkbox(
+                    &mut enabled,
+                    t("Habilitar verificação com VirusTotal (Processos, Logon e Tarefas Agendadas)"),
+                )
+                .changed()
+            {
+                vt.set_enabled(enabled);
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(t("Chave de API (VirusTotal API Key):"));
+                let mut key = vt.api_key.clone();
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut key)
+                        .password(true)
+                        .hint_text(t("Insira sua chave VirusTotal API v3..."))
+                        .desired_width(210.0),
+                );
+                if resp.changed() {
+                    vt.set_api_key(key);
+                }
+                if theme::fluent_button(
+                    ui,
+                    "\u{E8FB}",
+                    "Validar Chave",
+                    !vt.api_key.trim().is_empty(),
+                )
+                .clicked()
+                {
+                    vt.set_enabled(true);
+                    vt.validate_api_key();
+                }
+            });
+            match vt.current_key_status() {
+                crate::virustotal::VtKeyStatus::Untested => {
+                    ui.label(egui::RichText::new(t("Chave não validada.")).size(11.5).color(theme::TEXT_DIM));
+                }
+                crate::virustotal::VtKeyStatus::Validating => {
+                    ui.label(egui::RichText::new(t("⏳ Validando chave junto ao VirusTotal...")).size(11.5).color(theme::ACCENT));
+                }
+                crate::virustotal::VtKeyStatus::Valid => {
+                    ui.label(egui::RichText::new(t("✓ Chave de API válida e ativa!")).size(11.5).color(Color32::from_rgb(0x58, 0xd6, 0x8d)));
+                }
+                crate::virustotal::VtKeyStatus::Invalid(err) => {
+                    ui.label(egui::RichText::new(format!("✗ {err}")).size(11.5).color(Color32::from_rgb(0xff, 0x6b, 0x6b)));
+                }
+            }
+        });
+    };
 
-                // Card 3: Otimizações de Desempenho e ProBalance (Process Lasso)
-                egui::Frame::new()
-                    .fill(theme::PANEL_BG)
-                    .corner_radius(8.0)
-                    .stroke(Stroke::new(1.0, theme::GRID_LINE))
-                    .inner_margin(egui::Margin::symmetric(16, 14))
-                    .show(ui, |ui| {
-                        ui.set_min_width(card_w);
-                        ui.label(
-                            egui::RichText::new(t("Otimizações de Desempenho & ProBalance (Process Lasso)"))
-                                .size(14.5)
-                                .strong(),
-                        );
-                        ui.label(
-                            egui::RichText::new(t(
-                                "Evita congelamentos e travamentos atenuando automaticamente o uso de CPU de processos em segundo plano quando a máquina estiver sob carga pesada.",
-                            ))
-                            .size(12.0)
-                            .color(theme::TEXT_DIM),
-                        );
-                        ui.add_space(8.0);
-                        ui.checkbox(
-                            &mut probalance.enabled,
-                            t("Habilitar ProBalance (Atenuação dinâmica de processos invasores)"),
-                        );
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label(t("Limite de ativação de CPU:"));
-                            ui.add(egui::Slider::new(&mut probalance.cpu_threshold, 20.0..=95.0).suffix("%"));
-                        });
-                        ui.add_space(8.0);
-                        let pb_stats = match i18n::current_lang() {
-                            i18n::Lang::PtBr => format!(
-                                "Atenuações ativas no momento: {} processo(s) | Regras persistentes salvas: {} processo(s)",
-                                probalance.active_throttles.len(),
-                                rules_engine.rules.len(),
-                            ),
-                            i18n::Lang::EnUs => format!(
-                                "Active throttles: {} process(es) | Saved persistent rules: {} process(es)",
-                                probalance.active_throttles.len(),
-                                rules_engine.rules.len(),
-                            ),
-                            i18n::Lang::EsEs => format!(
-                                "Limitaciones activas: {} proceso(s) | Reglas persistentes guardadas: {} proceso(s)",
-                                probalance.active_throttles.len(),
-                                rules_engine.rules.len(),
-                            ),
-                        };
-                        ui.label(
-                            egui::RichText::new(pb_stats)
-                                .size(11.5)
-                                .color(theme::ACCENT),
-                        );
-                        if !rules_engine.rules.is_empty() {
-                            ui.add_space(6.0);
-                            if theme::fluent_button(ui, "\u{E74D}", "Limpar Regras Salvas", true).clicked() {
-                                rules_engine.rules.clear();
-                                rules_engine.save();
-                            }
-                        }
-                        ui.add_space(8.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new(t("SmartTrim — Otimização de Memória RAM"))
-                                .size(13.0)
-                                .strong(),
-                        );
-                        ui.label(
-                            egui::RichText::new(t(
-                                "Esvazia os conjuntos de trabalho (Working Sets) de processos em segundo plano liberando memória física imediatamente sem fechá-los.",
-                            ))
-                            .size(12.0)
-                            .color(theme::TEXT_DIM),
-                        );
-                        ui.add_space(6.0);
-                        if theme::fluent_button(ui, "\u{E74D}", "Executar Limpeza de RAM Agora", true).clicked() {
-                            let (trimmed, _) = native::flush_system_working_sets();
-                            probalance.add_log(format!("SmartTrim: {trimmed} processos/processes."));
-                        }
-                    });
+    let render_updater = |ui: &mut egui::Ui, updater: &mut Updater, w: f32| {
+        settings_card(ui, w, |ui| {
+            ui.label(
+                egui::RichText::new(format!("{} — v{}", t("Gerenciador de Tarefas (Rust)"), APP_VERSION))
+                    .size(15.0)
+                    .strong()
+                    .color(theme::ACCENT),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}: https://github.com/{}",
+                    i18n::tr3("Repositório de atualização", "Update repository", "Repositorio de actualización"),
+                    GITHUB_REPO
+                ))
+                .size(12.0)
+                .color(theme::TEXT_DIM),
+            );
+            ui.add_space(8.0);
+            ui.checkbox(
+                &mut updater.auto_download,
+                t("Baixar e aplicar automaticamente novas versões compiladas do GitHub"),
+            );
+            ui.add_space(8.0);
 
-                ui.add_space(12.0);
+            let st = updater.current_status();
+            ui.horizontal_wrapped(|ui| {
+                if theme::fluent_button_ex(
+                    ui,
+                    "\u{E72C}",
+                    Some(theme::ACCENT),
+                    "Verificar atualizações agora",
+                    !matches!(st, UpdateStatus::Checking | UpdateStatus::Downloading { .. }),
+                    BtnKind::Primary,
+                )
+                .clicked()
+                {
+                    updater.check_for_updates(updater.auto_download);
+                }
 
-                // Card 4: Scanner VirusTotal
-                egui::Frame::new()
-                    .fill(theme::PANEL_BG)
-                    .corner_radius(8.0)
-                    .stroke(Stroke::new(1.0, theme::GRID_LINE))
-                    .inner_margin(egui::Margin::symmetric(16, 14))
-                    .show(ui, |ui| {
-                        ui.set_min_width(card_w);
-                        ui.label(
-                            egui::RichText::new(t("Scanner VirusTotal (Reputação de Processos)"))
-                                .size(14.5)
-                                .strong(),
-                        );
-                        ui.label(
-                            egui::RichText::new(t(
-                                "Calcula o hash SHA-256 dos executáveis em segundo plano e consulta sua reputação na API v3 do VirusTotal sem enviar o arquivo binário.",
-                            ))
-                            .size(12.0)
-                            .color(theme::TEXT_DIM),
-                        );
-                        ui.add_space(8.0);
-                        let mut enabled = vt.enabled;
-                        if ui
-                            .checkbox(
-                                &mut enabled,
-                                t("Habilitar verificação com VirusTotal (Processos, Logon e Tarefas Agendadas)"),
-                            )
-                            .changed()
-                        {
-                            vt.set_enabled(enabled);
-                        }
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label(t("Chave de API (VirusTotal API Key):"));
-                            let mut key = vt.api_key.clone();
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut key)
-                                    .password(true)
-                                    .hint_text(t("Insira sua chave VirusTotal API v3..."))
-                                    .desired_width(260.0),
-                            );
-                            if resp.changed() {
-                                vt.set_api_key(key);
-                            }
-                            if theme::fluent_button(
-                                ui,
-                                "\u{E8FB}",
-                                "Validar Chave",
-                                !vt.api_key.trim().is_empty(),
-                            )
-                            .clicked()
-                            {
-                                vt.set_enabled(true);
-                                vt.validate_api_key();
-                            }
-                        });
-                        match vt.current_key_status() {
-                            crate::virustotal::VtKeyStatus::Untested => {
-                                ui.label(
-                                    egui::RichText::new(t("Chave não validada."))
-                                        .size(11.5)
-                                        .color(theme::TEXT_DIM),
-                                );
-                            }
-                            crate::virustotal::VtKeyStatus::Validating => {
-                                ui.label(
-                                    egui::RichText::new(t("⏳ Validando chave junto ao VirusTotal..."))
-                                        .size(11.5)
-                                        .color(theme::ACCENT),
-                                );
-                            }
-                            crate::virustotal::VtKeyStatus::Valid => {
-                                ui.label(
-                                    egui::RichText::new(t("✓ Chave de API válida e ativa!"))
-                                        .size(11.5)
-                                        .color(Color32::from_rgb(0x58, 0xd6, 0x8d)),
-                                );
-                            }
-                            crate::virustotal::VtKeyStatus::Invalid(err) => {
-                                ui.label(
-                                    egui::RichText::new(format!("✗ {err}"))
-                                        .size(11.5)
-                                        .color(Color32::from_rgb(0xff, 0x6b, 0x6b)),
-                                );
-                            }
-                        }
-                    });
+                if theme::fluent_button(ui, "\u{E774}", "Abrir GitHub", true).clicked() {
+                    let _ = native::run_command(&format!("https://github.com/{}", GITHUB_REPO));
+                }
+            });
 
-                ui.add_space(12.0);
-
-                // Card 5: Atualizador Automático & Sobre
-                egui::Frame::new()
-                    .fill(theme::PANEL_BG)
-                    .corner_radius(8.0)
-                    .stroke(Stroke::new(1.0, theme::GRID_LINE))
-                    .inner_margin(egui::Margin::symmetric(16, 14))
-                    .show(ui, |ui| {
-                        ui.set_min_width(card_w);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!("{} — v{}", t("Gerenciador de Tarefas (Rust)"), APP_VERSION))
-                                    .size(15.0)
-                                    .strong()
-                                    .color(theme::ACCENT),
-                            );
-                        });
-                        ui.add_space(4.0);
+            ui.add_space(8.0);
+            match st {
+                UpdateStatus::Idle => {}
+                UpdateStatus::Checking => {
+                    ui.label(egui::RichText::new(t("Consultando última versão no GitHub Releases...")).color(theme::ACCENT));
+                }
+                UpdateStatus::UpToDate => {
+                    let msg = match i18n::current_lang() {
+                        i18n::Lang::PtBr => format!("✓ Você já está executando a versão mais recente (v{APP_VERSION})."),
+                        i18n::Lang::EnUs => format!("✓ You are already running the latest version (v{APP_VERSION})."),
+                        i18n::Lang::EsEs => format!("✓ Ya estás ejecutando la última versión (v{APP_VERSION})."),
+                    };
+                    ui.label(egui::RichText::new(msg).color(Color32::from_rgb(0x58, 0xd6, 0x8d)));
+                }
+                UpdateStatus::UpdateAvailable { version, download_url } => {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
                             egui::RichText::new(format!(
-                                "{}: https://github.com/{}",
-                                i18n::tr3("Repositório de atualização automática", "Auto-update repository", "Repositorio de actualización automática"),
-                                GITHUB_REPO
+                                "{}: v{version}",
+                                i18n::tr3("Nova versão disponível", "New version available", "Nueva versión disponible")
                             ))
-                            .size(12.0)
-                            .color(theme::TEXT_DIM),
+                            .strong()
+                            .color(theme::ACCENT),
                         );
-                        ui.add_space(8.0);
-                        ui.checkbox(
-                            &mut updater.auto_download,
-                            t("Baixar e aplicar automaticamente novas versões compiladas do GitHub"),
-                        );
-                        ui.add_space(8.0);
-
-                        let st = updater.current_status();
-                        ui.horizontal(|ui| {
-                            if theme::fluent_button_ex(
-                                ui,
-                                "\u{E72C}",
-                                Some(theme::ACCENT),
-                                "Verificar atualizações agora",
-                                !matches!(st, UpdateStatus::Checking | UpdateStatus::Downloading { .. }),
-                                BtnKind::Primary,
-                            )
-                            .clicked()
-                            {
-                                updater.check_for_updates(updater.auto_download);
-                            }
-
-                            if theme::fluent_button(ui, "\u{E774}", "Abrir GitHub", true).clicked() {
-                                let _ = native::run_command(&format!("https://github.com/{}", GITHUB_REPO));
-                            }
-                        });
-
-                        ui.add_space(8.0);
-                        match st {
-                            UpdateStatus::Idle => {}
-                            UpdateStatus::Checking => {
-                                ui.label(
-                                    egui::RichText::new(t("Consultando última versão no GitHub Releases..."))
-                                        .color(theme::ACCENT),
-                                );
-                            }
-                            UpdateStatus::UpToDate => {
-                                let msg = match i18n::current_lang() {
-                                    i18n::Lang::PtBr => format!("✓ Você já está executando a versão mais recente (v{APP_VERSION})."),
-                                    i18n::Lang::EnUs => format!("✓ You are already running the latest version (v{APP_VERSION})."),
-                                    i18n::Lang::EsEs => format!("✓ Ya estás ejecutando la última versión (v{APP_VERSION})."),
-                                };
-                                ui.label(
-                                    egui::RichText::new(msg)
-                                        .color(Color32::from_rgb(0x58, 0xd6, 0x8d)),
-                                );
-                            }
-                            UpdateStatus::UpdateAvailable {
-                                version,
-                                download_url,
-                            } => {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "{}: v{version}",
-                                            i18n::tr3("Nova versão disponível", "New version available", "Nueva versión disponible")
-                                        ))
-                                        .strong()
-                                        .color(theme::ACCENT),
-                                    );
-                                    if !download_url.is_empty()
-                                        && theme::fluent_button_ex(
-                                            ui,
-                                            "\u{E896}",
-                                            None,
-                                            "Baixar e instalar",
-                                            true,
-                                            BtnKind::Eco,
-                                        )
-                                        .clicked()
-                                    {
-                                        updater.trigger_download(version, download_url);
-                                    }
-                                });
-                            }
-                            UpdateStatus::Downloading { version } => {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "⬇ {} v{version}...",
-                                        i18n::tr3("Baixando versão", "Downloading version", "Descargando versión")
-                                    ))
-                                    .color(theme::ACCENT),
-                                );
-                            }
-                            UpdateStatus::ReadyToRestart { version } => {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "✓ v{version} {}",
-                                            i18n::tr3("instalada com sucesso!", "installed successfully!", "¡instalada correctamente!")
-                                        ))
-                                        .strong()
-                                        .color(Color32::from_rgb(0x58, 0xd6, 0x8d)),
-                                    );
-                                    if theme::fluent_button_ex(
-                                        ui,
-                                        "\u{E72C}",
-                                        None,
-                                        "Reiniciar agora",
-                                        true,
-                                        BtnKind::Eco,
-                                    )
-                                    .clicked()
-                                    {
-                                        Updater::restart_into_new_version();
-                                    }
-                                });
-                            }
-                            UpdateStatus::Error(e) => {
-                                ui.label(egui::RichText::new(e).color(theme::TEXT_DIM));
-                            }
-                        }
-                    });
-
-                ui.add_space(12.0);
-
-                // Card: Atalhos de Teclado
-                egui::Frame::new()
-                    .fill(theme::PANEL_BG)
-                    .corner_radius(8.0)
-                    .stroke(Stroke::new(1.0, theme::GRID_LINE))
-                    .inner_margin(egui::Margin::symmetric(16, 14))
-                    .show(ui, |ui| {
-                        ui.set_min_width(card_w);
-                        ui.label(
-                            egui::RichText::new(t("Atalhos de Teclado Rápidos"))
-                                .size(14.5)
-                                .strong(),
-                        );
-                        ui.label(
-                            egui::RichText::new(t(
-                                "Visualize todos os atalhos de teclado disponíveis no TaskMgr Rs para navegar entre abas e gerenciar processos com velocidade máxima.",
-                            ))
-                            .size(12.0)
-                            .color(theme::TEXT_DIM),
-                        );
-                        ui.add_space(8.0);
-                        if theme::fluent_button_ex(
-                            ui,
-                            "\u{E765}",
-                            Some(theme::ACCENT),
-                            "Ver Atalhos de Teclado",
-                            true,
-                            BtnKind::Primary,
-                        )
-                        .clicked()
+                        if !download_url.is_empty()
+                            && theme::fluent_button_ex(ui, "\u{E896}", None, "Baixar e instalar", true, BtnKind::Eco).clicked()
                         {
-                            s.show_shortcuts_dialog = true;
+                            updater.trigger_download(version, download_url);
                         }
                     });
-
-                ui.add_space(12.0);
-
-                // Card: Compatibilidade com Hardware Antigo (Mesa3D)
-                egui::Frame::new()
-                    .fill(theme::PANEL_BG)
-                    .corner_radius(8.0)
-                    .stroke(Stroke::new(1.0, theme::GRID_LINE))
-                    .inner_margin(egui::Margin::symmetric(16, 14))
-                    .show(ui, |ui| {
-                        ui.set_min_width(card_w);
+                }
+                UpdateStatus::Downloading { version } => {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "⬇ {} v{version}...",
+                            i18n::tr3("Baixando versão", "Downloading version", "Descargando versión")
+                        ))
+                        .color(theme::ACCENT),
+                    );
+                }
+                UpdateStatus::ReadyToRestart { version } => {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            egui::RichText::new(t("Compatibilidade com Hardware Antigo (Mesa3D Software Rendering)"))
-                                .size(14.5)
-                                .strong(),
-                        );
-                        ui.label(
-                            egui::RichText::new(t(
-                                "Permite executar o TaskMgr Rs em computadores com placas de vídeo antigas ou máquinas virtuais sem suporte a OpenGL 3.3/DirectX 12, renderizando a interface via CPU.",
+                            egui::RichText::new(format!(
+                                "✓ v{version} {}",
+                                i18n::tr3("instalada com sucesso!", "installed successfully!", "¡instalada correctamente!")
                             ))
-                            .size(12.0)
-                            .color(theme::TEXT_DIM),
+                            .strong()
+                            .color(Color32::from_rgb(0x58, 0xd6, 0x8d)),
                         );
-                        ui.add_space(8.0);
-                        let installed = crate::mesa::is_mesa_installed();
-                        let dir = crate::mesa::get_mesa_dir();
-                        if installed {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "✓ Mesa3D: {}",
-                                    dir.display()
-                                ))
-                                .size(12.0)
-                                .color(Color32::from_rgb(0x58, 0xd6, 0x8d)),
-                            );
-                            ui.add_space(6.0);
-                            if theme::fluent_button(ui, "\u{E74D}", "Remover Bibliotecas Mesa3D", true).clicked() {
-                                let _ = std::fs::remove_file(dir.join("opengl32.dll"));
-                                let _ = std::fs::remove_file(dir.join("libgallium_wgl.dll"));
-                                let _ = std::fs::remove_file(dir.join("dxil.dll"));
-                            }
-                        } else {
-                            ui.label(
-                                egui::RichText::new(t(
-                                    "Aceleração nativa por GPU ativa. Bibliotecas de compatibilidade Mesa3D não estão instaladas.",
-                                ))
-                                .size(12.0)
-                                .color(theme::TEXT_DIM),
-                            );
-                            ui.add_space(6.0);
-                            let downloading = crate::mesa::is_downloading();
-                            let btn_label = if downloading {
-                                "Baixando Mesa3D..."
-                            } else {
-                                "Baixar e Configurar Mesa3D (~65 MB)"
-                            };
-                            if theme::fluent_button_ex(
-                                ui,
-                                "\u{E896}",
-                                Some(theme::ACCENT),
-                                btn_label,
-                                !downloading,
-                                BtnKind::Primary,
-                            )
-                            .clicked()
-                            {
-                                let _ = crate::mesa::start_background_download();
-                            }
+                        if theme::fluent_button_ex(ui, "\u{E72C}", None, "Reiniciar agora", true, BtnKind::Eco).clicked() {
+                            Updater::restart_into_new_version();
                         }
                     });
-            });
+                }
+                UpdateStatus::Error(e) => {
+                    ui.label(egui::RichText::new(e).color(theme::TEXT_DIM));
+                }
+            }
         });
-    });
+    };
+
+    let render_shortcuts = |ui: &mut egui::Ui, s: &mut Settings, w: f32| {
+        settings_card(ui, w, |ui| {
+            ui.label(egui::RichText::new(t("Atalhos de Teclado Rápidos")).size(14.5).strong());
+            ui.label(
+                egui::RichText::new(t(
+                    "Visualize todos os atalhos de teclado disponíveis no TaskMgr Rs para navegar entre abas e gerenciar processos com velocidade máxima.",
+                ))
+                .size(12.0)
+                .color(theme::TEXT_DIM),
+            );
+            ui.add_space(8.0);
+            if theme::fluent_button_ex(ui, "\u{E765}", Some(theme::ACCENT), "Ver Atalhos de Teclado", true, BtnKind::Primary).clicked() {
+                s.show_shortcuts_dialog = true;
+            }
+        });
+    };
+
+    let render_mesa = |ui: &mut egui::Ui, w: f32| {
+        settings_card(ui, w, |ui| {
+            ui.label(
+                egui::RichText::new(t("Compatibilidade com Hardware Antigo (Mesa3D Software Rendering)"))
+                    .size(14.5)
+                    .strong(),
+            );
+            ui.label(
+                egui::RichText::new(t(
+                    "Permite executar o TaskMgr Rs em computadores com placas de vídeo antigas ou máquinas virtuais sem suporte a OpenGL 3.3/DirectX 12, renderizando a interface via CPU.",
+                ))
+                .size(12.0)
+                .color(theme::TEXT_DIM),
+            );
+            ui.add_space(8.0);
+            let installed = crate::mesa::is_mesa_installed();
+            let dir = crate::mesa::get_mesa_dir();
+            if installed {
+                ui.label(
+                    egui::RichText::new(format!("✓ Mesa3D: {}", dir.display()))
+                        .size(12.0)
+                        .color(Color32::from_rgb(0x58, 0xd6, 0x8d)),
+                );
+                ui.add_space(6.0);
+                if theme::fluent_button(ui, "\u{E74D}", "Remover Bibliotecas Mesa3D", true).clicked() {
+                    let _ = std::fs::remove_file(dir.join("opengl32.dll"));
+                    let _ = std::fs::remove_file(dir.join("libgallium_wgl.dll"));
+                    let _ = std::fs::remove_file(dir.join("dxil.dll"));
+                }
+            } else {
+                ui.label(
+                    egui::RichText::new(t(
+                        "Aceleração nativa por GPU ativa. Bibliotecas de compatibilidade Mesa3D não estão instaladas.",
+                    ))
+                    .size(12.0)
+                    .color(theme::TEXT_DIM),
+                );
+                ui.add_space(6.0);
+                let downloading = crate::mesa::is_downloading();
+                let btn_label = if downloading {
+                    "Baixando Mesa3D..."
+                } else {
+                    "Baixar e Configurar Mesa3D (~65 MB)"
+                };
+                if theme::fluent_button_ex(ui, "\u{E896}", Some(theme::ACCENT), btn_label, !downloading, BtnKind::Primary).clicked() {
+                    let _ = crate::mesa::start_background_download();
+                }
+            }
+        });
+    };
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(14, 6))
+                .show(ui, |ui| {
+                    let avail_w = ui.available_width();
+                    let two_cols = avail_w >= 820.0;
+
+                    if two_cols {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.columns(2, |cols| {
+                            cols[0].vertical(|ui| {
+                                render_lang_theme(ui, s, 0.0);
+                                ui.add_space(10.0);
+                                render_window_sys(ui, s, 0.0);
+                                ui.add_space(10.0);
+                                render_vt(ui, vt, 0.0);
+                                ui.add_space(10.0);
+                                render_shortcuts(ui, s, 0.0);
+                            });
+                            cols[1].vertical(|ui| {
+                                render_speed(ui, s, 0.0);
+                                ui.add_space(10.0);
+                                render_lasso(ui, s, probalance, rules_engine, 0.0);
+                                ui.add_space(10.0);
+                                render_updater(ui, updater, 0.0);
+                                ui.add_space(10.0);
+                                render_mesa(ui, 0.0);
+                            });
+                        });
+                    } else {
+                        ui.vertical(|ui| {
+                            render_lang_theme(ui, s, 0.0);
+                            ui.add_space(10.0);
+                            render_speed(ui, s, 0.0);
+                            ui.add_space(10.0);
+                            render_window_sys(ui, s, 0.0);
+                            ui.add_space(10.0);
+                            render_lasso(ui, s, probalance, rules_engine, 0.0);
+                            ui.add_space(10.0);
+                            render_vt(ui, vt, 0.0);
+                            ui.add_space(10.0);
+                            render_updater(ui, updater, 0.0);
+                            ui.add_space(10.0);
+                            render_shortcuts(ui, s, 0.0);
+                            ui.add_space(10.0);
+                            render_mesa(ui, 0.0);
+                        });
+                    }
+                });
+            ui.add_space(12.0);
+        });
 
     if s.show_shortcuts_dialog {
         shortcuts_modal_dialog(ui.ctx(), &mut s.show_shortcuts_dialog);

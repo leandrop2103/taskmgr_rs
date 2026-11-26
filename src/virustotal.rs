@@ -671,28 +671,35 @@ pub fn sha256_file(path: &str) -> Option<String> {
     ))
 }
 
+pub fn sha256_bytes(data: &[u8]) -> String {
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut offset = 0;
+    while offset + 64 <= data.len() {
+        let mut block = [0u8; 64];
+        block.copy_from_slice(&data[offset..offset + 64]);
+        sha256_compress(&mut state, &block);
+        offset += 64;
+    }
+    let mut rem = data[offset..].to_vec();
+    rem.push(0x80);
+    while (rem.len() % 64) != 56 {
+        rem.push(0x00);
+    }
+    rem.extend_from_slice(&((data.len() as u64).wrapping_mul(8)).to_be_bytes());
+    for block in rem.as_chunks::<64>().0 {
+        sha256_compress(&mut state, block);
+    }
+    format!(
+        "{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+        state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7]
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn sha256_bytes(data: &[u8]) -> String {
-        let mut state: [u32; 8] = [
-            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-        ];
-        let mut rem = data.to_vec();
-        rem.push(0x80);
-        while (rem.len() % 64) != 56 {
-            rem.push(0x00);
-        }
-        rem.extend_from_slice(&((data.len() as u64).wrapping_mul(8)).to_be_bytes());
-        for block in rem.as_chunks::<64>().0 {
-            sha256_compress(&mut state, block);
-        }
-        format!(
-            "{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
-            state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7]
-        )
-    }
 
     #[test]
     fn test_sha256_nist_vectors() {

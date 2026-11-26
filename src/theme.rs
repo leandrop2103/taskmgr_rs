@@ -21,86 +21,140 @@ pub const SURFACE: Color32 = PANEL_BG;
 pub const BORDER: Color32 = GRID_LINE;
 pub const DANGER: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
 
-pub const FONT_DATA: &[u8] = include_bytes!("../assets/MesloLGLNerdFont.ttf");
 pub const ICON_FONT_DATA: &[u8] = include_bytes!("../assets/SegoeIcons.ttf");
 
-pub fn apply(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
+/// Detects whether Windows is configured to use Light mode for apps.
+pub fn detect_windows_light_mode() -> bool {
+    let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+    hkcu.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        .ok()
+        .and_then(|k| k.get_value::<u32, _>("AppsUseLightTheme").ok())
+        .map(|v| v == 1)
+        .unwrap_or(false)
+}
 
-    // Load native Windows 11 Segoe UI Variable / Segoe UI if present on the machine
-    let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
-    let segoe_candidates = [
-        format!(r"{}\Fonts\SegUIVar.ttf", win_dir),
-        format!(r"{}\Fonts\segoeui.ttf", win_dir),
-    ];
-    let mut loaded_segoe = false;
-    for path in &segoe_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts.font_data.insert(
-                "segoe_ui".to_owned(),
-                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-            );
-            loaded_segoe = true;
-            break;
+pub fn apply_visuals(ctx: &egui::Context, mode: crate::config::ThemeMode) {
+    use crate::config::ThemeMode;
+    let resolved = match mode {
+        ThemeMode::Auto => {
+            if detect_windows_light_mode() {
+                ThemeMode::Light
+            } else {
+                ThemeMode::Dark
+            }
         }
-    }
+        other => other,
+    };
 
-    fonts.font_data.insert(
-        "meslo_nerd".to_owned(),
-        std::sync::Arc::new(egui::FontData::from_static(FONT_DATA)),
-    );
+    let mut v = match resolved {
+        ThemeMode::Light => {
+            let mut l = egui::Visuals::light();
+            l.panel_fill = Color32::from_rgb(0xf3, 0xf3, 0xf3);
+            l.window_fill = Color32::from_rgb(0xfc, 0xfc, 0xfc);
+            l.extreme_bg_color = Color32::from_rgb(0xe8, 0xe8, 0xe8);
+            l.selection.bg_fill = Color32::from_rgb(0x00, 0x67, 0xc0);
+            l
+        }
+        ThemeMode::HighContrast => {
+            let mut hc = egui::Visuals::dark();
+            hc.panel_fill = Color32::BLACK;
+            hc.window_fill = Color32::BLACK;
+            hc.extreme_bg_color = Color32::from_rgb(0x0a, 0x0a, 0x0a);
+            hc.override_text_color = Some(Color32::WHITE);
+            hc.widgets.noninteractive.bg_stroke = Stroke::new(1.5, Color32::from_rgb(0xff, 0xff, 0x00));
+            hc.widgets.inactive.bg_stroke = Stroke::new(1.5, Color32::WHITE);
+            hc.widgets.hovered.bg_stroke = Stroke::new(2.0, Color32::from_rgb(0x00, 0xff, 0xff));
+            hc.selection.bg_fill = Color32::from_rgb(0x00, 0x4e, 0x9a);
+            hc
+        }
+        ThemeMode::Dark | ThemeMode::Auto => {
+            let mut d = egui::Visuals::dark();
+            d.panel_fill = CONTENT_BG;
+            d.window_fill = PANEL_BG;
+            d.extreme_bg_color = Color32::from_rgb(0x22, 0x22, 0x22);
+            d.override_text_color = Some(TEXT);
+            d.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, GRID_LINE);
+            d.selection.bg_fill = Color32::from_rgb(0x00, 0x4e, 0x9a);
+            d.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x2b, 0x2b, 0x2b);
+            d.widgets.inactive.bg_fill = Color32::from_rgb(0x2b, 0x2b, 0x2b);
+            d.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20));
+            d.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x35, 0x35, 0x35);
+            d.widgets.hovered.bg_fill = Color32::from_rgb(0x35, 0x35, 0x35);
+            d.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 38));
+            d.widgets.active.weak_bg_fill = Color32::from_rgb(0x24, 0x24, 0x24);
+            d.widgets.active.bg_fill = Color32::from_rgb(0x24, 0x24, 0x24);
+            d.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+            d
+        }
+    };
+
+    let cr = egui::CornerRadius::same(6);
+    v.widgets.noninteractive.corner_radius = cr;
+    v.widgets.inactive.corner_radius = cr;
+    v.widgets.hovered.corner_radius = cr;
+    v.widgets.active.corner_radius = cr;
+    v.widgets.open.corner_radius = cr;
+    v.window_corner_radius = egui::CornerRadius::same(8);
+    v.menu_corner_radius = egui::CornerRadius::same(8);
+    ctx.set_visuals(v);
+}
+
+pub fn apply(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::empty();
+
+    let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let load_first = |fonts: &mut egui::FontDefinitions, key: &str, candidates: &[&str]| -> bool {
+        for file in candidates {
+            let path = format!(r"{}\Fonts\{}", win_dir, file);
+            if let Ok(bytes) = std::fs::read(&path) {
+                fonts.font_data.insert(
+                    key.to_owned(),
+                    std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+                );
+                return true;
+            }
+        }
+        false
+    };
+
+    // Native Windows 7/8/10/11 fonts loaded directly from %WINDIR%\Fonts (keeps binary tiny!)
+    let has_ui = load_first(&mut fonts, "win_ui", &["SegUIVar.ttf", "segoeui.ttf", "arial.ttf", "tahoma.ttf"]);
+    let has_mono = load_first(&mut fonts, "win_mono", &["consola.ttf", "lucon.ttf", "cour.ttf"]);
+    let has_sym = load_first(&mut fonts, "win_sym", &["seguisym.ttf", "seguiemj.ttf"]);
+
     fonts.font_data.insert(
         "segoe_icons".to_owned(),
         std::sync::Arc::new(egui::FontData::from_static(ICON_FONT_DATA)),
     );
 
-    if let Some(vec) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-        if loaded_segoe {
-            vec.insert(0, "segoe_ui".to_owned());
-            vec.insert(1, "segoe_icons".to_owned());
-            vec.push("meslo_nerd".to_owned());
-        } else {
-            // Keep default proportional font ahead of monospace fallback
-            vec.insert(0, "segoe_icons".to_owned());
-            vec.push("meslo_nerd".to_owned());
-        }
+    let mut prop_list = Vec::new();
+    if has_ui {
+        prop_list.push("win_ui".to_owned());
     }
-    if let Some(vec) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-        vec.insert(0, "segoe_icons".to_owned());
-        vec.insert(1, "meslo_nerd".to_owned());
+    prop_list.push("segoe_icons".to_owned());
+    if has_sym {
+        prop_list.push("win_sym".to_owned());
     }
+    if has_mono {
+        prop_list.push("win_mono".to_owned());
+    }
+    fonts.families.insert(egui::FontFamily::Proportional, prop_list);
+
+    let mut mono_list = Vec::new();
+    if has_mono {
+        mono_list.push("win_mono".to_owned());
+    }
+    mono_list.push("segoe_icons".to_owned());
+    if has_sym {
+        mono_list.push("win_sym".to_owned());
+    }
+    if has_ui {
+        mono_list.push("win_ui".to_owned());
+    }
+    fonts.families.insert(egui::FontFamily::Monospace, mono_list);
+
     ctx.set_fonts(fonts);
-
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = CONTENT_BG;
-    v.window_fill = PANEL_BG;
-    v.extreme_bg_color = Color32::from_rgb(0x22, 0x22, 0x22);
-    v.override_text_color = Some(TEXT);
-    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, GRID_LINE);
-    v.selection.bg_fill = Color32::from_rgb(0x00, 0x4e, 0x9a);
-
-    // Windows 11 WinUI 3 Fluent button & widget styling
-    let cr = egui::CornerRadius::same(6);
-    v.widgets.noninteractive.corner_radius = cr;
-    v.widgets.inactive.corner_radius = cr;
-    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x2b, 0x2b, 0x2b);
-    v.widgets.inactive.bg_fill = Color32::from_rgb(0x2b, 0x2b, 0x2b);
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20));
-
-    v.widgets.hovered.corner_radius = cr;
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x35, 0x35, 0x35);
-    v.widgets.hovered.bg_fill = Color32::from_rgb(0x35, 0x35, 0x35);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 38));
-
-    v.widgets.active.corner_radius = cr;
-    v.widgets.active.weak_bg_fill = Color32::from_rgb(0x24, 0x24, 0x24);
-    v.widgets.active.bg_fill = Color32::from_rgb(0x24, 0x24, 0x24);
-    v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
-
-    v.widgets.open.corner_radius = cr;
-    v.window_corner_radius = egui::CornerRadius::same(8);
-    v.menu_corner_radius = egui::CornerRadius::same(8);
-    ctx.set_visuals(v);
+    apply_visuals(ctx, crate::config::ThemeMode::Dark);
 
     let mut style = (*ctx.global_style()).clone();
     style.spacing.item_spacing = egui::vec2(8.0, 4.0);

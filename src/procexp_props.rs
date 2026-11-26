@@ -49,6 +49,7 @@ pub struct ThreadEntry {
     pub base_pri: i32,
     pub kernel_ms: u64,
     pub user_ms: u64,
+    pub start_addr: u64,
     pub desc: String,
 }
 
@@ -833,38 +834,78 @@ impl ProcPropsWindow {
         });
         ui.separator();
         let font = FontId::proportional(12.0);
+        let mut refresh_needed = false;
         egui::ScrollArea::vertical()
             .id_salt("prop_threads_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Grid::new("prop_threads_grid")
                     .striped(true)
-                    .min_col_width(60.0)
+                    .min_col_width(54.0)
                     .max_col_width(220.0)
                     .show(ui, |ui| {
                         ui.label(egui::RichText::new("TID").strong());
-                        ui.label(egui::RichText::new("Pri Base").strong());
+                        ui.label(egui::RichText::new("Pri").strong());
                         ui.label(egui::RichText::new("Kernel (ms)").strong());
                         ui.label(egui::RichText::new("Usuário (ms)").strong());
-                        ui.label(egui::RichText::new("Nome / Descrição da Thread").strong());
+                        ui.label(egui::RichText::new("Start Address").strong());
+                        ui.label(egui::RichText::new("Descrição / Ações").strong());
                         ui.end_row();
 
                         for t in &self.threads {
-                            ui.label(t.tid.to_string());
+                            let tid = t.tid;
+                            let tid_resp = ui.label(egui::RichText::new(tid.to_string()).monospace());
+                            tid_resp.context_menu(|ui| {
+                                if ui.button(crate::i18n::tr3("Suspender Thread", "Suspend Thread", "Suspender Hilo")).clicked() {
+                                    let _ = control_thread(tid, ThreadCtrl::Suspend);
+                                    refresh_needed = true;
+                                    ui.close();
+                                }
+                                if ui.button(crate::i18n::tr3("Retomar Thread", "Resume Thread", "Reanudar Hilo")).clicked() {
+                                    let _ = control_thread(tid, ThreadCtrl::Resume);
+                                    refresh_needed = true;
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button(crate::i18n::tr3("Encerrar Thread", "Terminate Thread", "Finalizar Hilo")).clicked() {
+                                    let _ = control_thread(tid, ThreadCtrl::Terminate);
+                                    refresh_needed = true;
+                                    ui.close();
+                                }
+                            });
                             ui.label(t.base_pri.to_string());
                             ui.label(t.kernel_ms.to_string());
                             ui.label(t.user_ms.to_string());
-                            let d = if t.desc.is_empty() {
-                                format!("{}!Thread+0x0", self.exe_name)
+                            let addr_str = if t.start_addr != 0 {
+                                format!("0x{:012X}", t.start_addr)
                             } else {
-                                t.desc.clone()
+                                "—".to_string()
                             };
-                            let trunc = crate::procs::ellipsize(ui, &d, &font, 200.0);
-                            ui.label(trunc).on_hover_text(d);
+                            ui.label(egui::RichText::new(addr_str).monospace().size(11.0).color(theme::ACCENT));
+                            ui.horizontal(|ui| {
+                                let d = if t.desc.is_empty() {
+                                    format!("{}!Thread", self.exe_name)
+                                } else {
+                                    t.desc.clone()
+                                };
+                                let trunc = crate::procs::ellipsize(ui, &d, &font, 140.0);
+                                ui.label(trunc).on_hover_text(d);
+                                if ui.small_button("⏸").on_hover_text("Suspender Thread").clicked() {
+                                    let _ = control_thread(tid, ThreadCtrl::Suspend);
+                                    refresh_needed = true;
+                                }
+                                if ui.small_button("▶").on_hover_text("Retomar Thread").clicked() {
+                                    let _ = control_thread(tid, ThreadCtrl::Resume);
+                                    refresh_needed = true;
+                                }
+                            });
                             ui.end_row();
                         }
                     });
             });
+        if refresh_needed {
+            self.threads = query_process_threads(self.pid);
+        }
     }
 
     fn ui_tcp_tab(&mut self, ui: &mut egui::Ui) {
@@ -1630,6 +1671,67 @@ unsafe extern "system" {
         lp_name: *mut u16,
         cch_name: *mut u32,
     ) -> i32;
+    fn GetSidSubAuthorityCount(p_sid: *const c_void) -> *mut u8;
+    fn GetSidSubAuthority(p_sid: *const c_void, n_sub_authority: u32) -> *mut u32;
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationThread(
+        thread_handle: HANDLE,
+        thread_information_class: u32,
+        thread_information: *mut c_void,
+        thread_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+#[derive(Clone, Copy)]
+enum ThreadCtrl {
+    Suspend,
+    Resume,
+    Terminate,
+}
+
+fn control_thread(tid: u32, action: ThreadCtrl) -> Result<(), String> {
+    unsafe {
+        let access = match action {
+            ThreadCtrl::Suspend | ThreadCtrl::Resume => THREAD_SUSPEND_RESUME,
+            ThreadCtrl::Terminate => THREAD_TERMINATE,
+        };
+        let ht = OpenThread(access, false, tid).map_err(|e| e.to_string())?;
+        let res = match action {
+            ThreadCtrl::Suspend => {
+                if SuspendThread(ht) == u32::MAX {
+                    Err("SuspendThread falhou".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+            ThreadCtrl::Resume => {
+                if ResumeThread(ht) == u32::MAX {
+                    Err("ResumeThread falhou".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+            ThreadCtrl::Terminate => TerminateThread(ht, 1).map_err(|e| e.to_string()),
+        };
+        let _ = CloseHandle(ht);
+        res
+    }
+}
+
+fn decode_integrity_rid(rid: u32) -> &'static str {
+    match rid {
+        0x0000..=0x0FFF => "Untrusted (0x0000)",
+        0x1000..=0x1FFF => "Low (0x1000)",
+        0x2000..=0x20FF => "Medium (0x2000)",
+        0x2100..=0x2FFF => "Medium Plus (0x2100)",
+        0x3000..=0x3FFF => "High — Elevado (0x3000)",
+        0x4000..=0x4FFF => "System (0x4000)",
+        _ => "Protected Process (0x5000+)",
+    }
 }
 
 fn query_process_security(pid: u32) -> (String, String, Vec<PrivEntry>) {
@@ -1735,9 +1837,68 @@ fn query_process_security(pid: u32) -> (String, String, Vec<PrivEntry>) {
             }
         }
 
+        // 3. TokenIntegrityLevel (class = 25)
+        let mut integrity_str = "Desconhecido".to_string();
+        let mut il_needed = 0u32;
+        let _ = GetTokenInformation(h_tok, 25, std::ptr::null_mut(), 0, &mut il_needed);
+        if il_needed >= std::mem::size_of::<*const c_void>() as u32 {
+            let mut il_buf = vec![0u64; (il_needed as usize).div_ceil(8)];
+            if GetTokenInformation(
+                h_tok,
+                25,
+                il_buf.as_mut_ptr() as *mut c_void,
+                il_needed,
+                &mut il_needed,
+            ) != 0
+            {
+                let sid_ptr = *(il_buf.as_ptr() as *const *const c_void);
+                if !sid_ptr.is_null() {
+                    let count_ptr = GetSidSubAuthorityCount(sid_ptr);
+                    if !count_ptr.is_null() && *count_ptr > 0 {
+                        let last_idx = (*count_ptr - 1) as u32;
+                        let rid_ptr = GetSidSubAuthority(sid_ptr, last_idx);
+                        if !rid_ptr.is_null() {
+                            integrity_str = decode_integrity_rid(*rid_ptr).to_string();
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. TokenElevation (class = 20) & TokenIsAppContainer (class = 29)
+        let mut elevated: u32 = 0;
+        let mut el_len = std::mem::size_of::<u32>() as u32;
+        if GetTokenInformation(
+            h_tok,
+            20,
+            &mut elevated as *mut u32 as *mut c_void,
+            el_len,
+            &mut el_len,
+        ) != 0
+        {
+            if elevated != 0 {
+                integrity_str.push_str(" | UAC: Elevado");
+            } else {
+                integrity_str.push_str(" | UAC: Padrão");
+            }
+        }
+        let mut is_appcontainer: u32 = 0;
+        let mut ac_len = std::mem::size_of::<u32>() as u32;
+        if GetTokenInformation(
+            h_tok,
+            29,
+            &mut is_appcontainer as *mut u32 as *mut c_void,
+            ac_len,
+            &mut ac_len,
+        ) != 0
+            && is_appcontainer != 0
+        {
+            integrity_str.push_str(" | AppContainer (Sandbox)");
+        }
+
         let _ = CloseHandle(h_tok);
         let _ = CloseHandle(h_proc);
-        (user_str, "Alto / Médio".to_string(), privs)
+        (user_str, integrity_str, privs)
     }
 }
 
@@ -1756,8 +1917,11 @@ fn query_process_threads(target_pid: u32) -> Vec<ThreadEntry> {
                 if te.th32OwnerProcessID == target_pid {
                     let mut k_ms = 0u64;
                     let mut u_ms = 0u64;
+                    let mut start_addr = 0u64;
                     let mut desc = String::new();
-                    if let Ok(ht) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, te.th32ThreadID) {
+                    if let Ok(ht) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, te.th32ThreadID)
+                        .or_else(|_| OpenThread(THREAD_QUERY_INFORMATION, false, te.th32ThreadID))
+                    {
                         let mut ct = FILETIME::default();
                         let mut et = FILETIME::default();
                         let mut kt = FILETIME::default();
@@ -1765,6 +1929,19 @@ fn query_process_threads(target_pid: u32) -> Vec<ThreadEntry> {
                         if GetThreadTimes(ht, &mut ct, &mut et, &mut kt, &mut ut).is_ok() {
                             k_ms = filetime_to_u64(kt) / 10_000;
                             u_ms = filetime_to_u64(ut) / 10_000;
+                        }
+                        let mut sa_ptr: usize = 0;
+                        let mut ret_len = 0u32;
+                        // ThreadQuerySetWin32StartAddress = 9
+                        if NtQueryInformationThread(
+                            ht,
+                            9,
+                            &mut sa_ptr as *mut usize as *mut c_void,
+                            std::mem::size_of::<usize>() as u32,
+                            &mut ret_len,
+                        ) == 0
+                        {
+                            start_addr = sa_ptr as u64;
                         }
                         if let Ok(pwstr) = GetThreadDescription(ht)
                             && !pwstr.is_null()
@@ -1781,6 +1958,7 @@ fn query_process_threads(target_pid: u32) -> Vec<ThreadEntry> {
                         base_pri: te.tpBasePri,
                         kernel_ms: k_ms,
                         user_ms: u_ms,
+                        start_addr,
                         desc,
                     });
                 }

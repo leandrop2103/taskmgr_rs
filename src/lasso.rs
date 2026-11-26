@@ -119,9 +119,10 @@ pub struct ProcessRule {
     pub exe_name: String,
     pub priority: Option<u32>,        // Raw Windows priority class
     pub io_priority: Option<u32>,     // 0=VeryLow, 1=Low, 2=Normal, 3=High
-    pub affinity: Option<usize>,       // Bitmask
+    pub affinity: Option<usize>,      // Bitmask
     pub efficiency: Option<bool>,     // EcoQoS
-    pub game_power: Option<bool>,     // Switch to Ultimate Performance
+    pub game_power: Option<bool>,     // Switch to High Performance power plan
+    pub max_instances: Option<usize>, // Instance Balancer limit (1..=64)
 }
 
 pub struct ProcessRulesEngine {
@@ -175,6 +176,150 @@ impl ProcessRulesEngine {
             }
         }
     }
+
+    /// Enforces `max_instances` rules by terminating excess (newest) PIDs of limited executables.
+    pub fn enforce_instance_limits(&self, raw_procs: &[(u32, String, f32)]) -> Option<String> {
+        let mut by_exe: HashMap<String, Vec<u32>> = HashMap::new();
+        for (pid, exe, _) in raw_procs {
+            let key = exe.to_lowercase();
+            if self.rules.get(&key).and_then(|r| r.max_instances).is_some() {
+                by_exe.entry(key).or_default().push(*pid);
+            }
+        }
+        let mut msg = None;
+        for (key, mut pids) in by_exe {
+            if let Some(limit) = self.rules.get(&key).and_then(|r| r.max_instances)
+                && pids.len() > limit
+            {
+                pids.sort_unstable();
+                for &excess_pid in &pids[limit..] {
+                    let _ = crate::native::kill(excess_pid);
+                    msg = Some(format!(
+                        "Instance Balancer: {key} (PID {excess_pid}) encerrado (limite: {limit})."
+                    ));
+                }
+            }
+        }
+        msg
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3b. Game / High-Performance Power Profile Automation (powrprof.dll)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct WinGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+// Windows built-in High Performance scheme: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c
+const GUID_HIGH_PERFORMANCE: WinGuid = WinGuid {
+    data1: 0x8c5e7fda,
+    data2: 0xe8bf,
+    data3: 0x4a96,
+    data4: [0x9a, 0x85, 0xa6, 0xe2, 0x3a, 0x8c, 0x63, 0x5c],
+};
+
+#[link(name = "powrprof")]
+unsafe extern "system" {
+    fn PowerGetActiveScheme(
+        user_root_power_key: *mut std::ffi::c_void,
+        active_policy_guid: *mut *mut WinGuid,
+    ) -> u32;
+    fn PowerSetActiveScheme(
+        user_root_power_key: *mut std::ffi::c_void,
+        scheme_guid: *const WinGuid,
+    ) -> u32;
+}
+
+pub struct GamePowerManager {
+    pub enabled: bool,
+    previous_scheme: Option<WinGuid>,
+    pub active_game_exe: Option<String>,
+}
+
+impl Default for GamePowerManager {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            previous_scheme: None,
+            active_game_exe: None,
+        }
+    }
+}
+
+impl GamePowerManager {
+    /// Automatically switches to High Performance when any process with `game_power = true`
+    /// is running, and restores the user's previous power plan once it exits.
+    pub fn tick(
+        &mut self,
+        raw_procs: &[(u32, String, f32)],
+        rules: &ProcessRulesEngine,
+    ) -> Option<String> {
+        if !self.enabled {
+            return self.restore_if_active();
+        }
+
+        let running_game = raw_procs.iter().find_map(|(_, exe, _)| {
+            rules
+                .get_rule(exe)
+                .filter(|r| r.game_power == Some(true))
+                .map(|_| exe.clone())
+        });
+
+        match (running_game, self.active_game_exe.is_some()) {
+            (Some(game_exe), false) => {
+                unsafe {
+                    let mut cur_ptr: *mut WinGuid = std::ptr::null_mut();
+                    if PowerGetActiveScheme(std::ptr::null_mut(), &mut cur_ptr) == 0
+                        && !cur_ptr.is_null()
+                    {
+                        let cur = *cur_ptr;
+                        let _ = windows::Win32::Foundation::LocalFree(Some(
+                            windows::Win32::Foundation::HLOCAL(cur_ptr as *mut std::ffi::c_void),
+                        ));
+                        if cur != GUID_HIGH_PERFORMANCE
+                            && PowerSetActiveScheme(std::ptr::null_mut(), &GUID_HIGH_PERFORMANCE) == 0
+                        {
+                            self.previous_scheme = Some(cur);
+                            self.active_game_exe = Some(game_exe.clone());
+                            return Some(format!(
+                                "Modo Jogo ativado ({game_exe}): Plano de Energia → Alto Desempenho."
+                            ));
+                        }
+                    }
+                }
+                None
+            }
+            (None, true) => self.restore_if_active(),
+            _ => None,
+        }
+    }
+
+    pub fn restore_if_active(&mut self) -> Option<String> {
+        if let Some(prev) = self.previous_scheme.take() {
+            let exe = self.active_game_exe.take().unwrap_or_default();
+            unsafe {
+                let _ = PowerSetActiveScheme(std::ptr::null_mut(), &prev);
+            }
+            return Some(format!(
+                "Modo Jogo encerrado ({exe}): Plano de Energia restaurado."
+            ));
+        }
+        self.active_game_exe = None;
+        None
+    }
+}
+
+impl Drop for GamePowerManager {
+    fn drop(&mut self) {
+        let _ = self.restore_if_active();
+    }
 }
 
 fn get_rules_path() -> PathBuf {
@@ -211,6 +356,7 @@ fn load_rules(path: &PathBuf) -> HashMap<String, ProcessRule> {
             affinity: None,
             efficiency: None,
             game_power: None,
+            max_instances: None,
         };
         for field in &parts[1..] {
             if let Some((k, v)) = field.split_once('=') {
@@ -220,6 +366,7 @@ fn load_rules(path: &PathBuf) -> HashMap<String, ProcessRule> {
                     "aff" => rule.affinity = v.trim().parse::<usize>().ok(),
                     "eco" => rule.efficiency = v.trim().parse::<bool>().ok(),
                     "game" => rule.game_power = v.trim().parse::<bool>().ok(),
+                    "max" => rule.max_instances = v.trim().parse::<usize>().ok().filter(|&n| n >= 1),
                     _ => {}
                 }
             }
@@ -247,6 +394,9 @@ fn save_rules(path: &PathBuf, map: &HashMap<String, ProcessRule>) {
         }
         if let Some(game) = rule.game_power {
             line.push_str(&format!("\tgame={game}"));
+        }
+        if let Some(max_inst) = rule.max_instances {
+            line.push_str(&format!("\tmax={max_inst}"));
         }
         line.push('\n');
         out.push_str(&line);
@@ -417,6 +567,7 @@ mod tests {
                 affinity: Some(0b1111),
                 efficiency: Some(true),
                 game_power: Some(false),
+                max_instances: Some(2),
             },
         );
         save_rules(&tmp, &map);
@@ -430,6 +581,7 @@ mod tests {
         assert_eq!(r.affinity, Some(0b1111));
         assert_eq!(r.efficiency, Some(true));
         assert_eq!(r.game_power, Some(false));
+        assert_eq!(r.max_instances, Some(2));
     }
 
     #[test]

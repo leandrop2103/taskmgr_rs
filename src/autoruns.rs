@@ -774,40 +774,66 @@ fn render_autorun_item_row(
         theme::TEXT_DIM,
     );
 
-    // 5. VirusTotal (clipped strictly to Col 5)
+    // 5. VirusTotal (clipped strictly to Col 5, clickable to open VirusTotal report)
     let cr5 = Rect::from_min_max(
         Pos2::new(row_rect.left() + xs[5], row_rect.top()),
         Pos2::new(row_rect.left() + xs[6], row_rect.bottom()),
     );
-    let (vt_text, vt_color) = if !item.image_path.is_empty() && !item.file_missing {
-        if vt.is_active() {
-            vt.enqueue_path(&item.image_path);
-        }
-        if let Some(r) = vt.get_result(&item.image_path) {
-            let color = match &r {
-                crate::virustotal::VtScanResult::Clean { .. } => Color32::from_rgb(46, 204, 113),
-                crate::virustotal::VtScanResult::Detected { .. } => Color32::from_rgb(231, 76, 60),
-                crate::virustotal::VtScanResult::Scanning | crate::virustotal::VtScanResult::Queued => theme::ACCENT,
-                _ => theme::TEXT_DIM,
-            };
-            (r.display_text(), color)
-        } else if vt.is_active() {
-            ("Na fila...".to_string(), theme::ACCENT)
+    let (vt_text, vt_color, vt_sha): (String, Color32, Option<String>) =
+        if !item.image_path.is_empty() && !item.file_missing {
+            if vt.is_active() {
+                vt.enqueue_path(&item.image_path);
+            }
+            if let Some(r) = vt.get_result(&item.image_path) {
+                let color = match &r {
+                    crate::virustotal::VtScanResult::Clean { .. } => Color32::from_rgb(46, 204, 113),
+                    crate::virustotal::VtScanResult::Detected { .. } => Color32::from_rgb(231, 76, 60),
+                    crate::virustotal::VtScanResult::Scanning | crate::virustotal::VtScanResult::Queued => theme::ACCENT,
+                    _ => theme::TEXT_DIM,
+                };
+                let sha = r.sha256().map(str::to_string);
+                (r.display_text(), color, sha)
+            } else if vt.is_active() {
+                ("Na fila...".to_string(), theme::ACCENT, None)
+            } else {
+                ("-".to_string(), theme::TEXT_DIM, None)
+            }
         } else {
-            ("-".to_string(), theme::TEXT_DIM)
-        }
-    } else {
-        ("-".to_string(), theme::TEXT_DIM)
-    };
+            ("-".to_string(), theme::TEXT_DIM, None)
+        };
     let p5 = ui.painter().with_clip_rect(cr5.shrink2(egui::vec2(2.0, 0.0)));
     let text5 = crate::procs::ellipsize(ui, &vt_text, &font_sub, (cr5.width() - 14.0).max(10.0));
-    p5.text(
+    let vt_galley = p5.text(
         Pos2::new(cr5.left() + 8.0, row_rect.center().y),
         egui::Align2::LEFT_CENTER,
         &text5,
         font_sub,
         vt_color,
     );
+    if let Some(sha) = vt_sha {
+        let vt_resp = ui.interact(cr5, ui.id().with(("vt_ar_cell", &item.id)), Sense::click());
+        if vt_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            p5.line_segment(
+                [
+                    Pos2::new(vt_galley.left(), vt_galley.bottom() + 1.0),
+                    Pos2::new(vt_galley.right(), vt_galley.bottom() + 1.0),
+                ],
+                Stroke::new(1.0, vt_color),
+            );
+        }
+        if vt_resp
+            .on_hover_text(crate::i18n::tr3(
+                "Clique para abrir o relatório no VirusTotal",
+                "Click to open report on VirusTotal",
+                "Haz clic para abrir el informe en VirusTotal",
+            ))
+            .clicked()
+        {
+            let url = format!("https://www.virustotal.com/gui/file/{sha}");
+            let _ = native::run_command(&url);
+        }
+    }
 
     // Vertical separator gridlines between columns
     for &x in &xs[1..6] {

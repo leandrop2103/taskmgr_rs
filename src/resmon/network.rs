@@ -568,7 +568,7 @@ impl ResmonNetworkState {
         self.section_tcp_expanded = tcp_exp;
 
         if self.section_tcp_expanded {
-            self.ui_tcp_table(ui, global_search);
+            self.ui_tcp_table(ui, global_search, toast);
         }
 
         ui.add_space(8.0);
@@ -784,7 +784,7 @@ impl ResmonNetworkState {
             });
     }
 
-    fn ui_tcp_table(&mut self, ui: &mut egui::Ui, global_search: &str) {
+    fn ui_tcp_table(&mut self, ui: &mut egui::Ui, global_search: &str, toast: &mut Option<String>) {
         let q = if !self.filter.trim().is_empty() {
             self.filter.trim().to_lowercase()
         } else {
@@ -871,6 +871,13 @@ impl ResmonNetworkState {
 
                 let table_h = 175.0f32;
                 let tcp_len = tcp_view.len();
+                let pid_paths: HashMap<u32, String> = self
+                    .procs
+                    .iter()
+                    .map(|p| (p.pid, p.path.clone()))
+                    .collect();
+                let mut open_props: Option<u32> = None;
+                let mut fw_block: Option<(String, String)> = None;
 
                 egui::ScrollArea::vertical()
                     .id_salt("resmon_net_tcp_vscroll")
@@ -921,8 +928,51 @@ impl ResmonNetworkState {
                             let c8 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[8], row_rect.top()), Pos2::new(row_rect.left() + xs[9], row_rect.bottom()));
                             let lat_str = if c.latency_ms > 0 { c.latency_ms.to_string() } else { "-".to_string() };
                             render_cell_text(ui, c8, &lat_str, true, theme::TEXT_DIM, false);
+
+                            let c_pid = c.pid;
+                            let c_name = c.proc_name.clone();
+                            let c_remote = c.remote_addr.clone();
+                            let c_rport = c.remote_port;
+                            let c_path = pid_paths.get(&c_pid).cloned().unwrap_or_default();
+                            resp.context_menu(|ui| {
+                                if ui.button(crate::i18n::t("Propriedades do Processo")).clicked() {
+                                    open_props = Some(c_pid);
+                                    ui.close();
+                                }
+                                if !c_remote.is_empty() && c_remote != "0.0.0.0" && c_remote != "::" {
+                                    if ui.button(crate::i18n::tr3("Consultar IP (Whois / Geo)", "Lookup IP (Whois / Geo)", "Consultar IP (Whois / Geo)")).clicked() {
+                                        let _ = crate::native::run_command(&format!("https://ipinfo.io/{c_remote}"));
+                                        ui.close();
+                                    }
+                                    if ui.button(crate::i18n::tr3("Copiar IP:Porta remoto", "Copy remote IP:Port", "Copiar IP:Puerto remoto")).clicked() {
+                                        ui.ctx().copy_text(format!("{c_remote}:{c_rport}"));
+                                        ui.close();
+                                    }
+                                }
+                                if !c_path.is_empty() {
+                                    ui.separator();
+                                    if ui.button(crate::i18n::tr3("🛡 Bloquear app no Firewall do Windows", "🛡 Block app in Windows Firewall", "🛡 Bloquear app en Firewall de Windows")).clicked() {
+                                        fw_block = Some((c_name.clone(), c_path.clone()));
+                                        ui.close();
+                                    }
+                                }
+                            });
                         }
                     });
+
+                if let Some(pid) = open_props {
+                    self.open_props_pid = Some(pid);
+                }
+                if let Some((exe_name, exe_path)) = fw_block {
+                    match block_app_in_firewall(&exe_name, &exe_path) {
+                        Ok(()) => {
+                            *toast = Some(format!("Firewall: '{exe_name}' bloqueado (Entrada e Saída)."));
+                        }
+                        Err(e) => {
+                            *toast = Some(format!("Firewall erro: {e}"));
+                        }
+                    }
+                }
             });
     }
 
@@ -1179,4 +1229,41 @@ impl ResmonNetworkState {
                 self.chart_listening.ui(ui, chart_w, chart_h);
             });
     }
+}
+
+/// Blocks inbound and outbound traffic for the given executable via Windows Defender Firewall.
+fn block_app_in_firewall(exe_name: &str, exe_path: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let clean_name: String = exe_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect();
+    if clean_name.is_empty() || exe_path.is_empty() {
+        return Err("Caminho do executável inválido.".to_string());
+    }
+
+    for dir in ["out", "in"] {
+        let rule_name = format!("TaskMgrRs Block {clean_name} ({dir})");
+        let status = std::process::Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                &format!("name={rule_name}"),
+                &format!("dir={dir}"),
+                "action=block",
+                &format!("program={exe_path}"),
+                "enable=yes",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err("Execute como Administrador para adicionar regras no Firewall.".to_string());
+        }
+    }
+    Ok(())
 }

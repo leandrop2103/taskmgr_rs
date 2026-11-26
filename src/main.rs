@@ -1,7 +1,10 @@
 #![windows_subsystem = "windows"]
 
 mod autoruns;
+mod config;
+mod events;
 mod gpu;
+mod hw_health;
 mod i18n;
 mod lasso;
 mod mesa;
@@ -9,9 +12,12 @@ mod native;
 mod perf;
 mod procexp_props;
 mod procs;
+mod reliability;
+mod report;
 mod resmon;
 mod tabs;
 mod theme;
+mod tray;
 mod updater;
 mod virustotal;
 
@@ -30,6 +36,9 @@ pub enum Tab {
     ResmonMemory,
     ResmonDisk,
     ResmonNetwork,
+    Reliability,
+    Hardware,
+    Events,
     History,
     Startup,
     Users,
@@ -41,12 +50,15 @@ pub enum Tab {
 }
 
 impl Tab {
-    const ALL: [(Tab, &'static str, &'static str); 12] = [
+    const ALL: [(Tab, &'static str, &'static str); 15] = [
         (Tab::Processes, "\u{EDA2}", "Processos"),
         (Tab::Performance, "\u{E9D9}", "Desempenho"),
         (Tab::ResmonMemory, "\u{E964}", "Memória (ResMon)"),
         (Tab::ResmonDisk, "\u{EDA4}", "Disco (ResMon)"),
         (Tab::ResmonNetwork, "\u{E774}", "Rede (ResMon)"),
+        (Tab::Reliability, "\u{E95E}", "Confiabilidade"),
+        (Tab::Hardware, "\u{E950}", "Saúde & Limpeza"),
+        (Tab::Events, "\u{E9D5}", "Eventos de Processos"),
         (Tab::History, "\u{E81C}", "Histórico de aplicativos"),
         (Tab::Startup, "\u{F156}", "Aplicativos de inicialização"),
         (Tab::Users, "\u{E716}", "Usuários"),
@@ -91,16 +103,28 @@ pub struct App {
     resmon_mem: resmon::ResmonMemoryState,
     resmon_disk: resmon::ResmonDiskState,
     resmon_net: resmon::ResmonNetworkState,
+    reliability: reliability::ReliabilityState,
+    hw_health: hw_health::HardwareHealthState,
+    events: events::ProcessEventsState,
+    picking_window: bool,
+    picking_armed: bool,
     mini_mode: bool,
     saved_window_size: Option<egui::Vec2>,
     pub probalance: lasso::ProBalanceEngine,
     pub rules_engine: lasso::ProcessRulesEngine,
+    game_power: lasso::GamePowerManager,
+    tray: tray::TrayManager,
+    allow_quit: bool,
+    applied_theme: config::ThemeMode,
+    start_hidden_pending: bool,
     last_lang: i18n::Lang,
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, start_minimized_arg: bool) -> Self {
+        let cfg = config::load();
         theme::apply(&cc.egui_ctx);
+        theme::apply_visuals(&cc.egui_ctx, cfg.theme_mode);
         let app_icon_tex = if APP_ICON_RGBA.len() == 64 * 64 * 4 {
             let img = egui::ColorImage::from_rgba_unmultiplied([64, 64], APP_ICON_RGBA);
             Some(
@@ -120,6 +144,18 @@ impl App {
         logon.reload();
         let mut scheduled_tasks = autoruns::ScheduledTasksState::default();
         scheduled_tasks.reload();
+        let settings = tabs::Settings::from_config(&cfg);
+        let mut probalance = lasso::ProBalanceEngine::default();
+        probalance.enabled = cfg.probalance_enabled;
+        probalance.cpu_threshold = cfg.probalance_threshold;
+        let mut game_power = lasso::GamePowerManager::default();
+        game_power.enabled = cfg.game_mode_enabled;
+        let updater = Updater {
+            auto_download: cfg.auto_download_updates,
+            ..Default::default()
+        };
+        let tray = tray::TrayManager::start();
+
         let mut app = Self {
             tab: Tab::Processes,
             sidebar_open: false,
@@ -140,8 +176,8 @@ impl App {
             services: tabs::ServicesState::default(),
             logon,
             scheduled_tasks,
-            settings: tabs::Settings::default(),
-            updater: Updater::default(),
+            settings,
+            updater,
             vt: VtScanner::default(),
             app_icon_tex,
             on_top_applied: false,
@@ -154,14 +190,47 @@ impl App {
             resmon_mem: resmon::ResmonMemoryState::default(),
             resmon_disk: resmon::ResmonDiskState::default(),
             resmon_net: resmon::ResmonNetworkState::default(),
+            reliability: reliability::ReliabilityState::default(),
+            hw_health: hw_health::HardwareHealthState::default(),
+            events: events::ProcessEventsState::default(),
+            picking_window: false,
+            picking_armed: false,
             mini_mode: false,
             saved_window_size: None,
-            probalance: lasso::ProBalanceEngine::default(),
+            probalance,
             rules_engine: lasso::ProcessRulesEngine::default(),
+            game_power,
+            tray,
+            allow_quit: false,
+            applied_theme: cfg.theme_mode,
+            start_hidden_pending: start_minimized_arg || cfg.start_minimized,
             last_lang: i18n::current_lang(),
         };
         app.refresh();
         app
+    }
+
+    fn save_current_config(&self, ctx: &egui::Context) {
+        let cur_sz = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
+        let (w, h) = match cur_sz {
+            Some(sz) if sz.x >= 640.0 && sz.y >= 420.0 && !self.mini_mode => (sz.x, sz.y),
+            _ => (1080.0, 680.0),
+        };
+        let cfg = config::AppConfig {
+            interval_ms: self.settings.interval_ms,
+            always_on_top: self.settings.always_on_top,
+            minimize_to_tray: self.settings.minimize_to_tray,
+            start_minimized: self.settings.start_minimized,
+            theme_mode: self.settings.theme_mode,
+            probalance_enabled: self.probalance.enabled,
+            probalance_threshold: self.probalance.cpu_threshold,
+            game_mode_enabled: self.settings.game_mode_enabled,
+            auto_download_updates: self.updater.auto_download,
+            window_width: w,
+            window_height: h,
+            default_tab: 0,
+        };
+        config::save(&cfg);
     }
 
     fn toggle_mini_mode(&mut self, ctx: &egui::Context) {
@@ -241,7 +310,23 @@ impl App {
             for (pid, exe, _) in &raw_procs {
                 self.rules_engine.apply_to_process(*pid, exe);
             }
+            if let Some(msg) = self.rules_engine.enforce_instance_limits(&raw_procs) {
+                self.set_toast(Some(msg));
+            }
         }
+        self.game_power.enabled = self.settings.game_mode_enabled;
+        if let Some(msg) = self.game_power.tick(&raw_procs, &self.rules_engine) {
+            self.set_toast(Some(msg));
+        }
+        self.events.update(&self.sys);
+
+        let cpu_pct = self.sys.global_cpu_usage();
+        let ram_pct = if self.sys.total_memory() > 0 {
+            (self.sys.used_memory() as f32 / self.sys.total_memory() as f32) * 100.0
+        } else {
+            0.0
+        };
+        self.tray.update_metrics(cpu_pct, ram_pct);
     }
 
     fn select_tab(&mut self, tab: Tab) {
@@ -260,6 +345,8 @@ impl App {
                 let (rx, tx) = self.perf.total_net_rx_tx_bps();
                 self.resmon_net.update(&self.sys, rx, tx);
             }
+            Tab::Reliability if !self.reliability.initialized => self.reliability.reload(),
+            Tab::Hardware if !self.hw_health.initialized => self.hw_health.reload(),
             _ => {}
         }
     }
@@ -446,6 +533,124 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+
+        if self.start_hidden_pending {
+            self.start_hidden_pending = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        // Handle System Tray events
+        while let Some(act) = self.tray.poll_action() {
+            match act {
+                tray::TrayAction::ShowWindow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                tray::TrayAction::ToggleMini => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    self.toggle_mini_mode(&ctx);
+                }
+                tray::TrayAction::TrimRam => {
+                    let (count, freed_mb) = native::flush_system_working_sets();
+                    self.set_toast(Some(format!("SmartTrim: ~{freed_mb} MB ({count} procs)")));
+                }
+                tray::TrayAction::ToggleProBalance => {
+                    self.probalance.enabled = !self.probalance.enabled;
+                    self.settings.dirty = true;
+                }
+                tray::TrayAction::Quit => {
+                    self.save_current_config(&ctx);
+                    self.allow_quit = true;
+                    self.tray.shutdown();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
+        // Intercept window close to minimize to tray when enabled
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.save_current_config(&ctx);
+            if self.settings.minimize_to_tray && !self.allow_quit {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else {
+                self.tray.shutdown();
+            }
+        }
+
+        if self.settings.theme_mode != self.applied_theme {
+            self.applied_theme = self.settings.theme_mode;
+            theme::apply_visuals(&ctx, self.applied_theme);
+        }
+        if self.settings.dirty {
+            self.settings.dirty = false;
+            self.save_current_config(&ctx);
+        }
+        if self.settings.want_export_report {
+            self.settings.want_export_report = false;
+            match report::generate_html_report(
+                &self.sys,
+                &self.events.events,
+                &self.resmon_net.tcp_conns,
+                &self.startup.items,
+            ) {
+                Ok(path) => {
+                    let _ = native::run_command(&path);
+                    self.set_toast(Some(format!("Relatório salvo: {path}")));
+                }
+                Err(e) => {
+                    self.set_toast(Some(format!("Erro ao gerar relatório: {e}")));
+                }
+            }
+        }
+
+        // Global Drag & Drop File Unlocker (File Locksmith)
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if let Some(first) = dropped.first() {
+            let path = first.path();
+            let target = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            self.tab = Tab::Processes;
+            self.procs.open_find_handle_for(&target);
+            self.set_toast(Some(format!(
+                "🔓 File Unlocker: buscando processos travando '{target}'..."
+            )));
+        }
+
+        // Process Explorer-style Window Finder (Mira de Janela)
+        if self.picking_window {
+            ctx.request_repaint_after(Duration::from_millis(40));
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.picking_window = false;
+                self.picking_armed = false;
+                self.set_toast(Some("Mira de janela cancelada.".into()));
+            } else {
+                let lbtn = native::is_left_mouse_button_down();
+                if !self.picking_armed && !lbtn {
+                    self.picking_armed = true;
+                } else if self.picking_armed
+                    && lbtn
+                    && let Some((pid, win_title)) = native::get_window_process_at_cursor()
+                    && pid != std::process::id()
+                {
+                    self.picking_window = false;
+                    self.picking_armed = false;
+                    self.details.select_pid(pid);
+                    self.tab = Tab::Details;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    let label = if win_title.is_empty() {
+                        format!("PID {pid}")
+                    } else {
+                        format!("'{win_title}' (PID {pid})")
+                    };
+                    self.set_toast(Some(format!("🎯 Janela capturada: {label}")));
+                }
+            }
+        }
+
         let cur_lang = i18n::current_lang();
         if cur_lang != self.last_lang {
             self.last_lang = cur_lang;
@@ -488,6 +693,8 @@ impl eframe::App for App {
                 Tab::Services => self.services.reload(),
                 Tab::Logon => self.logon.reload(),
                 Tab::ScheduledTasks => self.scheduled_tasks.reload(),
+                Tab::Reliability => self.reliability.reload(),
+                Tab::Hardware => self.hw_health.reload(),
                 _ => {}
             }
             self.set_toast(Some(i18n::t("Dados atualizados com sucesso (F5)").into()));
@@ -578,6 +785,34 @@ impl eframe::App for App {
                             .clicked()
                         {
                             trigger_mini = true;
+                        }
+
+                        let pick_kind = if self.picking_window { BtnKind::Accent } else { BtnKind::Subtle };
+                        let pick_lbl = if self.picking_window {
+                            i18n::tr3("Clique na janela...", "Click window...", "Clic en ventana...")
+                        } else {
+                            i18n::tr3("Mira", "Find Window", "Mira")
+                        };
+                        if theme::action_button(ui, "\u{E81D}", pick_lbl, pick_kind, true)
+                            .on_hover_text(i18n::tr3(
+                                "Mira de Janela: clique aqui e depois clique em qualquer janela aberta para identificar o processo dono dela (ESC cancela)",
+                                "Window Finder: click here then click any open window to identify its owning process (ESC cancels)",
+                                "Buscador de ventanas: haz clic aquí y luego en cualquier ventana para identificar su proceso (ESC cancela)",
+                            ))
+                            .clicked()
+                        {
+                            self.picking_window = !self.picking_window;
+                            self.picking_armed = false;
+                            if self.picking_window {
+                                self.set_toast(Some(
+                                    i18n::tr3(
+                                        "🎯 Mira ativa: clique em qualquer janela na tela para identificar o processo (ESC cancela).",
+                                        "🎯 Window Finder active: click any window on screen to identify its process (ESC cancels).",
+                                        "🎯 Mira activa: haz clic en cualquier ventana para identificar su proceso (ESC cancela).",
+                                    )
+                                    .into(),
+                                ));
+                            }
                         }
 
                         let pin_icon = if self.settings.always_on_top { "\u{E840}" } else { "\u{E718}" };
@@ -698,7 +933,12 @@ impl eframe::App for App {
             .resizable(false)
             .frame(egui::Frame::new().fill(theme::TITLE_BG).inner_margin(4.0))
             .show(ui, |ui| {
-                if nav_button(ui, "\u{E700}", "", false, self.sidebar_open).clicked() {
+                let menu_lbl = if self.sidebar_open {
+                    ""
+                } else {
+                    i18n::tr3("Expandir navegação", "Expand navigation", "Expandir navegación")
+                };
+                if nav_button(ui, "\u{E700}", menu_lbl, false, self.sidebar_open).clicked() {
                     toggle_sidebar = true;
                 }
                 ui.add_space(4.0);
@@ -774,6 +1014,20 @@ impl eframe::App for App {
                         ));
                     }
                 }
+                Tab::Reliability => {
+                    self.reliability.ui(ui, &self.search, &mut toast);
+                }
+                Tab::Hardware => {
+                    self.hw_health.ui(ui, &mut toast);
+                }
+                Tab::Events => {
+                    self.events.ui(ui, &self.search, &mut toast);
+                    if let Some(pid) = self.events.open_props_pid.take() {
+                        self.props_win = Some(procexp_props::ProcPropsWindow::open_for(
+                            pid, &self.sys, &ctx,
+                        ));
+                    }
+                }
                 Tab::History => self.history.ui(ui, &self.search),
                 Tab::Startup => self.startup.ui(ui, &self.search, &mut toast),
                 Tab::Users => self.users_tab.ui(ui, &self.sys, &self.users, self.last_dt),
@@ -824,6 +1078,31 @@ impl eframe::App for App {
 
         if self.settings.show_shortcuts_dialog {
             tabs::shortcuts_modal_dialog(&ctx, &mut self.settings.show_shortcuts_dialog);
+        }
+
+        // Visual Drop Overlay when hovering files over window
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let screen = ctx.content_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("drop_unlocker_overlay"),
+            ));
+            painter.rect_filled(
+                screen,
+                0.0,
+                egui::Color32::from_rgba_unmultiplied(0x00, 0x33, 0x66, 170),
+            );
+            painter.text(
+                screen.center(),
+                egui::Align2::CENTER_CENTER,
+                i18n::tr3(
+                    "🔓 Solte o arquivo ou pasta para localizar processos que o estão bloqueando",
+                    "🔓 Drop file or folder to find processes locking it",
+                    "🔓 Suelta el archivo o carpeta para encontrar los procesos que lo bloquean",
+                ),
+                egui::FontId::proportional(18.0),
+                egui::Color32::WHITE,
+            );
         }
 
         self.set_toast(toast);
@@ -926,6 +1205,44 @@ fn nav_button(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool, wide: 
             egui::FontId::proportional(13.5),
             theme::TEXT,
         );
+    } else if !wide && resp.hovered() && !label.is_empty() {
+        let font = egui::FontId::proportional(12.5);
+        let tip_painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            egui::Id::new("nav_collapsed_tooltip"),
+        ));
+        let galley = tip_painter.layout_no_wrap(label.to_owned(), font, theme::TEXT);
+        let pad_x = 10.0;
+        let pad_y = 6.0;
+        let tip_size = egui::vec2(galley.size().x + pad_x * 2.0, galley.size().y + pad_y * 2.0);
+        let tip_pos = egui::pos2(rect.right() + 8.0, rect.center().y - tip_size.y * 0.5);
+        let tip_rect = egui::Rect::from_min_size(tip_pos, tip_size);
+
+        // Subtle drop shadow + Fluent popup card
+        tip_painter.rect_filled(
+            tip_rect.translate(egui::vec2(0.0, 2.0)),
+            6.0,
+            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+        );
+        tip_painter.rect_filled(tip_rect, 6.0, theme::PANEL_BG);
+        tip_painter.rect_stroke(
+            tip_rect,
+            6.0,
+            egui::Stroke::new(
+                1.0,
+                if selected {
+                    theme::ACCENT
+                } else {
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 45)
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        tip_painter.galley(
+            egui::pos2(tip_rect.left() + pad_x, tip_rect.top() + pad_y),
+            galley,
+            theme::TEXT,
+        );
     }
     resp
 }
@@ -946,9 +1263,15 @@ fn main() -> eframe::Result {
     // Initialize i18n/l10n from saved preference or automatic Windows location detection
     let _ = i18n::init();
 
+    // Ensure Single Instance (focuses already running window if present)
+    let Some(_single_instance) = tray::SingleInstanceGuard::acquire() else {
+        return Ok(());
+    };
+
     // If Mesa3D is installed or requested, activate it before graphics initialization
     let args: Vec<String> = std::env::args().collect();
     let force_mesa = args.iter().any(|a| a == "--mesa" || a == "--software-render");
+    let start_minimized_arg = args.iter().any(|a| a == "--minimized" || a == "--tray");
     if force_mesa || mesa::is_mesa_installed() {
         let _ = mesa::apply_mesa_dll_directory();
     }
@@ -959,8 +1282,9 @@ fn main() -> eframe::Result {
     }));
 
     native::enable_debug_privilege();
+    let saved_cfg = config::load();
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1080.0, 680.0])
+        .with_inner_size([saved_cfg.window_width, saved_cfg.window_height])
         .with_min_inner_size([340.0, 240.0])
         .with_title(format!("{} v{}", i18n::t("Gerenciador de Tarefas"), APP_VERSION));
 
@@ -979,7 +1303,7 @@ fn main() -> eframe::Result {
     let res = eframe::run_native(
         "Gerenciador de Tarefas",
         options,
-        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, start_minimized_arg)))),
     );
     if let Err(ref e) = res {
         let err_str = format!("{e:?}");

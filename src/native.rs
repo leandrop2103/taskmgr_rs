@@ -2896,6 +2896,51 @@ pub fn fmt_thousands(num: u64) -> String {
     crate::i18n::fmt_thousands(num)
 }
 
+/// Identifies the owning process PID and window title currently under the mouse cursor
+/// (used by the Process Explorer-style Window Finder target button).
+pub fn get_window_process_at_cursor() -> Option<(u32, String)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GA_ROOT, GetAncestor, GetCursorPos, GetWindowTextW, GetWindowThreadProcessId,
+        WindowFromPoint,
+    };
+
+    unsafe {
+        let mut pt = POINT::default();
+        GetCursorPos(&mut pt).ok()?;
+        let hwnd = WindowFromPoint(pt);
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let target = if !root.0.is_null() { root } else { hwnd };
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(target, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+
+        let mut buf = [0u16; 256];
+        let len = GetWindowTextW(target, &mut buf);
+        let title = if len > 0 {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        };
+        Some((pid, title))
+    }
+}
+
+/// Returns `true` if the primary mouse button is currently pressed (global Win32 state).
+pub fn is_left_mouse_button_down() -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+    }
+    unsafe { (GetAsyncKeyState(0x01 /* VK_LBUTTON */) as u16 & 0x8000) != 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

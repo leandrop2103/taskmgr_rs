@@ -768,6 +768,22 @@ impl ProcState {
     }
 
     /// Returns true when the user asked for "Executar nova tarefa".
+    /// Opens the Find Handle / Locked File modal pre-populated for the dropped file or folder.
+    pub fn open_find_handle_for(&mut self, query: &str) {
+        let q = query.trim();
+        if q.is_empty() {
+            return;
+        }
+        self.find_handle_query = q.to_string();
+        self.find_handle_dialog_open = true;
+        let sys_pids: Vec<(u32, String)> = self
+            .all_raw_procs
+            .iter()
+            .map(|p| (p.pid, p.exe.clone()))
+            .collect();
+        self.find_unified_results = native::search_handles_and_modules(q, &sys_pids);
+    }
+
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -2142,44 +2158,86 @@ impl ProcState {
                             Pos2::new(x0 + xs[col_idx], rect.top()),
                             Pos2::new(x0 + xs[col_idx + 1], rect.bottom()),
                         );
-                        let (vt_text, vt_color) = match vt.get_result(&path) {
-                            None | Some(crate::virustotal::VtScanResult::Queued) => {
-                                ("Aguardando...".to_string(), theme::TEXT_DIM)
-                            }
-                            Some(crate::virustotal::VtScanResult::Scanning) => {
-                                ("Analisando...".to_string(), Color32::from_rgb(0xfc, 0xc4, 0x19))
-                            }
-                            Some(crate::virustotal::VtScanResult::Clean { positives, total, .. }) => (
-                                format!("{positives}/{total} Limpo"),
-                                Color32::from_rgb(0x58, 0xd6, 0x8d),
-                            ),
-                            Some(crate::virustotal::VtScanResult::Detected {
-                                positives,
-                                total,
-                                ..
-                            }) => {
-                                (format!("{positives}/{total} Ameaça"), Color32::from_rgb(0xff, 0x6b, 0x6b))
-                            }
-                            Some(crate::virustotal::VtScanResult::NotFound { .. }) => {
-                                ("Não listado".to_string(), theme::TEXT_DIM)
-                            }
-                            Some(crate::virustotal::VtScanResult::RateLimited) => {
-                                ("Aguardando cota...".to_string(), Color32::from_rgb(0xfc, 0xc4, 0x19))
-                            }
-                            Some(crate::virustotal::VtScanResult::Error(_)) => {
-                                ("Erro API".to_string(), Color32::from_rgb(0xff, 0x6b, 0x6b))
-                            }
-                        };
+                        let (vt_text, vt_color, vt_sha): (String, Color32, Option<String>) =
+                            match vt.get_result(&path) {
+                                None | Some(crate::virustotal::VtScanResult::Queued) => {
+                                    ("Aguardando...".to_string(), theme::TEXT_DIM, None)
+                                }
+                                Some(crate::virustotal::VtScanResult::Scanning) => (
+                                    "Analisando...".to_string(),
+                                    Color32::from_rgb(0xfc, 0xc4, 0x19),
+                                    None,
+                                ),
+                                Some(crate::virustotal::VtScanResult::Clean {
+                                    positives,
+                                    total,
+                                    sha256,
+                                }) => (
+                                    format!("{positives}/{total} Limpo"),
+                                    Color32::from_rgb(0x58, 0xd6, 0x8d),
+                                    Some(sha256),
+                                ),
+                                Some(crate::virustotal::VtScanResult::Detected {
+                                    positives,
+                                    total,
+                                    sha256,
+                                }) => (
+                                    format!("{positives}/{total} Ameaça"),
+                                    Color32::from_rgb(0xff, 0x6b, 0x6b),
+                                    Some(sha256),
+                                ),
+                                Some(crate::virustotal::VtScanResult::NotFound { sha256 }) => {
+                                    ("Não listado".to_string(), theme::TEXT_DIM, Some(sha256))
+                                }
+                                Some(crate::virustotal::VtScanResult::RateLimited) => (
+                                    "Aguardando cota...".to_string(),
+                                    Color32::from_rgb(0xfc, 0xc4, 0x19),
+                                    None,
+                                ),
+                                Some(crate::virustotal::VtScanResult::Error(_)) => (
+                                    "Erro API".to_string(),
+                                    Color32::from_rgb(0xff, 0x6b, 0x6b),
+                                    None,
+                                ),
+                            };
                         let max_text_w = (self.col_widths[col_idx] - 18.0).max(10.0);
                         let truncated = ellipsize(ui, &vt_text, &font_normal, max_text_w);
                         let p_cell = ui.painter().with_clip_rect(cell_rect);
-                        p_cell.text(
+                        let text_galley = p_cell.text(
                             Pos2::new(x0 + xs[col_idx] + 10.0, y),
                             Align2::LEFT_CENTER,
                             truncated,
                             font_normal.clone(),
                             vt_color,
                         );
+                        if let Some(sha) = vt_sha {
+                            let vt_resp = ui.interact(
+                                cell_rect,
+                                ui.id().with(("vt_proc_cell", pid, &path)),
+                                Sense::click(),
+                            );
+                            if vt_resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                p_cell.line_segment(
+                                    [
+                                        Pos2::new(text_galley.left(), text_galley.bottom() + 1.0),
+                                        Pos2::new(text_galley.right(), text_galley.bottom() + 1.0),
+                                    ],
+                                    Stroke::new(1.0, vt_color),
+                                );
+                            }
+                            if vt_resp
+                                .on_hover_text(crate::i18n::tr3(
+                                    "Clique para abrir o relatório no VirusTotal",
+                                    "Click to open report on VirusTotal",
+                                    "Haz clic para abrir el informe en VirusTotal",
+                                ))
+                                .clicked()
+                            {
+                                let url = format!("https://www.virustotal.com/gui/file/{sha}");
+                                let _ = native::run_command(&url);
+                            }
+                        }
                         p.line_segment(
                             [
                                 Pos2::new(cell_rect.right(), rect.top()),

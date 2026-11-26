@@ -1,10 +1,10 @@
 [package]
 name = "taskmgr_rs"
-version = "0.1.0"
+version = "1.2.0"
 edition = "2024"
 
 [dependencies]
-eframe = { version = "0.36.2", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.36.2", default-features = false, features = ["glow"] }
 sysinfo = { version = "0.39.6", default-features = false, features = ["system", "disk", "network", "user"] }
 winreg = "0.55"
 

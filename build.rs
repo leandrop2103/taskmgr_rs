@@ -3,17 +3,27 @@ use std::path::Path;
 
 fn main() {
     let ver_path = Path::new("VERSION");
-    let raw = fs::read_to_string(ver_path).unwrap_or_else(|_| "1.1.10".to_string());
-    let new_ver = raw.trim().to_string();
-    let parts: Vec<u32> = new_ver
+    let raw = fs::read_to_string(ver_path).unwrap_or_else(|_| "1.2.0".to_string());
+    let parts: Vec<u32> = raw
+        .trim()
         .split('.')
         .map(|s| s.parse::<u32>().unwrap_or(0))
         .collect();
 
-    let (major, minor, patch) = match parts.as_slice() {
+    let (mut major, mut minor, mut patch) = match parts.as_slice() {
         [ma, mi, pa, ..] => (*ma, *mi, *pa),
-        _ => (1, 1, 10),
+        _ => (1, 2, 0),
     };
+    // Base-10 rollover rule: 1.1.9 -> 1.2.0, 1.9.9 -> 2.0.0
+    if patch > 9 {
+        minor += patch / 10;
+        patch %= 10;
+    }
+    if minor > 9 {
+        major += minor / 10;
+        minor %= 10;
+    }
+    let new_ver = format!("{major}.{minor}.{patch}");
 
     println!("cargo:rerun-if-changed=VERSION");
     println!("cargo:rerun-if-changed=build.rs");

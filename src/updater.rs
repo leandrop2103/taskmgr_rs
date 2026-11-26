@@ -211,11 +211,50 @@ fn extract_release_info(json: &str) -> Option<(String, String)> {
     Some((tag, dl_url))
 }
 
+fn parse_sha256sums_for_file(sums_content: &str, filename: &str) -> Option<String> {
+    let target = filename.to_ascii_lowercase();
+    for line in sums_content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*').to_ascii_lowercase();
+        if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) && name == target {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn verify_optional_sha256(exe_url: &str, bytes: &[u8]) -> Result<(), String> {
+    let Some((base_url, filename)) = exe_url.rsplit_once('/') else {
+        return Ok(());
+    };
+    let sums_url = format!("{base_url}/SHA256SUMS.txt");
+    let Ok(sums_bytes) = http_get_bytes(&sums_url) else {
+        // Older releases without SHA256SUMS.txt still pass basic PE validation.
+        return Ok(());
+    };
+    let sums_text = String::from_utf8_lossy(&sums_bytes);
+    if let Some(expected) = parse_sha256sums_for_file(&sums_text, filename) {
+        let actual = crate::virustotal::sha256_bytes(bytes);
+        if !actual.eq_ignore_ascii_case(&expected) {
+            return Err(format!(
+                "Falha de integridade SHA-256 na atualização (esperado {expected}, obtido {actual})."
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn download_and_replace(url: &str) -> Result<(), String> {
     let bytes = http_get_bytes(url)?;
     if bytes.len() < 64 * 1024 || &bytes[0..2] != b"MZ" {
         return Err("Arquivo baixado inválido ou incompleto.".to_string());
     }
+    verify_optional_sha256(url, &bytes)?;
 
     let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let tmp_exe = current_exe.with_extension("update.exe");
