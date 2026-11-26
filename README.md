@@ -57,14 +57,16 @@ TaskMgr Rs is compiled with **static MSVC CRT (`+crt-static`)** and zero externa
 - **SmartTrim & 1-Click RAM Optimization:** Trims background working sets and flushes standby lists from the top bar, Mini-Monitor, or System Tray.
 - **Persistent Process Rules (`%APPDATA%\TaskMgrRs\process_rules.tsv`):** Save CPU priority, I/O priority, Memory priority, P-Core/E-Core affinity, EcoQoS, **Automatic Game Mode** (switches Windows Power Plan to High Performance via `powrprof.dll` and restores on exit), and **Instance Balancer** (`max_instances`).
 
-### 3. Integrated Resource Monitor (ResMon) & Reliability Monitor (`perfmon /rel`)
-- **ResMon Memory, Disk & Network:** 60s oscilloscopes, Kernel Drivers (Ring 0), live TCP/UDP connections with **1-click Windows Firewall Block** (`netsh`) and **IP Whois/Geo lookup**, Flush DNS, and `hosts` file inspector.
-- **Reliability Monitor (`perfmon /rel` clone):** Queries real Windows WMI/RAC data (`Win32_ReliabilityStabilityMetrics` & `Win32_ReliabilityRecords`), plots the **1–10 Stability Index** aligned with the 5 official tracks (Application Failures, Windows Failures, Misc Failures, Warnings, Information), supports **Days / Weeks** views, Technical Details modal, All Problem Reports, and **Save Reliability History (XML)**.
+### 3. Integrated Resource Monitor (ResMon), Reliability Monitor (`perfmon /rel`) & Hardware Health
+- **ResMon (Memory, Disk & Network):** 60s oscilloscopes, Kernel Drivers (Ring 0), live TCP/UDP connections with **Close Individual TCP Connection (`SetTcpEntry` — TCPView-style)**, **1-click Windows Firewall Block & Rule Unblock Manager**, **IP Whois/Geo lookup**, Flush DNS, and `hosts` file inspector.
+- **Reliability Monitor (`perfmon /rel`) & BSOD Inspector:** Queries real Windows WMI/RAC data (`Win32_ReliabilityStabilityMetrics` & `Win32_ReliabilityRecords`), plots the **1–10 Stability Index** aligned with the 5 official tracks, supports **Days / Weeks** views, Technical Details, XML export, and includes a **Blue Screen (BSOD) & `.dmp` Crash Dump Inspector** with official **Microsoft Learn solutions** for Stop Codes.
+- **Hardware Health, Repair & Disk Maintenance:** S.M.A.R.T. drive telemetry (temperature, wear %, power-on hours, R/W errors), Battery Health & Power Plan switcher, **Top 15 Largest Folders Analyzer (mini TreeSize)**, **1-click Windows Quick Repair** (`sfc /scannow`, `DISM /RestoreHealth`, `mdsched`, Network Reset), and a **Safe Cache Cleaner** (`%TEMP%`, Windows Temp, **Windows Delivery Optimization**, Update Cache, Recycle Bin, plus **Chrome, Edge, Firefox, Brave & Vivaldi** caches with running-browser warning).
 
 ### 4. Security, Observability & System Integration
-- **Process Events Timeline:** Captures every started/exited process with PID, PPID, command line, duration, and highlights sensitive paths (`%TEMP%`, `Users\Public`, `Downloads`), with CSV export.
-- **VirusTotal v3 Scanner:** Computes local SHA-256 hashes and queries reputation without uploading binaries.
-- **System Tray & OS Integration:** Dynamic 16×16 live CPU/RAM tray icon, Single Instance guard (`CreateMutexW`), Start with Windows (`--minimized`), Replace `taskmgr.exe` (`Ctrl+Shift+Esc`), persistent `settings.ini`, **Auto / Dark / Light / High Contrast** themes, and **HTML System Diagnostic Report** export.
+- **Window Finder Target (🎯) & Drag & Drop File Unlocker (🔓):** Click any window on screen to jump straight to its owning process, or drop any locked file/folder onto TaskMgr Rs to immediately identify and release locking handles.
+- **Process Events Timeline:** Captures every started/exited process with PID, PPID, command line, duration, highlights sensitive paths (`%TEMP%`, `Users\Public`, `Downloads`), and exports to CSV.
+- **VirusTotal v3 Scanner:** Computes local SHA-256 hashes, queries reputation without uploading binaries, and makes every analyzed cell clickable to open the full VirusTotal report.
+- **System Tray, Native Notifications & Themes:** Dynamic 16×16 live CPU/RAM tray icon, **native Windows balloon notifications (`NIF_INFO`)** for high RAM (≥90%) and sensitive-path launches, Single Instance guard (`CreateMutexW`), Start with Windows (`--minimized`), Replace `taskmgr.exe` (`Ctrl+Shift+Esc`), persistent `settings.ini`, **full Auto / Dark / Light / High Contrast themes**, and **HTML Diagnostic Report** export.
 - **Native i18n & l10n:** Automatic language detection based on Windows location (`GetUserGeoID` / `GetGeoInfoW`) for **Portuguese (Brazil)**, **English (US)**, and **Spanish**, with live switching in Settings.
 
 ---
@@ -82,8 +84,11 @@ TaskMgr Rs is compiled with **static MSVC CRT (`+crt-static`)** and zero externa
    ```
 4. Run as **Administrator** for full kernel inspection, Firewall blocking, IFEO replacement, and system process control.
 
-### Option 2: Winget
-Manifests are provided in [`packaging/winget/`](packaging/winget/) for Windows Package Manager distribution.
+### Option 2: Winget (Windows Package Manager)
+```powershell
+winget install taskmgr_rs
+```
+*(Manifests are also available in [`packaging/winget/`](packaging/winget/).)*
 
 ---
 

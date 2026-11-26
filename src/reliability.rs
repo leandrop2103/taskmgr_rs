@@ -822,7 +822,7 @@ impl ReliabilityState {
 
         // Top Header Bar (matches perfmon /rel controls in Fluent Design)
         egui::Frame::new()
-            .fill(theme::TITLE_BG)
+            .fill(theme::title_bg())
             .inner_margin(egui::Margin::symmetric(16, 10))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -839,7 +839,7 @@ impl ReliabilityState {
                     ui.label(
                         egui::RichText::new(i18n::tr3("Exibir por:", "View by:", "Ver por:"))
                             .size(12.5)
-                            .color(theme::TEXT_DIM),
+                            .color(theme::text_dim()),
                     );
                     ui.selectable_value(
                         &mut self.view_mode,
@@ -856,7 +856,7 @@ impl ReliabilityState {
                         if theme::fluent_button_ex(
                             ui,
                             "\u{E72C}",
-                            Some(theme::ACCENT),
+                            Some(theme::accent_color()),
                             if loading { "Carregando..." } else { "Atualizar" },
                             !loading,
                             BtnKind::Primary,
@@ -914,7 +914,7 @@ impl ReliabilityState {
                         "Consultando historial de confiabilidad de Windows (WMI/RAC)...",
                     ))
                     .size(13.5)
-                    .color(theme::ACCENT),
+                    .color(theme::accent_color()),
                 );
             });
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
@@ -925,7 +925,7 @@ impl ReliabilityState {
             ui.add_space(16.0);
             ui.horizontal(|ui| {
                 ui.add_space(16.0);
-                ui.label(egui::RichText::new(err).color(theme::DANGER));
+                ui.label(egui::RichText::new(err).color(theme::danger_color()));
             });
             return;
         }
@@ -940,7 +940,7 @@ impl ReliabilityState {
                         "No se encontraron registros de confiabilidad de Windows (RAC).",
                     ))
                     .size(13.5)
-                    .color(theme::TEXT_DIM),
+                    .color(theme::text_dim()),
                 );
             });
             return;
@@ -989,9 +989,9 @@ impl ReliabilityState {
         ui.horizontal(|ui| {
             ui.add_space(16.0);
             egui::Frame::new()
-                .fill(theme::PANEL_BG)
+                .fill(theme::panel_bg())
                 .corner_radius(8.0)
-                .stroke(Stroke::new(1.0, theme::GRID_LINE))
+                .stroke(Stroke::new(1.0, theme::grid_line()))
                 .inner_margin(egui::Margin::same(0))
                 .show(ui, |ui| {
                     ui.set_min_width(avail_w);
@@ -1004,11 +1004,11 @@ impl ReliabilityState {
                             Sense::hover(),
                         );
                         let lp = ui.painter_at(left_rect);
-                        lp.rect_filled(left_rect, 0.0, theme::TITLE_BG);
+                        lp.rect_filled(left_rect, 0.0, theme::title_bg());
 
                         // Top-left header cell: Stability Index value
                         let score_col = if sel_score >= 7.5 {
-                            Color32::from_rgb(0x58, 0xd6, 0x8d)
+                            theme::success_color()
                         } else if sel_score >= 4.5 {
                             Color32::from_rgb(0xfc, 0xc4, 0x19)
                         } else {
@@ -1030,7 +1030,7 @@ impl ReliabilityState {
                                 Pos2::new(left_rect.left(), left_rect.top() + date_hdr_h),
                                 Pos2::new(left_rect.right(), left_rect.top() + date_hdr_h),
                             ],
-                            Stroke::new(1.0, theme::GRID_LINE),
+                            Stroke::new(1.0, theme::grid_line()),
                         );
 
                         // Y-axis ticks (10, 8, 6, 4, 2, 1) aligned to graph_h
@@ -1044,7 +1044,7 @@ impl ReliabilityState {
                                 Align2::RIGHT_CENTER,
                                 val.to_string(),
                                 FontId::monospace(10.5),
-                                theme::TEXT_DIM,
+                                theme::text_dim(),
                             );
                         }
                         lp.text(
@@ -1052,7 +1052,7 @@ impl ReliabilityState {
                             Align2::LEFT_CENTER,
                             i18n::tr3("Estabilidade\n(1 a 10)", "Stability\n(1 to 10)", "Estabilidad\n(1 a 10)"),
                             FontId::proportional(11.5),
-                            theme::TEXT_DIM,
+                            theme::text_dim(),
                         );
 
                         // 5 Track Labels
@@ -1068,20 +1068,20 @@ impl ReliabilityState {
                             let y0 = tracks_top + ti as f32 * track_h;
                             lp.line_segment(
                                 [Pos2::new(left_rect.left(), y0), Pos2::new(left_rect.right(), y0)],
-                                Stroke::new(1.0, theme::GRID_LINE),
+                                Stroke::new(1.0, theme::grid_line()),
                             );
                             lp.text(
                                 Pos2::new(left_rect.left() + 12.0, y0 + track_h * 0.5),
                                 Align2::LEFT_CENTER,
                                 cat.label(),
                                 FontId::proportional(11.5),
-                                theme::TEXT,
+                                theme::text_color(),
                             );
                         }
                         // Right divider of label column
                         lp.line_segment(
                             [left_rect.right_top(), left_rect.right_bottom()],
-                            Stroke::new(1.0, theme::GRID_LINE),
+                            Stroke::new(1.0, theme::grid_line()),
                         );
 
                         // RIGHT SCROLLABLE TIMELINE (Graph + 5 Aligned Tracks)
@@ -1129,7 +1129,7 @@ impl ReliabilityState {
                                 let hdr_bot = rect.top() + date_hdr_h;
                                 p.line_segment(
                                     [Pos2::new(rect.left(), hdr_bot), Pos2::new(rect.right(), hdr_bot)],
-                                    Stroke::new(1.0, theme::GRID_LINE),
+                                    Stroke::new(1.0, theme::grid_line()),
                                 );
                                 for (i, b) in self.buckets.iter().enumerate() {
                                     let cx = rect.left() + (i as f32 + 0.5) * col_w;
@@ -1145,7 +1145,7 @@ impl ReliabilityState {
                                         Align2::CENTER_CENTER,
                                         &b.label,
                                         FontId::monospace(11.0),
-                                        if i == sel { theme::ACCENT } else { theme::TEXT_DIM },
+                                        if i == sel { theme::accent_color() } else { theme::text_dim() },
                                     );
                                 }
 
@@ -1196,13 +1196,13 @@ impl ReliabilityState {
                                         mesh.indices.extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 3, a + 2]);
                                     }
                                     p.add(egui::Shape::mesh(mesh));
-                                    p.add(egui::Shape::line(pts.clone(), Stroke::new(2.2, theme::ACCENT)));
+                                    p.add(egui::Shape::line(pts.clone(), Stroke::new(2.2, theme::accent_color())));
                                 }
 
                                 // Curve nodes
                                 for (i, pt) in pts.iter().enumerate() {
                                     let r = if i == sel { 4.5 } else { 3.0 };
-                                    let fill = if i == sel { Color32::WHITE } else { theme::ACCENT };
+                                    let fill = if i == sel { Color32::WHITE } else { theme::accent_color() };
                                     p.circle_filled(*pt, r, fill);
                                     p.circle_stroke(*pt, r, Stroke::new(1.2, Color32::from_rgb(0x00, 0x5a, 0x9e)));
                                 }
@@ -1214,7 +1214,7 @@ impl ReliabilityState {
                                     let cy = y0 + track_h * 0.5;
                                     p.line_segment(
                                         [Pos2::new(rect.left(), y0), Pos2::new(rect.right(), y0)],
-                                        Stroke::new(1.0, theme::GRID_LINE),
+                                        Stroke::new(1.0, theme::grid_line()),
                                     );
                                     for (i, b) in self.buckets.iter().enumerate() {
                                         let cnt = b.counts[ti];
@@ -1273,7 +1273,7 @@ impl ReliabilityState {
                         ))
                         .size(14.5)
                         .strong()
-                        .color(theme::ACCENT),
+                        .color(theme::accent_color()),
                     );
                 });
                 ui.add_space(8.0);
@@ -1336,9 +1336,9 @@ impl ReliabilityState {
         };
 
         egui::Frame::new()
-            .fill(theme::PANEL_BG)
+            .fill(theme::panel_bg())
             .corner_radius(6.0)
-            .stroke(Stroke::new(1.0, theme::GRID_LINE))
+            .stroke(Stroke::new(1.0, theme::grid_line()))
             .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_min_width(width - 24.0);
@@ -1372,7 +1372,7 @@ impl ReliabilityState {
                             "No hay eventos en esta categoría para el período seleccionado.",
                         ))
                         .size(11.5)
-                        .color(theme::TEXT_DIM),
+                        .color(theme::text_dim()),
                     );
                     return;
                 }
@@ -1396,9 +1396,9 @@ impl ReliabilityState {
                             let src_t = crate::procs::ellipsize(ui, &r.product_name, &font, 180.0);
                             let sum_t = crate::procs::ellipsize(ui, &r.summary, &font, (width - 520.0).max(160.0));
                             ui.label(egui::RichText::new(src_t).size(12.0)).on_hover_text(&r.product_name);
-                            ui.label(egui::RichText::new(sum_t).size(12.0).color(theme::TEXT_DIM))
+                            ui.label(egui::RichText::new(sum_t).size(12.0).color(theme::text_dim()))
                                 .on_hover_text(&r.summary);
-                            ui.label(egui::RichText::new(&r.timestamp).monospace().size(11.0).color(theme::TEXT_DIM));
+                            ui.label(egui::RichText::new(&r.timestamp).monospace().size(11.0).color(theme::text_dim()));
                             if ui
                                 .link(i18n::tr3(
                                     "Exibir detalhes técnicos",
@@ -1463,7 +1463,7 @@ impl ReliabilityState {
             ui.label(
                 egui::RichText::new(i18n::tr3("Descrição Técnica", "Technical Description", "Descripción Técnica"))
                     .strong()
-                    .color(theme::ACCENT),
+                    .color(theme::accent_color()),
             );
             ui.separator();
 
@@ -1499,7 +1499,7 @@ impl ReliabilityState {
                 if theme::fluent_button_ex(
                     ui,
                     "\u{E721}",
-                    Some(theme::ACCENT),
+                    Some(theme::accent_color()),
                     i18n::tr3("Pesquisar solução online", "Search solution online", "Buscar solución en línea"),
                     true,
                     BtnKind::Primary,
@@ -1555,7 +1555,7 @@ impl ReliabilityState {
                 ui.label(
                     egui::RichText::new(format!("({} registros)", records.len()))
                         .size(11.5)
-                        .color(theme::TEXT_DIM),
+                        .color(theme::text_dim()),
                 );
             });
             ui.separator();
@@ -1590,7 +1590,7 @@ impl ReliabilityState {
                             ui.label(crate::procs::ellipsize(ui, &r.product_name, &font, 140.0));
                             ui.label(egui::RichText::new(r.category.label()).color(col).size(11.5));
                             ui.label(crate::procs::ellipsize(ui, &r.summary, &font, 230.0));
-                            ui.label(egui::RichText::new(&r.timestamp).monospace().size(11.0).color(theme::TEXT_DIM));
+                            ui.label(egui::RichText::new(&r.timestamp).monospace().size(11.0).color(theme::text_dim()));
                             if ui.link(i18n::tr3("Abrir", "Open", "Abrir")).clicked() {
                                 pick_detail = Some(r.clone());
                             }
@@ -1619,9 +1619,9 @@ impl ReliabilityState {
         ui.horizontal(|ui| {
             ui.add_space(16.0);
             egui::Frame::new()
-                .fill(theme::PANEL_BG)
+                .fill(theme::panel_bg())
                 .corner_radius(6.0)
-                .stroke(Stroke::new(1.0, theme::GRID_LINE))
+                .stroke(Stroke::new(1.0, theme::grid_line()))
                 .inner_margin(egui::Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.vertical(|ui| {
@@ -1692,7 +1692,7 @@ impl ReliabilityState {
                                     "✓ No se encontraron Pantallas Azules (BugCheck) ni archivos .dmp.",
                                 ))
                                 .size(11.5)
-                                .color(Color32::from_rgb(0x58, 0xd6, 0x8d)),
+                                .color(theme::success_color()),
                             );
                             return;
                         }
@@ -1710,8 +1710,8 @@ impl ReliabilityState {
                                     ui.end_row();
 
                                     for b in bsods.iter().take(15) {
-                                        ui.label(egui::RichText::new(&b.timestamp).monospace().size(11.0).color(theme::TEXT_DIM));
-                                        ui.label(egui::RichText::new(&b.stop_code).monospace().strong().size(11.5).color(theme::DANGER));
+                                        ui.label(egui::RichText::new(&b.timestamp).monospace().size(11.0).color(theme::text_dim()));
+                                        ui.label(egui::RichText::new(&b.stop_code).monospace().strong().size(11.5).color(theme::danger_color()));
                                         ui.label(egui::RichText::new(&b.stop_name).size(12.0)).on_hover_text(&b.message);
                                         ui.horizontal(|ui| {
                                             if ui
@@ -1753,7 +1753,7 @@ impl ReliabilityState {
                                 ))
                                 .size(12.0)
                                 .strong()
-                                .color(theme::ACCENT),
+                                .color(theme::accent_color()),
                             );
                             ui.add_space(4.0);
                             egui::Grid::new("rel_bsod_dumps_grid")
@@ -1776,12 +1776,12 @@ impl ReliabilityState {
                                             egui::RichText::new(format!("{sc} ({sn})"))
                                                 .monospace()
                                                 .size(11.0)
-                                                .color(if d.stop_code.is_some() { theme::DANGER } else { theme::TEXT_DIM }),
+                                                .color(if d.stop_code.is_some() { theme::danger_color() } else { theme::text_dim() }),
                                         );
                                         ui.label(
                                             egui::RichText::new(format!("{} KB • {}", d.size_kb, d.modified))
                                                 .size(11.0)
-                                                .color(theme::TEXT_DIM),
+                                                .color(theme::text_dim()),
                                         );
                                         ui.horizontal(|ui| {
                                             if let Some(code) = &d.stop_code
@@ -1829,7 +1829,7 @@ impl ReliabilityState {
                 egui::RichText::new(format!("{code} — {name}"))
                     .size(15.0)
                     .strong()
-                    .color(theme::DANGER),
+                    .color(theme::danger_color()),
             );
             ui.add_space(6.0);
             ui.label(
@@ -1839,11 +1839,11 @@ impl ReliabilityState {
                     "Causa probable y pasos recomendados (Microsoft):",
                 ))
                 .strong()
-                .color(theme::ACCENT),
+                .color(theme::accent_color()),
             );
             ui.add_space(4.0);
             egui::Frame::new()
-                .fill(theme::CONTENT_BG)
+                .fill(theme::content_bg())
                 .corner_radius(6.0)
                 .inner_margin(egui::Margin::symmetric(12, 10))
                 .show(ui, |ui| {
@@ -1869,7 +1869,7 @@ impl ReliabilityState {
                 if theme::fluent_button_ex(
                     ui,
                     "\u{E774}",
-                    Some(theme::ACCENT),
+                    Some(theme::accent_color()),
                     i18n::tr3("Abrir Documentação Microsoft", "Open Microsoft Docs", "Abrir Documentación Microsoft"),
                     true,
                     BtnKind::Primary,
@@ -1959,7 +1959,7 @@ fn draw_reliability_badge(p: &egui::Painter, center: Pos2, track_idx: usize, cou
             Align2::LEFT_CENTER,
             label,
             FontId::monospace(9.5),
-            theme::TEXT_DIM,
+            theme::text_dim(),
         );
     }
 }

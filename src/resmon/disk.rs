@@ -307,7 +307,7 @@ impl ResmonDiskState {
                 ui.label(
                     egui::RichText::new(format!("{} processos ativos", self.procs.len()))
                         .size(11.5)
-                        .color(theme::TEXT_DIM),
+                        .color(theme::text_dim()),
                 );
             },
         );
@@ -363,7 +363,7 @@ impl ResmonDiskState {
                 ui.label(
                     egui::RichText::new(format!("{} volumes", self.storage_items.len()))
                         .size(11.5)
-                        .color(theme::TEXT_DIM),
+                        .color(theme::text_dim()),
                 );
             },
         );
@@ -465,7 +465,7 @@ impl ResmonDiskState {
                             let row_bg = if is_checked {
                                 Color32::from_rgba_unmultiplied(96, 205, 255, 26)
                             } else if is_hovered {
-                                theme::NAV_HOVER
+                                theme::nav_hover()
                             } else if idx % 2 == 1 {
                                 Color32::from_rgba_unmultiplied(255, 255, 255, 4)
                             } else {
@@ -481,23 +481,23 @@ impl ResmonDiskState {
 
                             // Cell 1: Process Name
                             let c1 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[1], row_rect.top()), Pos2::new(row_rect.left() + xs[2], row_rect.bottom()));
-                            render_cell_text(ui, c1, &p.name, false, theme::TEXT, true);
+                            render_cell_text(ui, c1, &p.name, false, theme::text_color(), true);
 
                             // Cell 2: PID
                             let c2 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[2], row_rect.top()), Pos2::new(row_rect.left() + xs[3], row_rect.bottom()));
-                            render_cell_text(ui, c2, &p.pid.to_string(), true, theme::TEXT_DIM, false);
+                            render_cell_text(ui, c2, &p.pid.to_string(), true, theme::text_dim(), false);
 
                             // Cell 3: Leitura (B/s)
                             let c3 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[3], row_rect.top()), Pos2::new(row_rect.left() + xs[4], row_rect.bottom()));
-                            render_cell_text(ui, c3, &fmt_thousands(p.read_bps), true, theme::TEXT, false);
+                            render_cell_text(ui, c3, &fmt_thousands(p.read_bps), true, theme::text_color(), false);
 
                             // Cell 4: Gravação (B/s)
                             let c4 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[4], row_rect.top()), Pos2::new(row_rect.left() + xs[5], row_rect.bottom()));
-                            render_cell_text(ui, c4, &fmt_thousands(p.write_bps), true, theme::TEXT, false);
+                            render_cell_text(ui, c4, &fmt_thousands(p.write_bps), true, theme::text_color(), false);
 
                             // Cell 5: Total (B/s)
                             let c5 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[5], row_rect.top()), Pos2::new(row_rect.left() + xs[6], row_rect.bottom()));
-                            render_cell_text(ui, c5, &fmt_thousands(p.total_bps), true, theme::TEXT, true);
+                            render_cell_text(ui, c5, &fmt_thousands(p.total_bps), true, theme::text_color(), true);
 
                             render_resmon_proc_context_menu(
                                 &resp,
@@ -613,7 +613,7 @@ impl ResmonDiskState {
                             let is_hovered = resp.hovered();
 
                             let row_bg = if is_hovered {
-                                theme::NAV_HOVER
+                                theme::nav_hover()
                             } else if idx % 2 == 1 {
                                 Color32::from_rgba_unmultiplied(255, 255, 255, 4)
                             } else {
@@ -623,35 +623,35 @@ impl ResmonDiskState {
 
                             // Cell 0: Process Name
                             let c0 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[0], row_rect.top()), Pos2::new(row_rect.left() + xs[1], row_rect.bottom()));
-                            render_cell_text(ui, c0, &f.name, false, theme::TEXT, true);
+                            render_cell_text(ui, c0, &f.name, false, theme::text_color(), true);
 
                             // Cell 1: PID
                             let c1 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[1], row_rect.top()), Pos2::new(row_rect.left() + xs[2], row_rect.bottom()));
-                            render_cell_text(ui, c1, &f.pid.to_string(), true, theme::TEXT_DIM, false);
+                            render_cell_text(ui, c1, &f.pid.to_string(), true, theme::text_dim(), false);
 
                             // Cell 2: File Path
                             let c2 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[2], row_rect.top()), Pos2::new(row_rect.left() + xs[3], row_rect.bottom()));
-                            render_cell_text(ui, c2, &f.file_path, false, theme::TEXT_DIM, false);
+                            render_cell_text(ui, c2, &f.file_path, false, theme::text_dim(), false);
 
                             // Cell 3: Read B/s
                             let c3 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[3], row_rect.top()), Pos2::new(row_rect.left() + xs[4], row_rect.bottom()));
-                            render_cell_text(ui, c3, &fmt_thousands(f.read_bps), true, theme::TEXT, false);
+                            render_cell_text(ui, c3, &fmt_thousands(f.read_bps), true, theme::text_color(), false);
 
                             // Cell 4: Write B/s
                             let c4 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[4], row_rect.top()), Pos2::new(row_rect.left() + xs[5], row_rect.bottom()));
-                            render_cell_text(ui, c4, &fmt_thousands(f.write_bps), true, theme::TEXT, false);
+                            render_cell_text(ui, c4, &fmt_thousands(f.write_bps), true, theme::text_color(), false);
 
                             // Cell 5: Total B/s
                             let c5 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[5], row_rect.top()), Pos2::new(row_rect.left() + xs[6], row_rect.bottom()));
-                            render_cell_text(ui, c5, &fmt_thousands(f.total_bps), true, theme::TEXT, true);
+                            render_cell_text(ui, c5, &fmt_thousands(f.total_bps), true, theme::text_color(), true);
 
                             // Cell 6: Priority
                             let c6 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[6], row_rect.top()), Pos2::new(row_rect.left() + xs[7], row_rect.bottom()));
-                            render_cell_text(ui, c6, &f.priority, false, theme::TEXT_DIM, false);
+                            render_cell_text(ui, c6, &f.priority, false, theme::text_dim(), false);
 
                             // Cell 7: Response Time
                             let c7 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[7], row_rect.top()), Pos2::new(row_rect.left() + xs[8], row_rect.bottom()));
-                            render_cell_text(ui, c7, &f.response_time_ms.to_string(), true, theme::TEXT, false);
+                            render_cell_text(ui, c7, &f.response_time_ms.to_string(), true, theme::text_color(), false);
                         }
                     });
             });
@@ -689,7 +689,7 @@ impl ResmonDiskState {
                     let is_hovered = resp.hovered();
 
                     let row_bg = if is_hovered {
-                        theme::NAV_HOVER
+                        theme::nav_hover()
                     } else if idx % 2 == 1 {
                         Color32::from_rgba_unmultiplied(255, 255, 255, 4)
                     } else {
@@ -698,16 +698,16 @@ impl ResmonDiskState {
                     ui.painter_at(row_rect).rect_filled(row_rect, 0.0, row_bg);
 
                     let c0 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[0], row_rect.top()), Pos2::new(row_rect.left() + xs[1], row_rect.bottom()));
-                    render_cell_text(ui, c0, &it.logical_disk, false, theme::TEXT, true);
+                    render_cell_text(ui, c0, &it.logical_disk, false, theme::text_color(), true);
 
                     let c1 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[1], row_rect.top()), Pos2::new(row_rect.left() + xs[2], row_rect.bottom()));
-                    render_cell_text(ui, c1, &fmt_thousands(it.free_space_mb), true, theme::TEXT, false);
+                    render_cell_text(ui, c1, &fmt_thousands(it.free_space_mb), true, theme::text_color(), false);
 
                     let c2 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[2], row_rect.top()), Pos2::new(row_rect.left() + xs[3], row_rect.bottom()));
-                    render_cell_text(ui, c2, &fmt_thousands(it.total_space_mb), true, theme::TEXT, false);
+                    render_cell_text(ui, c2, &fmt_thousands(it.total_space_mb), true, theme::text_color(), false);
 
                     let c3 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[3], row_rect.top()), Pos2::new(row_rect.left() + xs[4], row_rect.bottom()));
-                    render_cell_text(ui, c3, &format!("{:.1}%", it.free_pct), true, theme::TEXT, true);
+                    render_cell_text(ui, c3, &format!("{:.1}%", it.free_pct), true, theme::text_color(), true);
                 }
             });
     }

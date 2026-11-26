@@ -433,10 +433,10 @@ fn render_autoruns_header(
         egui::vec2(table_w, header_h),
         Sense::hover(),
     );
-    ui.painter().rect_filled(hdr_rect, 0.0, theme::TITLE_BG);
+    ui.painter().rect_filled(hdr_rect, 0.0, theme::title_bg());
     ui.painter().line_segment(
         [hdr_rect.left_bottom(), hdr_rect.right_bottom()],
-        Stroke::new(1.0, theme::GRID_LINE),
+        Stroke::new(1.0, theme::grid_line()),
     );
 
     let default_widths = [340.0, 260.0, 200.0, 360.0, 170.0, 110.0];
@@ -455,7 +455,7 @@ fn render_autoruns_header(
             egui::Align2::LEFT_CENTER,
             crate::i18n::t_dyn(titles[i]).as_ref(),
             FontId::proportional(12.0),
-            theme::TEXT_DIM,
+            theme::text_dim(),
         );
 
         if i < 5 {
@@ -469,7 +469,7 @@ fn render_autoruns_header(
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                 ui.painter().line_segment(
                     [Pos2::new(div_x, hdr_rect.top()), Pos2::new(div_x, hdr_rect.bottom())],
-                    Stroke::new(2.0, theme::ACCENT),
+                    Stroke::new(2.0, theme::accent_color()),
                 );
             } else {
                 ui.painter().line_segment(
@@ -529,14 +529,27 @@ fn render_autorun_item_row(
         Sense::click(),
     );
 
+    let light = theme::is_light_theme();
     let row_bg = if is_selected {
-        Color32::from_rgba_unmultiplied(0, 120, 212, 110)
+        if light {
+            Color32::from_rgba_unmultiplied(0, 103, 192, 42)
+        } else {
+            Color32::from_rgba_unmultiplied(0, 120, 212, 110)
+        }
     } else if item.file_missing {
-        Color32::from_rgba_unmultiplied(120, 100, 10, 100)
+        if light {
+            Color32::from_rgb(0xff, 0xf4, 0xce)
+        } else {
+            Color32::from_rgba_unmultiplied(120, 100, 10, 100)
+        }
     } else if !item.is_verified {
-        Color32::from_rgba_unmultiplied(110, 25, 25, 100)
+        if light {
+            Color32::from_rgb(0xfd, 0xe7, 0xe9)
+        } else {
+            Color32::from_rgba_unmultiplied(110, 25, 25, 100)
+        }
     } else if row_resp.hovered() {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 15)
+        theme::nav_hover()
     } else {
         Color32::TRANSPARENT
     };
@@ -548,7 +561,7 @@ fn render_autorun_item_row(
         ui.painter().rect_stroke(
             row_rect,
             2.0,
-            Stroke::new(1.0, theme::ACCENT),
+            Stroke::new(1.0, theme::accent_color()),
             egui::StrokeKind::Inside,
         );
     }
@@ -629,11 +642,11 @@ fn render_autorun_item_row(
     ui.painter().rect_stroke(
         chk_rect,
         2.0,
-        Stroke::new(1.0, theme::TEXT_DIM),
+        Stroke::new(1.0, theme::text_dim()),
         egui::StrokeKind::Inside,
     );
     if item.enabled {
-        ui.painter().rect_filled(chk_rect.shrink(2.0), 1.0, theme::ACCENT);
+        ui.painter().rect_filled(chk_rect.shrink(2.0), 1.0, theme::accent_color());
         ui.painter().text(
             chk_rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -664,30 +677,48 @@ fn render_autorun_item_row(
             egui::Align2::CENTER_CENTER,
             "\u{E756}",
             FontId::proportional(13.0),
-            theme::TEXT_DIM,
+            theme::text_dim(),
         );
     }
 
     let (entry_color, desc_color, pub_color, path_color) = if item.file_missing {
-        (
-            Color32::from_rgb(250, 220, 85),
-            Color32::from_rgb(220, 200, 90),
-            Color32::from_rgb(230, 200, 80),
-            Color32::from_rgb(255, 230, 100),
-        )
+        if light {
+            (
+                Color32::from_rgb(0x5c, 0x43, 0x00),
+                Color32::from_rgb(0x6e, 0x52, 0x00),
+                Color32::from_rgb(0x7a, 0x59, 0x00),
+                Color32::from_rgb(0x5c, 0x43, 0x00),
+            )
+        } else {
+            (
+                Color32::from_rgb(250, 220, 85),
+                Color32::from_rgb(220, 200, 90),
+                Color32::from_rgb(230, 200, 80),
+                Color32::from_rgb(255, 230, 100),
+            )
+        }
     } else if !item.is_verified {
-        (
-            Color32::from_rgb(255, 140, 140),
-            Color32::from_rgb(220, 170, 170),
-            Color32::from_rgb(255, 110, 110),
-            Color32::from_rgb(230, 180, 180),
-        )
+        if light {
+            (
+                Color32::from_rgb(0x7a, 0x11, 0x11),
+                Color32::from_rgb(0x6b, 0x1d, 0x1d),
+                Color32::from_rgb(0x9e, 0x15, 0x15),
+                Color32::from_rgb(0x6b, 0x1d, 0x1d),
+            )
+        } else {
+            (
+                Color32::from_rgb(255, 140, 140),
+                Color32::from_rgb(220, 170, 170),
+                Color32::from_rgb(255, 110, 110),
+                Color32::from_rgb(230, 180, 180),
+            )
+        }
     } else {
         (
-            theme::TEXT,
-            theme::TEXT_DIM,
-            theme::TEXT,
-            theme::TEXT_DIM,
+            theme::text_color(),
+            theme::text_dim(),
+            theme::text_color(),
+            theme::text_dim(),
         )
     };
 
@@ -771,7 +802,7 @@ fn render_autorun_item_row(
         egui::Align2::LEFT_CENTER,
         &text4,
         font_sub.clone(),
-        theme::TEXT_DIM,
+        theme::text_dim(),
     );
 
     // 5. VirusTotal (clipped strictly to Col 5, clickable to open VirusTotal report)
@@ -788,18 +819,18 @@ fn render_autorun_item_row(
                 let color = match &r {
                     crate::virustotal::VtScanResult::Clean { .. } => Color32::from_rgb(46, 204, 113),
                     crate::virustotal::VtScanResult::Detected { .. } => Color32::from_rgb(231, 76, 60),
-                    crate::virustotal::VtScanResult::Scanning | crate::virustotal::VtScanResult::Queued => theme::ACCENT,
-                    _ => theme::TEXT_DIM,
+                    crate::virustotal::VtScanResult::Scanning | crate::virustotal::VtScanResult::Queued => theme::accent_color(),
+                    _ => theme::text_dim(),
                 };
                 let sha = r.sha256().map(str::to_string);
                 (r.display_text(), color, sha)
             } else if vt.is_active() {
-                ("Na fila...".to_string(), theme::ACCENT, None)
+                ("Na fila...".to_string(), theme::accent_color(), None)
             } else {
-                ("-".to_string(), theme::TEXT_DIM, None)
+                ("-".to_string(), theme::text_dim(), None)
             }
         } else {
-            ("-".to_string(), theme::TEXT_DIM, None)
+            ("-".to_string(), theme::text_dim(), None)
         };
     let p5 = ui.painter().with_clip_rect(cr5.shrink2(egui::vec2(2.0, 0.0)));
     let text5 = crate::procs::ellipsize(ui, &vt_text, &font_sub, (cr5.width() - 14.0).max(10.0));
@@ -880,7 +911,7 @@ impl LogonState {
                 ui.label(
                     egui::RichText::new("Carregando entradas de Logon...")
                         .size(14.0)
-                        .color(theme::TEXT_DIM),
+                        .color(theme::text_dim()),
                 );
             });
             return;
@@ -933,7 +964,7 @@ impl LogonState {
             let ms_btn = theme::fluent_button_ex(
                 ui,
                 "\u{E71E}",
-                if self.hide_microsoft { Some(theme::ACCENT) } else { None },
+                if self.hide_microsoft { Some(theme::accent_color()) } else { None },
                 if self.hide_microsoft { "Ocultar Microsoft [Ativo]" } else { "Ocultar Microsoft [Ctrl+Shift+M]" },
                 true,
                 if self.hide_microsoft { theme::BtnKind::Primary } else { theme::BtnKind::Normal },
@@ -1326,7 +1357,7 @@ impl ScheduledTasksState {
                 ui.label(
                     egui::RichText::new("Carregando tarefas agendadas...")
                         .size(14.0)
-                        .color(theme::TEXT_DIM),
+                        .color(theme::text_dim()),
                 );
             });
             return;
@@ -1379,7 +1410,7 @@ impl ScheduledTasksState {
             let ms_btn = theme::fluent_button_ex(
                 ui,
                 "\u{E71E}",
-                if self.hide_microsoft { Some(theme::ACCENT) } else { None },
+                if self.hide_microsoft { Some(theme::accent_color()) } else { None },
                 if self.hide_microsoft { "Ocultar Microsoft [Ativo]" } else { "Ocultar Microsoft [Ctrl+Shift+M]" },
                 true,
                 if self.hide_microsoft { theme::BtnKind::Primary } else { theme::BtnKind::Normal },
@@ -1637,11 +1668,11 @@ fn render_autorun_bottom_panel(
         egui::vec2(ui.available_width(), panel_h),
         Sense::hover(),
     );
-    ui.painter().rect_filled(panel_rect, 4.0, theme::TITLE_BG);
+    ui.painter().rect_filled(panel_rect, 4.0, theme::title_bg());
     ui.painter().rect_stroke(
         panel_rect,
         4.0,
-        Stroke::new(1.0, theme::GRID_LINE),
+        Stroke::new(1.0, theme::grid_line()),
         egui::StrokeKind::Inside,
     );
 
@@ -1663,7 +1694,7 @@ fn render_autorun_bottom_panel(
             egui::Align2::CENTER_CENTER,
             "\u{E756}",
             FontId::proportional(26.0),
-            theme::TEXT_DIM,
+            theme::text_dim(),
         );
     }
 
@@ -1677,7 +1708,7 @@ fn render_autorun_bottom_panel(
         egui::Align2::LEFT_TOP,
         &item.entry_name,
         FontId::proportional(13.0),
-        theme::TEXT,
+        theme::text_color(),
     );
 
     // Line 2: Description
@@ -1691,12 +1722,12 @@ fn render_autorun_bottom_panel(
         egui::Align2::LEFT_TOP,
         &desc_str,
         FontId::proportional(12.0),
-        theme::TEXT_DIM,
+        theme::text_dim(),
     );
 
     // Line 3: Publisher
     let pub_color = if item.is_verified {
-        theme::ACCENT
+        theme::accent_color()
     } else {
         Color32::from_rgb(255, 120, 120)
     };
@@ -1717,7 +1748,7 @@ fn render_autorun_bottom_panel(
     let path_color = if item.file_missing {
         Color32::from_rgb(250, 220, 85)
     } else {
-        theme::TEXT_DIM
+        theme::text_dim()
     };
     ui.painter().text(
         Pos2::new(left_x, top_y + 54.0),
@@ -1736,7 +1767,7 @@ fn render_autorun_bottom_panel(
         egui::Align2::LEFT_TOP,
         format!("Tamanho:  {}", item.file_size_str),
         FontId::proportional(11.5),
-        theme::TEXT,
+        theme::text_color(),
     );
 
     // Time
@@ -1745,7 +1776,7 @@ fn render_autorun_bottom_panel(
         egui::Align2::LEFT_TOP,
         format!("Data:        {}", item.timestamp_str),
         FontId::proportional(11.5),
-        theme::TEXT,
+        theme::text_color(),
     );
 
     // Version
@@ -1754,7 +1785,7 @@ fn render_autorun_bottom_panel(
         egui::Align2::LEFT_TOP,
         format!("Versão:    {}", item.file_version),
         FontId::proportional(11.5),
-        theme::TEXT,
+        theme::text_color(),
     );
 
     // VirusTotal
@@ -1772,7 +1803,7 @@ fn render_autorun_bottom_panel(
         egui::Align2::LEFT_TOP,
         format!("VT:           {vt_status}"),
         FontId::proportional(11.5),
-        theme::TEXT_DIM,
+        theme::text_dim(),
     );
 }
 

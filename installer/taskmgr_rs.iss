@@ -1,6 +1,6 @@
 ; TaskMgr Rs — Inno Setup 6 Installer Script
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.0"
+  #define MyAppVersion "1.2.1"
 #endif
 
 [Setup]

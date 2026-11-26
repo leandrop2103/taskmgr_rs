@@ -90,12 +90,15 @@ fn current_hms() -> String {
 }
 
 impl ProcessEventsState {
-    pub fn update(&mut self, sys: &System) {
+    /// Updates process lifecycle events and returns the name/path of a newly launched
+    /// process from a sensitive directory (`%TEMP%`, `Downloads`, `Users\Public`) if detected.
+    pub fn update(&mut self, sys: &System) -> Option<String> {
         if self.paused {
-            return;
+            return None;
         }
         let now = Instant::now();
         let ts = current_hms();
+        let mut suspicious_alert: Option<String> = None;
 
         let mut current_pids: HashMap<u32, TrackedProc> = HashMap::with_capacity(sys.processes().len());
         for (&pid_s, p) in sys.processes() {
@@ -133,12 +136,15 @@ impl ProcessEventsState {
         if !self.initialized {
             self.tracked = current_pids;
             self.initialized = true;
-            return;
+            return None;
         }
 
         // Detect newly started processes
         for (&pid, info) in &current_pids {
             if !self.tracked.contains_key(&pid) {
+                if info.suspicious_path && suspicious_alert.is_none() {
+                    suspicious_alert = Some(format!("{} (PID {pid}) — {}", info.name, info.path));
+                }
                 self.push_event(ProcessEvent {
                     timestamp: ts.clone(),
                     kind: EventKind::Started,
@@ -177,6 +183,7 @@ impl ProcessEventsState {
                 });
             }
         }
+        suspicious_alert
     }
 
     fn push_event(&mut self, ev: ProcessEvent) {
@@ -223,7 +230,7 @@ impl ProcessEventsState {
 
         // Top command bar
         egui::Frame::new()
-            .fill(theme::TITLE_BG)
+            .fill(theme::title_bg())
             .inner_margin(egui::Margin::symmetric(16, 10))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -255,7 +262,7 @@ impl ProcessEventsState {
                         if theme::fluent_button_ex(
                             ui,
                             if self.paused { "\u{E768}" } else { "\u{E769}" },
-                            Some(theme::ACCENT),
+                            Some(theme::accent_color()),
                             pause_lbl,
                             true,
                             if self.paused { BtnKind::Eco } else { BtnKind::Normal },
@@ -270,7 +277,7 @@ impl ProcessEventsState {
 
         // Filter bar
         egui::Frame::new()
-            .fill(theme::PANEL_BG)
+            .fill(theme::panel_bg())
             .inner_margin(egui::Margin::symmetric(16, 8))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -305,7 +312,7 @@ impl ProcessEventsState {
                                 i18n::tr3("eventos", "events", "eventos")
                             ))
                             .size(11.5)
-                            .color(theme::TEXT_DIM),
+                            .color(theme::text_dim()),
                         );
                     });
                 });
@@ -359,7 +366,7 @@ impl ProcessEventsState {
 
         let (hdr_rect, _) = ui.allocate_exact_size(egui::vec2(avail_w, 26.0), Sense::hover());
         let hp = ui.painter_at(hdr_rect);
-        hp.rect_filled(hdr_rect, 0.0, theme::PANEL_BG);
+        hp.rect_filled(hdr_rect, 0.0, theme::panel_bg());
         let font_hdr = FontId::proportional(12.0);
         for (c, title) in headers.iter().enumerate() {
             hp.text(
@@ -367,12 +374,12 @@ impl ProcessEventsState {
                 Align2::LEFT_CENTER,
                 *title,
                 font_hdr.clone(),
-                theme::TEXT_DIM,
+                theme::text_dim(),
             );
         }
         hp.line_segment(
             [hdr_rect.left_bottom(), hdr_rect.right_bottom()],
-            Stroke::new(1.0, theme::GRID_LINE),
+            Stroke::new(1.0, theme::grid_line()),
         );
 
         let font_row = FontId::proportional(12.0);
@@ -388,11 +395,11 @@ impl ProcessEventsState {
                         ui.allocate_exact_size(egui::vec2(avail_w, 24.0), Sense::click());
                     let selected = self.selected_idx == Some(ev_idx);
                     let bg = if selected {
-                        theme::NAV_SELECTED
+                        theme::nav_selected()
                     } else if ev.suspicious_path {
                         Color32::from_rgba_unmultiplied(0xff, 0x98, 0x00, 22)
                     } else if resp.hovered() {
-                        theme::NAV_HOVER
+                        theme::nav_hover()
                     } else if row_pos % 2 == 1 {
                         Color32::from_rgba_unmultiplied(255, 255, 255, 4)
                     } else {
@@ -411,7 +418,7 @@ impl ProcessEventsState {
                     let (ev_lbl, ev_col) = match ev.kind {
                         EventKind::Started => (
                             i18n::tr3("● Iniciado", "● Started", "● Iniciado"),
-                            Color32::from_rgb(0x58, 0xd6, 0x8d),
+                            theme::success_color(),
                         ),
                         EventKind::Exited => (
                             i18n::tr3("■ Encerrado", "■ Exited", "■ Finalizado"),
@@ -430,17 +437,17 @@ impl ProcessEventsState {
                     let name_col = if ev.suspicious_path {
                         Color32::from_rgb(0xff, 0xb7, 0x4d)
                     } else {
-                        theme::TEXT
+                        theme::text_color()
                     };
 
                     let cells: [(&str, Color32, bool); 7] = [
-                        (&ev.timestamp, theme::TEXT_DIM, true),
+                        (&ev.timestamp, theme::text_dim(), true),
                         (ev_lbl, ev_col, false),
-                        (&ev.pid.to_string(), theme::TEXT_DIM, true),
-                        (&ev.ppid.to_string(), theme::TEXT_DIM, true),
+                        (&ev.pid.to_string(), theme::text_dim(), true),
+                        (&ev.ppid.to_string(), theme::text_dim(), true),
                         (&ev.name, name_col, false),
-                        (&dur_str, theme::TEXT_DIM, true),
-                        (detail, theme::TEXT_DIM, false),
+                        (&dur_str, theme::text_dim(), true),
+                        (detail, theme::text_dim(), false),
                     ];
                     let y = rect.center().y;
                     let x0 = rect.left();

@@ -154,6 +154,7 @@ struct HwSnapshot {
 }
 
 type TempScanSlot = Arc<Mutex<Option<Vec<(u64, usize)>>>>;
+type FolderScanSlot = Arc<Mutex<Option<Vec<(String, PathBuf, u64)>>>>;
 
 pub struct HardwareHealthState {
     shared: Arc<Mutex<HwSnapshot>>,
@@ -164,6 +165,10 @@ pub struct HardwareHealthState {
     pub last_clean_msg: Option<String>,
     pub browser_notice: Option<String>,
     pub confirm_close_browsers: Option<Vec<(&'static str, String)>>, // (exe_name, label)
+    pub folder_scan_root: String,
+    pub folder_results: Vec<(String, PathBuf, u64)>,
+    folder_scan_shared: FolderScanSlot,
+    pub scanning_folders: bool,
     pub initialized: bool,
 }
 
@@ -385,6 +390,10 @@ impl Default for HardwareHealthState {
             last_clean_msg: None,
             browser_notice: None,
             confirm_close_browsers: None,
+            folder_scan_root: std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users".to_string()),
+            folder_results: Vec::new(),
+            folder_scan_shared: Arc::new(Mutex::new(None)),
+            scanning_folders: false,
             initialized: false,
         }
     }
@@ -670,6 +679,41 @@ impl HardwareHealthState {
         )
     }
 
+    pub fn scan_largest_folders(&mut self) {
+        if self.scanning_folders {
+            return;
+        }
+        let root = PathBuf::from(self.folder_scan_root.trim());
+        if !root.is_dir() {
+            return;
+        }
+        self.scanning_folders = true;
+        let slot = Arc::clone(&self.folder_scan_shared);
+        std::thread::Builder::new()
+            .name("taskmgr-folder-scan".into())
+            .spawn(move || {
+                let mut rows: Vec<(String, PathBuf, u64)> = Vec::new();
+                if let Ok(rd) = std::fs::read_dir(&root) {
+                    for entry in rd.flatten() {
+                        let p = entry.path();
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if p.is_dir() {
+                            let (bytes, _) = dir_size_limited(&p, 0);
+                            rows.push((name, p, bytes));
+                        } else if let Ok(meta) = entry.metadata() {
+                            rows.push((name, p, meta.len()));
+                        }
+                    }
+                }
+                rows.sort_by_key(|r| std::cmp::Reverse(r.2));
+                rows.truncate(15);
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(rows);
+                }
+            })
+            .ok();
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, toast: &mut Option<String>) {
         if !self.initialized {
             self.reload();
@@ -683,12 +727,18 @@ impl HardwareHealthState {
             }
             self.scanning_temp = false;
         }
+        if let Ok(mut g) = self.folder_scan_shared.lock()
+            && let Some(rows) = g.take()
+        {
+            self.folder_results = rows;
+            self.scanning_folders = false;
+        }
 
         let snap = self.shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
         // Header
         egui::Frame::new()
-            .fill(theme::TITLE_BG)
+            .fill(theme::title_bg())
             .inner_margin(egui::Margin::symmetric(16, 10))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -705,7 +755,7 @@ impl HardwareHealthState {
                         if theme::fluent_button_ex(
                             ui,
                             "\u{E72C}",
-                            Some(theme::ACCENT),
+                            Some(theme::accent_color()),
                             if snap.loading { "Consultando..." } else { "Atualizar" },
                             !snap.loading,
                             BtnKind::Primary,
@@ -731,9 +781,9 @@ impl HardwareHealthState {
 
                         // Card 1: S.M.A.R.T. Disks & Thermal
                         egui::Frame::new()
-                            .fill(theme::PANEL_BG)
+                            .fill(theme::panel_bg())
                             .corner_radius(8.0)
-                            .stroke(Stroke::new(1.0, theme::GRID_LINE))
+                            .stroke(Stroke::new(1.0, theme::grid_line()))
                             .inner_margin(egui::Margin::symmetric(16, 12))
                             .show(ui, |ui| {
                                 ui.set_min_width(avail_w - 32.0);
@@ -746,14 +796,14 @@ impl HardwareHealthState {
                                         ))
                                         .size(14.5)
                                         .strong()
-                                        .color(theme::ACCENT),
+                                        .color(theme::accent_color()),
                                     );
                                     if let Some(tc) = snap.thermal_c {
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                             ui.label(
                                                 egui::RichText::new(format!("🌡 Zona Térmica ACPI: {tc:.1} °C"))
                                                     .size(12.0)
-                                                    .color(if tc >= 80.0 { theme::DANGER } else { theme::TEXT_DIM }),
+                                                    .color(if tc >= 80.0 { theme::danger_color() } else { theme::text_dim() }),
                                             );
                                         });
                                     }
@@ -771,7 +821,7 @@ impl HardwareHealthState {
                                             "Run as Administrator to read S.M.A.R.T. drive telemetry.",
                                             "Ejecuta como Administrador para leer los contadores S.M.A.R.T.",
                                         ))
-                                        .color(theme::TEXT_DIM),
+                                        .color(theme::text_dim()),
                                     );
                                 } else {
                                     egui::Grid::new("smart_disks_grid")
@@ -789,25 +839,25 @@ impl HardwareHealthState {
 
                                             for d in &snap.disks {
                                                 let h_col = if d.health_status.eq_ignore_ascii_case("Healthy") {
-                                                    Color32::from_rgb(0x58, 0xd6, 0x8d)
+                                                    theme::success_color()
                                                 } else {
-                                                    theme::DANGER
+                                                    theme::danger_color()
                                                 };
                                                 let t_str = d.temp_c.map(|t| format!("{t} °C")).unwrap_or_else(|| "—".into());
                                                 let t_col = match d.temp_c {
-                                                    Some(t) if t >= 60 => theme::DANGER,
+                                                    Some(t) if t >= 60 => theme::danger_color(),
                                                     Some(t) if t >= 50 => Color32::from_rgb(0xfc, 0xc4, 0x19),
-                                                    _ => theme::TEXT,
+                                                    _ => theme::text_color(),
                                                 };
                                                 let wear_str = d.wear_pct.map(|w| format!("{w}%")).unwrap_or_else(|| "—".into());
                                                 let poh_str = d.power_on_hours.map(|h| format!("{h} h")).unwrap_or_else(|| "—".into());
 
                                                 ui.label(&d.friendly_name);
-                                                ui.label(egui::RichText::new(&d.media_type).color(theme::TEXT_DIM));
+                                                ui.label(egui::RichText::new(&d.media_type).color(theme::text_dim()));
                                                 ui.label(egui::RichText::new(&d.health_status).color(h_col).strong());
                                                 ui.label(egui::RichText::new(t_str).monospace().color(t_col));
                                                 ui.label(egui::RichText::new(wear_str).monospace());
-                                                ui.label(egui::RichText::new(poh_str).monospace().color(theme::TEXT_DIM));
+                                                ui.label(egui::RichText::new(poh_str).monospace().color(theme::text_dim()));
                                                 ui.label(egui::RichText::new(format!("{} / {}", d.read_errors, d.write_errors)).monospace());
                                                 ui.end_row();
                                             }
@@ -819,9 +869,9 @@ impl HardwareHealthState {
 
                         // Card 2: Power Plan Switcher & Battery Health
                         egui::Frame::new()
-                            .fill(theme::PANEL_BG)
+                            .fill(theme::panel_bg())
                             .corner_radius(8.0)
-                            .stroke(Stroke::new(1.0, theme::GRID_LINE))
+                            .stroke(Stroke::new(1.0, theme::grid_line()))
                             .inner_margin(egui::Margin::symmetric(16, 12))
                             .show(ui, |ui| {
                                 ui.set_min_width(avail_w - 32.0);
@@ -833,7 +883,7 @@ impl HardwareHealthState {
                                     ))
                                     .size(14.5)
                                     .strong()
-                                    .color(theme::ACCENT),
+                                    .color(theme::accent_color()),
                                 );
                                 ui.add_space(8.0);
                                 ui.horizontal_wrapped(|ui| {
@@ -848,7 +898,7 @@ impl HardwareHealthState {
                                         if theme::fluent_button_ex(
                                             ui,
                                             if active { "\u{E73E}" } else { "\u{E945}" },
-                                            Some(if active { Color32::from_rgb(0x58, 0xd6, 0x8d) } else { theme::ACCENT }),
+                                            Some(if active { theme::success_color() } else { theme::accent_color() }),
                                             lbl,
                                             true,
                                             if active { BtnKind::Eco } else { BtnKind::Normal },
@@ -910,7 +960,7 @@ impl HardwareHealthState {
                                             "PC de escritorio (sin batería detectada).",
                                         ))
                                         .size(12.0)
-                                        .color(theme::TEXT_DIM),
+                                        .color(theme::text_dim()),
                                     );
                                 }
                             });
@@ -919,9 +969,9 @@ impl HardwareHealthState {
 
                         // Card 3: Safe Temp & Cache Cleaner
                         egui::Frame::new()
-                            .fill(theme::PANEL_BG)
+                            .fill(theme::panel_bg())
                             .corner_radius(8.0)
-                            .stroke(Stroke::new(1.0, theme::GRID_LINE))
+                            .stroke(Stroke::new(1.0, theme::grid_line()))
                             .inner_margin(egui::Margin::symmetric(16, 12))
                             .show(ui, |ui| {
                                 ui.set_min_width(avail_w - 32.0);
@@ -934,7 +984,7 @@ impl HardwareHealthState {
                                         ))
                                         .size(14.5)
                                         .strong()
-                                        .color(theme::ACCENT),
+                                        .color(theme::accent_color()),
                                     );
                                     if self.scanning_temp {
                                         ui.spinner();
@@ -960,7 +1010,7 @@ impl HardwareHealthState {
                                             ))
                                             .size(12.5)
                                             .strong()
-                                            .color(theme::TEXT_DIM),
+                                            .color(theme::text_dim()),
                                         );
                                         ui.add_space(2.0);
                                     }
@@ -1008,7 +1058,7 @@ impl HardwareHealthState {
                                                         target.files
                                                     ))
                                                     .font(FontId::monospace(11.5))
-                                                    .color(theme::TEXT_DIM),
+                                                    .color(theme::text_dim()),
                                                 );
                                             });
                                             if target.enabled {
@@ -1064,8 +1114,181 @@ impl HardwareHealthState {
                                     ui.label(
                                         egui::RichText::new(format!("✓ {msg}"))
                                             .size(12.0)
-                                            .color(Color32::from_rgb(0x58, 0xd6, 0x8d)),
+                                            .color(theme::success_color()),
                                     );
+                                }
+                            });
+
+                        ui.add_space(12.0);
+
+                        // Card 4: Windows Quick Repair Tools (closes the BSOD diagnostic loop)
+                        egui::Frame::new()
+                            .fill(theme::panel_bg())
+                            .corner_radius(8.0)
+                            .stroke(Stroke::new(1.0, theme::grid_line()))
+                            .inner_margin(egui::Margin::symmetric(16, 12))
+                            .show(ui, |ui| {
+                                ui.set_min_width(avail_w - 32.0);
+                                ui.label(
+                                    egui::RichText::new(i18n::tr3(
+                                        "Ferramentas de Reparo Rápido do Windows (SFC / DISM / RAM / Rede)",
+                                        "Windows Quick Repair Tools (SFC / DISM / RAM / Network)",
+                                        "Herramientas de Reparación Rápida de Windows (SFC / DISM / RAM / Red)",
+                                    ))
+                                    .size(14.5)
+                                    .strong()
+                                    .color(theme::accent_color()),
+                                );
+                                ui.label(
+                                    egui::RichText::new(i18n::tr3(
+                                        "Execute os comandos oficiais recomendados pela Microsoft para corrigir arquivos corrompidos, BSODs e falhas de rede.",
+                                        "Run official Microsoft repair commands to fix corrupted system files, BSODs, and network issues.",
+                                        "Ejecuta los comandos oficiales de Microsoft para reparar archivos corruptos, BSOD y fallos de red.",
+                                    ))
+                                    .size(12.0)
+                                    .color(theme::text_dim()),
+                                );
+                                ui.add_space(8.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if theme::fluent_button_ex(
+                                        ui,
+                                        "\u{E90F}",
+                                        Some(theme::accent_color()),
+                                        "SFC (sfc /scannow)",
+                                        true,
+                                        BtnKind::Primary,
+                                    )
+                                    .clicked()
+                                    {
+                                        let _ = crate::native::run_command_ex("cmd.exe /k sfc /scannow", true);
+                                        *toast = Some("Iniciado: sfc /scannow (terminal elevado).".into());
+                                    }
+                                    if theme::fluent_button(
+                                        ui,
+                                        "\u{E770}",
+                                        "DISM (/RestoreHealth)",
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        let _ = crate::native::run_command_ex(
+                                            "cmd.exe /k DISM /Online /Cleanup-Image /RestoreHealth",
+                                            true,
+                                        );
+                                        *toast = Some("Iniciado: DISM /RestoreHealth (terminal elevado).".into());
+                                    }
+                                    if theme::fluent_button(
+                                        ui,
+                                        "\u{E964}",
+                                        i18n::tr3("Diagnóstico de RAM (mdsched)", "RAM Diagnostic (mdsched)", "Diagnóstico de RAM (mdsched)"),
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        let _ = crate::native::run_command_ex("mdsched.exe", true);
+                                        *toast = Some("Aberto: Diagnóstico de Memória do Windows.".into());
+                                    }
+                                    if theme::fluent_button(
+                                        ui,
+                                        "\u{E774}",
+                                        i18n::tr3("Resetar Rede (Winsock + DNS)", "Reset Network (Winsock + DNS)", "Restablecer Red (Winsock + DNS)"),
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        let _ = crate::native::run_command_ex(
+                                            "cmd.exe /k netsh winsock reset & netsh int ip reset & ipconfig /flushdns",
+                                            true,
+                                        );
+                                        *toast = Some("Executado Reset de Rede (Winsock + IP + Flush DNS).".into());
+                                    }
+                                });
+                            });
+
+                        ui.add_space(12.0);
+
+                        // Card 5: Top 15 Largest Folders Analyzer (Mini TreeSize)
+                        egui::Frame::new()
+                            .fill(theme::panel_bg())
+                            .corner_radius(8.0)
+                            .stroke(Stroke::new(1.0, theme::grid_line()))
+                            .inner_margin(egui::Margin::symmetric(16, 12))
+                            .show(ui, |ui| {
+                                ui.set_min_width(avail_w - 32.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(i18n::tr3(
+                                            "Analisador de Espaço por Pasta (Top 15 Maiores Pastas)",
+                                            "Folder Space Analyzer (Top 15 Largest Folders)",
+                                            "Analizador de Espacio por Carpeta (Top 15 Más Grandes)",
+                                        ))
+                                        .size(14.5)
+                                        .strong()
+                                        .color(theme::accent_color()),
+                                    );
+                                    if self.scanning_folders {
+                                        ui.spinner();
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.folder_scan_root)
+                                            .desired_width(260.0)
+                                            .hint_text(r"C:\Users"),
+                                    );
+                                    if theme::fluent_button_ex(
+                                        ui,
+                                        "\u{E721}",
+                                        Some(theme::accent_color()),
+                                        if self.scanning_folders { "Analisando..." } else { "Analisar Pasta" },
+                                        !self.scanning_folders,
+                                        BtnKind::Primary,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.scan_largest_folders();
+                                    }
+                                    for preset in [r"C:\", r"C:\Users", r"C:\Program Files", r"C:\ProgramData"] {
+                                        if ui.small_button(preset).clicked() {
+                                            self.folder_scan_root = preset.to_string();
+                                            self.scan_largest_folders();
+                                        }
+                                    }
+                                });
+
+                                if !self.folder_results.is_empty() {
+                                    ui.add_space(8.0);
+                                    let max_b = self.folder_results.first().map(|r| r.2).unwrap_or(1).max(1);
+                                    for (name, path, bytes) in &self.folder_results {
+                                        let frac = (*bytes as f32 / max_b as f32).clamp(0.02, 1.0);
+                                        ui.horizontal(|ui| {
+                                            let bar_w = 130.0;
+                                            let (bar_rect, _) = ui.allocate_exact_size(
+                                                egui::vec2(bar_w, 14.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(
+                                                bar_rect,
+                                                3.0,
+                                                Color32::from_rgba_unmultiplied(128, 128, 128, 40),
+                                            );
+                                            let fill_rect = egui::Rect::from_min_size(
+                                                bar_rect.min,
+                                                egui::vec2(bar_w * frac, 14.0),
+                                            );
+                                            ui.painter().rect_filled(fill_rect, 3.0, theme::accent_color());
+                                            ui.label(
+                                                egui::RichText::new(format!("{:>9}", fmt_bytes_mb(*bytes)))
+                                                    .font(FontId::monospace(11.5))
+                                                    .strong(),
+                                            );
+                                            let path_s = path.to_string_lossy().into_owned();
+                                            if ui.link(name).on_hover_text(&path_s).clicked() {
+                                                let _ = crate::native::run_command(&path_s);
+                                            }
+                                        });
+                                    }
                                 }
                             });
                     });

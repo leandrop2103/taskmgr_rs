@@ -57,14 +57,16 @@ O TaskMgr Rs é compilado com **CRT estático (`+crt-static`)** e zero dependên
 - **SmartTrim:** Libera memória RAM em 1 clique pela barra superior, Mini-Monitor ou ícone da bandeja do sistema.
 - **Regras Persistentes (`%APPDATA%\TaskMgrRs\process_rules.tsv`):** Prioridade de CPU, E/S de disco, Memória, Afinidade P-Core/E-Core, EcoQoS, **Modo Jogo Automático** (alterna automaticamente o Plano de Energia do Windows para Alto Desempenho via `powrprof.dll` e restaura ao fechar) e **Instance Balancer** (limite máximo de instâncias simultâneas).
 
-### 3. Monitor de Recursos (ResMon) e Monitor de Confiabilidade (`perfmon /rel`)
-- **ResMon (Memória, Disco e Rede):** Osciloscópios de 60s, Drivers de Kernel (Ring 0), conexões TCP/UDP ativas com **Bloqueio em 1 clique no Firewall do Windows** e **Consulta Whois/Geo de IP**, limpeza de cache DNS e inspetor do arquivo `hosts`.
-- **Monitor de Confiabilidade (`perfmon /rel`):** Consulta os dados reais do Windows (`Win32_ReliabilityStabilityMetrics` e `Win32_ReliabilityRecords`), exibe o **gráfico de Estabilidade (1 a 10)** alinhado às 5 faixas oficiais (*Falhas de aplicativo*, *Falhas do Windows*, *Falhas diversas*, *Avisos* e *Informações*), visão por **Dias ou Semanas**, modal de *Detalhes Técnicos*, *Todos os Relatórios de Problemas* e exportação para **XML**.
+### 3. Monitor de Recursos (ResMon), Confiabilidade (`perfmon /rel`) e Saúde de Hardware
+- **ResMon (Memória, Disco e Rede):** Osciloscópios de 60s, Drivers de Kernel (Ring 0), conexões TCP/UDP ativas com **Encerrar Conexão TCP individual (`SetTcpEntry` — estilo TCPView)**, **Bloqueio e Gerenciador de Desbloqueio no Firewall do Windows**, **Consulta Whois/Geo de IP**, limpeza de cache DNS e inspetor do arquivo `hosts`.
+- **Monitor de Confiabilidade (`perfmon /rel`) e Inspetor de BSOD:** Consulta os dados reais do Windows (`Win32_ReliabilityStabilityMetrics` e `Win32_ReliabilityRecords`), exibe o **gráfico de Estabilidade (1 a 10)** alinhado às 5 faixas oficiais, visão por **Dias ou Semanas**, exportação XML e **Inspetor de Telas Azuis (BSOD & `.dmp`)** com parser real de dumps e **soluções oficiais da Microsoft**.
+- **Saúde de Hardware, Reparo e Limpeza:** Saúde S.M.A.R.T. de SSD/NVMe/HDD (temperatura, desgaste %, horas ligado, erros R/W), Saúde da Bateria e seletor de Plano de Energia, **Analisador de Top 15 Maiores Pastas**, **Reparo Rápido do Windows** (`sfc /scannow`, `DISM /RestoreHealth`, `mdsched`, Reset de Rede) e **Limpador Seguro** (`%TEMP%`, Windows Temp, **Arquivos de Otimização de Entrega**, Cache do Windows Update, Lixeira e caches de **Chrome, Edge, Firefox, Brave e Vivaldi** com aviso de navegador em uso).
 
 ### 4. Segurança, Observabilidade e Integração com o Sistema
+- **Mira de Janela (🎯) e Drag & Drop File Unlocker (🔓):** Clique em qualquer janela aberta para localizar o processo dono dela, ou arraste qualquer arquivo/pasta travado sobre a janela para descobrir e liberar o bloqueio.
 - **Timeline de Eventos de Processos:** Registra cada processo iniciado e encerrado (PID, PPID, linha de comando, duração), destaca executáveis em caminhos sensíveis (`%TEMP%`, `Users\Public`, `Downloads`) e exporta em CSV.
-- **VirusTotal v3:** Calcula o SHA-256 localmente e consulta a reputação na API v3 sem enviar arquivos.
-- **Bandeja do Sistema e UX:** Ícone dinâmico 16×16 ao vivo com barras de CPU/RAM, Instância Única (`CreateMutexW`), Iniciar com o Windows (`--minimized`), Substituir `taskmgr.exe` (`Ctrl+Shift+Esc`), configurações persistentes em `settings.ini`, temas **Automático / Escuro / Claro / Alto Contraste** e geração de **Relatório Técnico HTML** para suporte.
+- **VirusTotal v3:** Calcula o SHA-256 localmente, consulta a reputação sem enviar arquivos e permite clicar no resultado para abrir o relatório completo no site do VirusTotal.
+- **Bandeja do Sistema, Notificações e Temas:** Ícone dinâmico 16×16 ao vivo com barras de CPU/RAM, **notificações nativas do Windows (`NIF_INFO`)** para RAM ≥ 90% e processos em caminhos sensíveis, Instância Única (`CreateMutexW`), Iniciar com o Windows (`--minimized`), Substituir `taskmgr.exe` (`Ctrl+Shift+Esc`), configurações persistentes em `settings.ini`, **temas completos Automático / Escuro / Claro / Alto Contraste** e geração de **Relatório Técnico HTML**.
 - **Idiomas (i18n / l10n):** Detecção automática pela localização do PC (**Português-BR**, **Inglês-EUA** e **Espanhol**) com troca ao vivo em Configurações.
 
 ---
@@ -82,8 +84,11 @@ O TaskMgr Rs é compilado com **CRT estático (`+crt-static`)** e zero dependên
    ```
 4. Execute como **Administrador** para acesso completo a processos do sistema, drivers do kernel, Firewall e substituição do `Ctrl+Shift+Esc`.
 
-### Opção 2: Winget
-Os manifestos para o Windows Package Manager estão prontos em [`packaging/winget/`](packaging/winget/).
+### Opção 2: Winget (Windows Package Manager)
+```powershell
+winget install taskmgr_rs
+```
+*(Os manifestos também estão disponíveis em [`packaging/winget/`](packaging/winget/).)*
 
 ---
 

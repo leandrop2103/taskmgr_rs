@@ -2605,12 +2605,14 @@ pub fn list_kernel_drivers() -> Vec<KernelDriverInfo> {
 // ============================================================================
 
 #[derive(Clone)]
+#[allow(dead_code)]
 pub struct PowerPlanInfo {
     pub guid: windows::core::GUID,
     pub name: String,
     pub active: bool,
 }
 
+#[allow(dead_code)]
 pub fn list_power_plans() -> Vec<PowerPlanInfo> {
     let mut plans = Vec::new();
     unsafe {
@@ -2683,6 +2685,7 @@ pub fn list_power_plans() -> Vec<PowerPlanInfo> {
     plans
 }
 
+#[allow(dead_code)]
 pub fn set_active_power_plan(guid: &windows::core::GUID) -> bool {
     unsafe { PowerSetActiveScheme(std::ptr::null_mut(), guid) == 0 }
 }

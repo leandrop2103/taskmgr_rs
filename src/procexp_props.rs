@@ -543,7 +543,7 @@ impl ProcPropsWindow {
                 ui.label(
                     egui::RichText::new("Arquivo de Imagem")
                         .size(12.0)
-                        .color(theme::TEXT_DIM),
+                        .color(theme::text_dim()),
                 );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -816,7 +816,7 @@ impl ProcPropsWindow {
                 .size(13.0)
                 .strong(),
         );
-        draw_mini_series(ui, &self.gpu_mem_hist, max_gmem, 180.0, theme::ACCENT);
+        draw_mini_series(ui, &self.gpu_mem_hist, max_gmem, 180.0, theme::accent_color());
     }
 
     fn ui_threads_tab(&mut self, ui: &mut egui::Ui) {
@@ -881,7 +881,7 @@ impl ProcPropsWindow {
                             } else {
                                 "—".to_string()
                             };
-                            ui.label(egui::RichText::new(addr_str).monospace().size(11.0).color(theme::ACCENT));
+                            ui.label(egui::RichText::new(addr_str).monospace().size(11.0).color(theme::accent_color()));
                             ui.horizontal(|ui| {
                                 let d = if t.desc.is_empty() {
                                     format!("{}!Thread", self.exe_name)
@@ -929,7 +929,7 @@ impl ProcPropsWindow {
                 ui.label(
                     egui::RichText::new("Nenhuma conexão TCP ou socket UDP ativo para este processo.")
                         .size(12.5)
-                        .color(theme::TEXT_DIM),
+                        .color(theme::text_dim()),
                 );
             });
             return;
@@ -955,16 +955,16 @@ impl ProcPropsWindow {
                             let proto_col = match ep.proto {
                                 "TCP" => Color32::from_rgb(0x60, 0xcd, 0xff),
                                 "TCPv6" => Color32::from_rgb(0x38, 0xb6, 0xff),
-                                "UDP" => Color32::from_rgb(0x58, 0xd6, 0x8d),
+                                "UDP" => theme::success_color(),
                                 "UDPv6" => Color32::from_rgb(0x2e, 0xcc, 0x71),
-                                _ => theme::TEXT_DIM,
+                                _ => theme::text_dim(),
                             };
                             let state_col = match ep.state {
-                                "ESTABLISHED" => Color32::from_rgb(0x58, 0xd6, 0x8d),
+                                "ESTABLISHED" => theme::success_color(),
                                 "LISTENING" => Color32::from_rgb(0xfc, 0xc4, 0x19),
                                 "TIME_WAIT" | "CLOSE_WAIT" => Color32::from_rgb(0xff, 0xa0, 0x60),
                                 "SYN_SENT" | "SYN_RCVD" => Color32::from_rgb(0x60, 0xcd, 0xff),
-                                _ => theme::TEXT_DIM,
+                                _ => theme::text_dim(),
                             };
                             let loc_trunc = crate::procs::ellipsize(ui, &ep.local, &font, 190.0);
                             let rem_trunc = crate::procs::ellipsize(ui, &ep.remote, &font, 190.0);
@@ -1004,9 +1004,9 @@ impl ProcPropsWindow {
 
                         for pr in &self.privileges {
                             let c = if pr.enabled {
-                                Color32::from_rgb(0x58, 0xd6, 0x8d)
+                                theme::success_color()
                             } else {
-                                theme::TEXT_DIM
+                                theme::text_dim()
                             };
                             ui.label(egui::RichText::new(&pr.name).color(c));
                             ui.label(egui::RichText::new(&pr.status).color(c));
@@ -1034,7 +1034,7 @@ impl ProcPropsWindow {
                         "Nenhuma variável de ambiente disponível (processo protegido ou acesso negado).",
                     ))
                     .size(12.5)
-                    .color(theme::TEXT_DIM),
+                    .color(theme::text_dim()),
                 );
             });
             return;
@@ -1063,7 +1063,7 @@ impl ProcPropsWindow {
                             }
                             let k_trunc = crate::procs::ellipsize(ui, k, &font, 155.0);
                             let v_trunc = crate::procs::ellipsize(ui, v, &font, 350.0);
-                            ui.label(egui::RichText::new(k_trunc).color(theme::ACCENT))
+                            ui.label(egui::RichText::new(k_trunc).color(theme::accent_color()))
                                 .on_hover_text(k);
                             ui.label(v_trunc).on_hover_text(v);
                             ui.end_row();
@@ -1095,7 +1095,7 @@ impl ProcPropsWindow {
             ui.label(
                 egui::RichText::new(format!("({} strings)", self.strings_list.len()))
                     .size(11.5)
-                    .color(theme::TEXT_DIM),
+                    .color(theme::text_dim()),
             );
         });
         ui.separator();
@@ -1118,7 +1118,7 @@ impl ProcPropsWindow {
                 ui.label(
                     egui::RichText::new(msg)
                         .size(12.5)
-                        .color(theme::TEXT_DIM),
+                        .color(theme::text_dim()),
                 );
             });
             return;
@@ -1159,7 +1159,7 @@ fn procexp_tab_btn(ui: &mut egui::Ui, label: &str, selected: bool, width: f32) -
         Color32::from_rgb(0x24, 0x24, 0x24)
     };
     let border = if selected {
-        theme::ACCENT
+        theme::accent_color()
     } else {
         Color32::from_rgb(0x55, 0x55, 0x55)
     };
@@ -1171,7 +1171,7 @@ fn procexp_tab_btn(ui: &mut egui::Ui, label: &str, selected: bool, width: f32) -
         Align2::CENTER_CENTER,
         crate::i18n::t_dyn(label).as_ref(),
         FontId::proportional(12.0),
-        if selected { theme::TEXT } else { theme::TEXT_DIM },
+        if selected { theme::text_color() } else { theme::text_dim() },
     );
     resp
 }
@@ -1201,7 +1201,7 @@ fn procexp_action_btn(ui: &mut egui::Ui, label: &str, width: f32) -> egui::Respo
         Align2::CENTER_CENTER,
         crate::i18n::t_dyn(label).as_ref(),
         FontId::proportional(12.0),
-        theme::TEXT,
+        theme::text_color(),
     );
     resp
 }
@@ -1214,7 +1214,7 @@ fn group_box(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(egui::RichText::new(title).size(12.0).strong().color(theme::ACCENT));
+            ui.label(egui::RichText::new(title).size(12.0).strong().color(theme::accent_color()));
             ui.add_space(4.0);
             add_contents(ui);
         });
@@ -1229,7 +1229,7 @@ fn kv_row(ui: &mut egui::Ui, k: &str, v: &str, kw: f32) {
                 ui.label(egui::RichText::new(k).size(12.0));
             },
         );
-        ui.label(egui::RichText::new(v).size(12.0).color(theme::TEXT));
+        ui.label(egui::RichText::new(v).size(12.0).color(theme::text_color()));
     });
 }
 
@@ -2886,11 +2886,11 @@ impl DllPropsWindow {
 
             let vt_low = self.vt_status.to_lowercase();
             let (vt_color, vt_icon) = if self.vt_status.starts_with("0/") || vt_low.contains("limpo") {
-                (Color32::from_rgb(0x58, 0xd6, 0x8d), "🛡")
+                (theme::success_color(), "🛡")
             } else if vt_low.contains("ameaça") || vt_low.contains("detectado") || vt_low.contains("malicioso") {
                 (Color32::from_rgb(0xff, 0x6b, 0x6b), "⚠")
             } else {
-                (theme::TEXT_DIM, "🔍")
+                (theme::text_dim(), "🔍")
             };
 
             ui.horizontal(|ui| {
@@ -2918,7 +2918,7 @@ impl DllPropsWindow {
                 egui::RichText::new(
                     "Dica: Para habilitar a consulta automática no VirusTotal, adicione sua chave de API gratuita na aba Configurações.",
                 )
-                .color(theme::TEXT_DIM)
+                .color(theme::text_dim())
                 .size(11.5),
             );
         }
@@ -2939,7 +2939,7 @@ impl DllPropsWindow {
             ui.label(
                 egui::RichText::new(format!("({} strings)", self.strings_list.len()))
                     .size(11.5)
-                    .color(theme::TEXT_DIM),
+                    .color(theme::text_dim()),
             );
         });
         ui.separator();
@@ -2954,7 +2954,7 @@ impl DllPropsWindow {
             ui.vertical_centered(|ui| {
                 ui.label(
                     egui::RichText::new("Nenhuma string encontrada ou arquivo indisponível.")
-                        .color(theme::TEXT_DIM),
+                        .color(theme::text_dim()),
                 );
             });
             return;
@@ -2976,7 +2976,7 @@ impl DllPropsWindow {
                 ui.label(
                     egui::RichText::new(format!("Exibindo {} strings filtradas", filtered.len()))
                         .size(11.0)
-                        .color(theme::TEXT_DIM),
+                        .color(theme::text_dim()),
                 );
                 ui.add_space(4.0);
 
@@ -3005,7 +3005,7 @@ impl DllPropsWindow {
             ui.vertical_centered(|ui| {
                 ui.label(
                     egui::RichText::new("Nenhuma seção PE legível no cabeçalho deste arquivo.")
-                        .color(theme::TEXT_DIM),
+                        .color(theme::text_dim()),
                 );
             });
             return;
@@ -3034,7 +3034,7 @@ impl DllPropsWindow {
                                 ".rdata" => Color32::from_rgb(0x50, 0xc8, 0x78),
                                 ".data" => Color32::from_rgb(0xff, 0xa5, 0x00),
                                 ".reloc" => Color32::from_rgb(0xbb, 0x66, 0xff),
-                                _ => theme::TEXT,
+                                _ => theme::text_color(),
                             };
                             ui.label(
                                 egui::RichText::new(&sec.name)

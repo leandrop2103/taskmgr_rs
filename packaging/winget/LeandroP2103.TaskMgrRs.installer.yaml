@@ -1,11 +1,11 @@
 PackageIdentifier: LeandroP2103.TaskMgrRs
-PackageVersion: 1.2.0
+PackageVersion: 1.2.1
 InstallerType: inno
 Scope: machine
 UpgradeBehavior: install
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/leandrop2103/taskmgr_rs/releases/download/v1.2.0/TaskMgrRs-Setup-1.2.0.exe
+    InstallerUrl: https://github.com/leandrop2103/taskmgr_rs/releases/download/v1.2.1/TaskMgrRs-Setup-1.2.1.exe
     InstallerSha256: REPLACE_WITH_SHA256_FROM_RELEASE_SHA256SUMS_TXT
 ManifestType: installer
 ManifestVersion: 1.6.0

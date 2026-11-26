@@ -139,7 +139,7 @@ impl Table {
         // Header container
         let (hrect, _) = ui.allocate_exact_size(egui::vec2(table_w, 36.0), Sense::hover());
         let p_hdr = ui.painter_at(hrect);
-        p_hdr.rect_filled(hrect, 0.0, theme::CONTENT_BG);
+        p_hdr.rect_filled(hrect, 0.0, theme::content_bg());
 
         let font_normal = FontId::proportional(12.5);
         let font_header = FontId::proportional(12.0);
@@ -166,10 +166,10 @@ impl Table {
                         Pos2::new(btn_r.left() + 6.0, btn_r.bottom()),
                         Pos2::new(btn_r.right() - 6.0, btn_r.bottom()),
                     ],
-                    Stroke::new(2.0, theme::ACCENT),
+                    Stroke::new(2.0, theme::accent_color()),
                 );
             } else if resp.hovered() {
-                p_hdr.rect_filled(btn_r, 5.0, theme::NAV_HOVER);
+                p_hdr.rect_filled(btn_r, 5.0, theme::nav_hover());
             }
 
             if resp.clicked() {
@@ -202,7 +202,7 @@ impl Table {
                 al,
                 title_text,
                 font_header.clone(),
-                if is_sorted { theme::ACCENT } else { theme::TEXT_DIM },
+                if is_sorted { theme::accent_color() } else { theme::text_dim() },
             );
 
             // Divider between columns
@@ -232,7 +232,7 @@ impl Table {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                 p_hdr.line_segment(
                     [Pos2::new(div_x, hrect.top()), Pos2::new(div_x, hrect.bottom())],
-                    Stroke::new(2.0, theme::ACCENT),
+                    Stroke::new(2.0, theme::accent_color()),
                 );
             }
 
@@ -275,14 +275,14 @@ impl Table {
                     let sel = self.selected.as_deref() == Some(row.id.as_str());
                     let row_rect = rect.shrink2(egui::vec2(2.0, 1.0));
                     if sel {
-                        p.rect_filled(row_rect, 4.0, theme::NAV_SELECTED);
+                        p.rect_filled(row_rect, 4.0, theme::nav_selected());
                         let bar = Rect::from_min_size(
                             row_rect.left_center() - egui::vec2(0.0, 7.0),
                             egui::vec2(3.0, 14.0),
                         );
-                        p.rect_filled(bar, 1.5, theme::ACCENT);
+                        p.rect_filled(bar, 1.5, theme::accent_color());
                     } else if resp.hovered() {
-                        p.rect_filled(row_rect, 4.0, theme::NAV_HOVER);
+                        p.rect_filled(row_rect, 4.0, theme::nav_hover());
                     } else if i % 2 == 1 {
                         p.rect_filled(
                             row_rect,
@@ -319,7 +319,7 @@ impl Table {
                             Pos2::new(rect.left() + xs[c + 1], rect.bottom()),
                         );
                         if cols[c].numeric && cell.heat > 0.03 {
-                            let col = theme::lerp(theme::HEAT_BASE, theme::HEAT_MAX, cell.heat);
+                            let col = theme::lerp(theme::heat_base(), theme::heat_max(), cell.heat);
                             p.rect_filled(cr.shrink2(egui::vec2(2.0, 2.0)), 4.0, col);
                         }
 
@@ -348,7 +348,7 @@ impl Table {
                         };
 
                         let p_cell = ui.painter().with_clip_rect(cr.shrink2(egui::vec2(2.0, 0.0)));
-                        let text_color = cell.color.unwrap_or(theme::TEXT);
+                        let text_color = cell.color.unwrap_or(theme::text_color());
                         p_cell.text(pos, al, truncated, font_normal.clone(), text_color);
 
                         // Vertical cell divider
@@ -441,7 +441,7 @@ impl HistoryState {
                 clear = true;
             }
             ui.add_space(8.0);
-            ui.label(egui::RichText::new("Uso acumulado de recursos").size(12.0).color(theme::TEXT_DIM));
+            ui.label(egui::RichText::new("Uso acumulado de recursos").size(12.0).color(theme::text_dim()));
         });
         if clear {
             self.map.clear();
@@ -1109,7 +1109,7 @@ impl StartupState {
                     .or(self.generic_icon.as_ref())
                     .map(|t| t.id());
                 let (status_text, status_color) = if i.enabled {
-                    ("Habilitado", Color32::from_rgb(0x58, 0xd6, 0x8d))
+                    ("Habilitado", theme::success_color())
                 } else {
                     ("Desabilitado", Color32::from_rgb(0xff, 0x6b, 0x6b))
                 };
@@ -1675,7 +1675,7 @@ impl ServicesState {
                 if theme::fluent_button_ex(
                     ui,
                     "\u{E768}",
-                    Some(Color32::from_rgb(0x58, 0xd6, 0x8d)),
+                    Some(theme::success_color()),
                     "Iniciar",
                     has_sel && !is_running,
                     BtnKind::Eco,
@@ -1698,7 +1698,7 @@ impl ServicesState {
         // Header container
         let (hrect, _) = ui.allocate_exact_size(egui::vec2(table_w, 36.0), Sense::hover());
         let p_hdr = ui.painter_at(hrect);
-        p_hdr.rect_filled(hrect, 0.0, theme::CONTENT_BG);
+        p_hdr.rect_filled(hrect, 0.0, theme::content_bg());
 
         let cols = [
             ("Nome", SvcCol::Name),
@@ -1729,10 +1729,10 @@ impl ServicesState {
                         Pos2::new(btn_r.left() + 6.0, btn_r.bottom()),
                         Pos2::new(btn_r.right() - 6.0, btn_r.bottom()),
                     ],
-                    Stroke::new(2.0, theme::ACCENT),
+                    Stroke::new(2.0, theme::accent_color()),
                 );
             } else if resp.hovered() {
-                p_hdr.rect_filled(btn_r, 5.0, theme::NAV_HOVER);
+                p_hdr.rect_filled(btn_r, 5.0, theme::nav_hover());
             }
 
             if resp.clicked() {
@@ -1757,7 +1757,7 @@ impl ServicesState {
                 Align2::LEFT_CENTER,
                 title_text,
                 FontId::proportional(12.0),
-                if is_sorted { theme::ACCENT } else { theme::TEXT_DIM },
+                if is_sorted { theme::accent_color() } else { theme::text_dim() },
             );
 
             p_hdr.line_segment(
@@ -1783,7 +1783,7 @@ impl ServicesState {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                 p_hdr.line_segment(
                     [Pos2::new(div_x, hrect.top()), Pos2::new(div_x, hrect.bottom())],
-                    Stroke::new(2.0, theme::ACCENT),
+                    Stroke::new(2.0, theme::accent_color()),
                 );
             }
 
@@ -1841,14 +1841,14 @@ impl ServicesState {
 
                     let row_rect = rect.shrink2(egui::vec2(2.0, 1.0));
                     if sel {
-                        p.rect_filled(row_rect, 4.0, theme::NAV_SELECTED);
+                        p.rect_filled(row_rect, 4.0, theme::nav_selected());
                         let bar = Rect::from_min_size(
                             row_rect.left_center() - egui::vec2(0.0, 7.0),
                             egui::vec2(3.0, 14.0),
                         );
-                        p.rect_filled(bar, 1.5, theme::ACCENT);
+                        p.rect_filled(bar, 1.5, theme::accent_color());
                     } else if resp.hovered() {
-                        p.rect_filled(row_rect, 4.0, theme::NAV_HOVER);
+                        p.rect_filled(row_rect, 4.0, theme::nav_hover());
                     } else if idx % 2 == 1 {
                         p.rect_filled(
                             row_rect,
@@ -1909,17 +1909,17 @@ impl ServicesState {
 
                     let pid_str = if s.pid > 0 { s.pid.to_string() } else { String::new() };
                     let (status_str, status_color) = match s.state {
-                        SvcState::Running => ("Em execução", Color32::from_rgb(0x58, 0xd6, 0x8d)),
+                        SvcState::Running => ("Em execução", theme::success_color()),
                         SvcState::Paused => ("Pausado", Color32::from_rgb(0xfc, 0xc4, 0x19)),
                         SvcState::Stopped => ("Parado", Color32::from_rgb(0xff, 0x6b, 0x6b)),
                     };
 
                     let cells: [(&str, Color32); 5] = [
-                        (&s.name, theme::TEXT),
-                        (&pid_str, theme::TEXT_DIM),
-                        (&s.display, theme::TEXT),
+                        (&s.name, theme::text_color()),
+                        (&pid_str, theme::text_dim()),
+                        (&s.display, theme::text_color()),
                         (status_str, status_color),
-                        (&s.group, theme::TEXT_DIM),
+                        (&s.group, theme::text_dim()),
                     ];
 
                     let y = rect.center().y;
@@ -2011,9 +2011,9 @@ impl Default for Settings {
 
 fn settings_card(ui: &mut egui::Ui, _width: f32, content: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
-        .fill(theme::PANEL_BG)
+        .fill(theme::panel_bg())
         .corner_radius(8.0)
-        .stroke(Stroke::new(1.0, theme::GRID_LINE))
+        .stroke(Stroke::new(1.0, theme::grid_line()))
         .inner_margin(egui::Margin::symmetric(14, 12))
         .show(ui, |ui| {
             let w = ui.available_width();
@@ -2042,7 +2042,7 @@ pub fn settings_ui(
                     "Escolha o idioma da interface ou use a detecção automática baseada na localização do Windows.",
                 ))
                 .size(12.0)
-                .color(theme::TEXT_DIM),
+                .color(theme::text_dim()),
             );
             ui.add_space(8.0);
             let prev_pref = s.lang_pref;
@@ -2073,7 +2073,7 @@ pub fn settings_ui(
                     "Ubicación: {country} ({locale}) → {detected_name} | Activo: {active_name} [{active_code}]"
                 ),
             };
-            ui.label(egui::RichText::new(region_info).size(11.5).color(theme::ACCENT));
+            ui.label(egui::RichText::new(region_info).size(11.5).color(theme::accent_color()));
 
             ui.add_space(10.0);
             ui.separator();
@@ -2104,7 +2104,7 @@ pub fn settings_ui(
             ui.label(
                 egui::RichText::new(t("Escolha a frequência de atualização dos contadores do sistema"))
                     .size(12.0)
-                    .color(theme::TEXT_DIM),
+                    .color(theme::text_dim()),
             );
             ui.add_space(8.0);
             let prev_int = s.interval_ms;
@@ -2177,14 +2177,14 @@ pub fn settings_ui(
                 ui.label(
                     egui::RichText::new(t("✓ TaskMgr Rs está configurado como o Gerenciador de Tarefas padrão."))
                         .size(11.5)
-                        .color(Color32::from_rgb(0x58, 0xd6, 0x8d)),
+                        .color(theme::success_color()),
                 );
             }
             ui.add_space(8.0);
             if theme::fluent_button_ex(
                 ui,
                 "\u{E9F9}",
-                Some(theme::ACCENT),
+                Some(theme::accent_color()),
                 i18n::tr3(
                     "Exportar Relatório Técnico de Diagnóstico (HTML)",
                     "Export System Diagnostic Report (HTML)",
@@ -2216,7 +2216,7 @@ pub fn settings_ui(
                     "Evita congelamentos e travamentos atenuando automaticamente o uso de CPU de processos em segundo plano quando a máquina estiver sob carga pesada.",
                 ))
                 .size(12.0)
-                .color(theme::TEXT_DIM),
+                .color(theme::text_dim()),
             );
             ui.add_space(8.0);
             if ui.checkbox(
@@ -2260,7 +2260,7 @@ pub fn settings_ui(
                     rules_engine.rules.len(),
                 ),
             };
-            ui.label(egui::RichText::new(pb_stats).size(11.5).color(theme::ACCENT));
+            ui.label(egui::RichText::new(pb_stats).size(11.5).color(theme::accent_color()));
             if !rules_engine.rules.is_empty() {
                 ui.add_space(6.0);
                 if theme::fluent_button(ui, "\u{E74D}", "Limpar Regras Salvas", true).clicked() {
@@ -2281,7 +2281,7 @@ pub fn settings_ui(
                     "Esvazia os conjuntos de trabalho (Working Sets) de processos em segundo plano liberando memória física imediatamente sem fechá-los.",
                 ))
                 .size(12.0)
-                .color(theme::TEXT_DIM),
+                .color(theme::text_dim()),
             );
             ui.add_space(6.0);
             if theme::fluent_button(ui, "\u{E74D}", "Executar Limpeza de RAM Agora", true).clicked() {
@@ -2303,7 +2303,7 @@ pub fn settings_ui(
                     "Calcula o hash SHA-256 dos executáveis em segundo plano e consulta sua reputação na API v3 do VirusTotal sem enviar o arquivo binário.",
                 ))
                 .size(12.0)
-                .color(theme::TEXT_DIM),
+                .color(theme::text_dim()),
             );
             ui.add_space(8.0);
             let mut enabled = vt.enabled;
@@ -2343,13 +2343,13 @@ pub fn settings_ui(
             });
             match vt.current_key_status() {
                 crate::virustotal::VtKeyStatus::Untested => {
-                    ui.label(egui::RichText::new(t("Chave não validada.")).size(11.5).color(theme::TEXT_DIM));
+                    ui.label(egui::RichText::new(t("Chave não validada.")).size(11.5).color(theme::text_dim()));
                 }
                 crate::virustotal::VtKeyStatus::Validating => {
-                    ui.label(egui::RichText::new(t("⏳ Validando chave junto ao VirusTotal...")).size(11.5).color(theme::ACCENT));
+                    ui.label(egui::RichText::new(t("⏳ Validando chave junto ao VirusTotal...")).size(11.5).color(theme::accent_color()));
                 }
                 crate::virustotal::VtKeyStatus::Valid => {
-                    ui.label(egui::RichText::new(t("✓ Chave de API válida e ativa!")).size(11.5).color(Color32::from_rgb(0x58, 0xd6, 0x8d)));
+                    ui.label(egui::RichText::new(t("✓ Chave de API válida e ativa!")).size(11.5).color(theme::success_color()));
                 }
                 crate::virustotal::VtKeyStatus::Invalid(err) => {
                     ui.label(egui::RichText::new(format!("✗ {err}")).size(11.5).color(Color32::from_rgb(0xff, 0x6b, 0x6b)));
@@ -2364,7 +2364,7 @@ pub fn settings_ui(
                 egui::RichText::new(format!("{} — v{}", t("Gerenciador de Tarefas (Rust)"), APP_VERSION))
                     .size(15.0)
                     .strong()
-                    .color(theme::ACCENT),
+                    .color(theme::accent_color()),
             );
             ui.add_space(4.0);
             ui.label(
@@ -2374,7 +2374,7 @@ pub fn settings_ui(
                     GITHUB_REPO
                 ))
                 .size(12.0)
-                .color(theme::TEXT_DIM),
+                .color(theme::text_dim()),
             );
             ui.add_space(8.0);
             ui.checkbox(
@@ -2388,7 +2388,7 @@ pub fn settings_ui(
                 if theme::fluent_button_ex(
                     ui,
                     "\u{E72C}",
-                    Some(theme::ACCENT),
+                    Some(theme::accent_color()),
                     "Verificar atualizações agora",
                     !matches!(st, UpdateStatus::Checking | UpdateStatus::Downloading { .. }),
                     BtnKind::Primary,
@@ -2407,7 +2407,7 @@ pub fn settings_ui(
             match st {
                 UpdateStatus::Idle => {}
                 UpdateStatus::Checking => {
-                    ui.label(egui::RichText::new(t("Consultando última versão no GitHub Releases...")).color(theme::ACCENT));
+                    ui.label(egui::RichText::new(t("Consultando última versão no GitHub Releases...")).color(theme::accent_color()));
                 }
                 UpdateStatus::UpToDate => {
                     let msg = match i18n::current_lang() {
@@ -2415,7 +2415,7 @@ pub fn settings_ui(
                         i18n::Lang::EnUs => format!("✓ You are already running the latest version (v{APP_VERSION})."),
                         i18n::Lang::EsEs => format!("✓ Ya estás ejecutando la última versión (v{APP_VERSION})."),
                     };
-                    ui.label(egui::RichText::new(msg).color(Color32::from_rgb(0x58, 0xd6, 0x8d)));
+                    ui.label(egui::RichText::new(msg).color(theme::success_color()));
                 }
                 UpdateStatus::UpdateAvailable { version, download_url } => {
                     ui.horizontal_wrapped(|ui| {
@@ -2425,7 +2425,7 @@ pub fn settings_ui(
                                 i18n::tr3("Nova versão disponível", "New version available", "Nueva versión disponible")
                             ))
                             .strong()
-                            .color(theme::ACCENT),
+                            .color(theme::accent_color()),
                         );
                         if !download_url.is_empty()
                             && theme::fluent_button_ex(ui, "\u{E896}", None, "Baixar e instalar", true, BtnKind::Eco).clicked()
@@ -2440,7 +2440,7 @@ pub fn settings_ui(
                             "⬇ {} v{version}...",
                             i18n::tr3("Baixando versão", "Downloading version", "Descargando versión")
                         ))
-                        .color(theme::ACCENT),
+                        .color(theme::accent_color()),
                     );
                 }
                 UpdateStatus::ReadyToRestart { version } => {
@@ -2451,7 +2451,7 @@ pub fn settings_ui(
                                 i18n::tr3("instalada com sucesso!", "installed successfully!", "¡instalada correctamente!")
                             ))
                             .strong()
-                            .color(Color32::from_rgb(0x58, 0xd6, 0x8d)),
+                            .color(theme::success_color()),
                         );
                         if theme::fluent_button_ex(ui, "\u{E72C}", None, "Reiniciar agora", true, BtnKind::Eco).clicked() {
                             Updater::restart_into_new_version();
@@ -2459,7 +2459,7 @@ pub fn settings_ui(
                     });
                 }
                 UpdateStatus::Error(e) => {
-                    ui.label(egui::RichText::new(e).color(theme::TEXT_DIM));
+                    ui.label(egui::RichText::new(e).color(theme::text_dim()));
                 }
             }
         });
@@ -2473,10 +2473,10 @@ pub fn settings_ui(
                     "Visualize todos os atalhos de teclado disponíveis no TaskMgr Rs para navegar entre abas e gerenciar processos com velocidade máxima.",
                 ))
                 .size(12.0)
-                .color(theme::TEXT_DIM),
+                .color(theme::text_dim()),
             );
             ui.add_space(8.0);
-            if theme::fluent_button_ex(ui, "\u{E765}", Some(theme::ACCENT), "Ver Atalhos de Teclado", true, BtnKind::Primary).clicked() {
+            if theme::fluent_button_ex(ui, "\u{E765}", Some(theme::accent_color()), "Ver Atalhos de Teclado", true, BtnKind::Primary).clicked() {
                 s.show_shortcuts_dialog = true;
             }
         });
@@ -2494,7 +2494,7 @@ pub fn settings_ui(
                     "Permite executar o TaskMgr Rs em computadores com placas de vídeo antigas ou máquinas virtuais sem suporte a OpenGL 3.3/DirectX 12, renderizando a interface via CPU.",
                 ))
                 .size(12.0)
-                .color(theme::TEXT_DIM),
+                .color(theme::text_dim()),
             );
             ui.add_space(8.0);
             let installed = crate::mesa::is_mesa_installed();
@@ -2503,7 +2503,7 @@ pub fn settings_ui(
                 ui.label(
                     egui::RichText::new(format!("✓ Mesa3D: {}", dir.display()))
                         .size(12.0)
-                        .color(Color32::from_rgb(0x58, 0xd6, 0x8d)),
+                        .color(theme::success_color()),
                 );
                 ui.add_space(6.0);
                 if theme::fluent_button(ui, "\u{E74D}", "Remover Bibliotecas Mesa3D", true).clicked() {
@@ -2517,7 +2517,7 @@ pub fn settings_ui(
                         "Aceleração nativa por GPU ativa. Bibliotecas de compatibilidade Mesa3D não estão instaladas.",
                     ))
                     .size(12.0)
-                    .color(theme::TEXT_DIM),
+                    .color(theme::text_dim()),
                 );
                 ui.add_space(6.0);
                 let downloading = crate::mesa::is_downloading();
@@ -2526,7 +2526,7 @@ pub fn settings_ui(
                 } else {
                     "Baixar e Configurar Mesa3D (~65 MB)"
                 };
-                if theme::fluent_button_ex(ui, "\u{E896}", Some(theme::ACCENT), btn_label, !downloading, BtnKind::Primary).clicked() {
+                if theme::fluent_button_ex(ui, "\u{E896}", Some(theme::accent_color()), btn_label, !downloading, BtnKind::Primary).clicked() {
                     let _ = crate::mesa::start_background_download();
                 }
             }
@@ -2605,7 +2605,7 @@ pub fn shortcuts_modal_dialog(ctx: &egui::Context, open: &mut bool) {
             ui.label(
                 egui::RichText::new(t("Atalhos rápidos para produtividade e inspeção de sistema:"))
                     .size(13.0)
-                    .color(theme::TEXT_DIM),
+                    .color(theme::text_dim()),
             );
             ui.add_space(6.0);
 
@@ -2666,7 +2666,7 @@ pub fn shortcuts_modal_dialog(ctx: &egui::Context, open: &mut bool) {
                         egui::RichText::new(t(sec_title))
                             .size(13.5)
                             .strong()
-                            .color(theme::ACCENT),
+                            .color(theme::accent_color()),
                     );
                     ui.separator();
                     egui::Grid::new(sec_title)
@@ -2678,7 +2678,7 @@ pub fn shortcuts_modal_dialog(ctx: &egui::Context, open: &mut bool) {
                                     let parts: Vec<&str> = keys.split(" / ").collect();
                                     for (p_idx, &p) in parts.iter().enumerate() {
                                         if p_idx > 0 {
-                                            ui.label(egui::RichText::new(t("ou")).size(11.0).color(theme::TEXT_DIM));
+                                            ui.label(egui::RichText::new(t("ou")).size(11.0).color(theme::text_dim()));
                                         }
                                         let subparts: Vec<&str> = p.split(" + ").collect();
                                         for &sub in &subparts {
@@ -2702,7 +2702,7 @@ pub fn shortcuts_modal_dialog(ctx: &egui::Context, open: &mut bool) {
                                                 Align2::CENTER_CENTER,
                                                 sub,
                                                 FontId::monospace(11.0),
-                                                theme::TEXT,
+                                                theme::text_color(),
                                             );
                                         }
                                     }

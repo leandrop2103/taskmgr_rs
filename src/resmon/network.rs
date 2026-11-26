@@ -49,6 +49,16 @@ struct MibUdp6RowOwnerPid {
     dw_owning_pid: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MibTcpRow {
+    state: u32,
+    local_addr: u32,
+    local_port: u32,
+    remote_addr: u32,
+    remote_port: u32,
+}
+
 #[link(name = "iphlpapi")]
 unsafe extern "system" {
     fn GetExtendedTcpTable(
@@ -67,6 +77,7 @@ unsafe extern "system" {
         table_class: u32,
         reserved: u32,
     ) -> u32;
+    fn SetTcpEntry(p_tcp_row: *const MibTcpRow) -> u32;
 }
 
 fn tcp_state_label(state: u32) -> &'static str {
@@ -154,6 +165,8 @@ pub struct ResmonNetworkState {
     pub show_hosts_modal: bool,
     pub hosts_entries: Vec<crate::native::HostsEntry>,
     pub hosts_filter: String,
+    pub show_fw_modal: bool,
+    pub fw_rules: Vec<String>,
     pub last_update: Instant,
 }
 
@@ -202,6 +215,8 @@ impl Default for ResmonNetworkState {
             show_hosts_modal: false,
             hosts_entries: Vec::new(),
             hosts_filter: String::new(),
+            show_fw_modal: false,
+            fw_rules: Vec::new(),
             last_update: Instant::now(),
         }
     }
@@ -506,6 +521,9 @@ impl ResmonNetworkState {
         if self.show_hosts_modal {
             self.ui_hosts_modal(ui.ctx());
         }
+        if self.show_fw_modal {
+            self.ui_firewall_modal(ui.ctx(), toast);
+        }
     }
 
     fn ui_main_content(&mut self, ui: &mut egui::Ui, global_search: &str, toast: &mut Option<String>) {
@@ -528,7 +546,7 @@ impl ResmonNetworkState {
                     ui.label(
                         egui::RichText::new(format!("{} processos com sockets", self.procs.len()))
                             .size(11.5)
-                            .color(theme::TEXT_DIM),
+                            .color(theme::text_dim()),
                     );
                 });
             },
@@ -560,7 +578,7 @@ impl ResmonNetworkState {
                     ui.label(
                         egui::RichText::new(format!("{} conexões totais", self.tcp_conns.len()))
                             .size(11.5)
-                            .color(theme::TEXT_DIM),
+                            .color(theme::text_dim()),
                     );
                 });
             },
@@ -584,7 +602,7 @@ impl ResmonNetworkState {
                 ui.label(
                     egui::RichText::new(format!("{} portas abertas (TCP/UDP)", self.listening_ports.len()))
                         .size(11.5)
-                        .color(theme::TEXT_DIM),
+                        .color(theme::text_dim()),
                 );
             },
         );
@@ -599,7 +617,7 @@ impl ResmonNetworkState {
         // Toolbar: Filter + Flush DNS + Hosts File Inspector
         ui.horizontal(|ui| {
             ui.add_space(4.0);
-            ui.label(egui::RichText::new("\u{E721}").font(FontId::proportional(12.0)).color(theme::TEXT_DIM));
+            ui.label(egui::RichText::new("\u{E721}").font(FontId::proportional(12.0)).color(theme::text_dim()));
             ui.add(
                 egui::TextEdit::singleline(&mut self.filter)
                     .hint_text("Filtrar processo, IP ou porta...")
@@ -646,6 +664,19 @@ impl ResmonNetworkState {
             {
                 self.hosts_entries = crate::native::read_hosts_file();
                 self.show_hosts_modal = true;
+            }
+            if theme::action_button(
+                ui,
+                "\u{E83D}",
+                "Regras do Firewall",
+                theme::BtnKind::Default,
+                true,
+            )
+            .on_hover_text("Listar e desbloquear regras criadas pelo TaskMgr Rs no Firewall do Windows")
+            .clicked()
+            {
+                self.fw_rules = list_taskmgr_firewall_rules();
+                self.show_fw_modal = true;
             }
         });
         ui.add_space(4.0);
@@ -735,7 +766,7 @@ impl ResmonNetworkState {
                             let row_bg = if is_checked {
                                 Color32::from_rgba_unmultiplied(96, 205, 255, 26)
                             } else if resp.hovered() {
-                                theme::NAV_HOVER
+                                theme::nav_hover()
                             } else if idx % 2 == 1 {
                                 Color32::from_rgba_unmultiplied(255, 255, 255, 4)
                             } else {
@@ -749,19 +780,19 @@ impl ResmonNetworkState {
                             }
 
                             let c1 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[1], row_rect.top()), Pos2::new(row_rect.left() + xs[2], row_rect.bottom()));
-                            render_cell_text(ui, c1, &p.name, false, theme::TEXT, true);
+                            render_cell_text(ui, c1, &p.name, false, theme::text_color(), true);
 
                             let c2 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[2], row_rect.top()), Pos2::new(row_rect.left() + xs[3], row_rect.bottom()));
-                            render_cell_text(ui, c2, &p.pid.to_string(), true, theme::TEXT_DIM, false);
+                            render_cell_text(ui, c2, &p.pid.to_string(), true, theme::text_dim(), false);
 
                             let c3 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[3], row_rect.top()), Pos2::new(row_rect.left() + xs[4], row_rect.bottom()));
-                            render_cell_text(ui, c3, &fmt_thousands(p.send_bps), true, theme::TEXT, false);
+                            render_cell_text(ui, c3, &fmt_thousands(p.send_bps), true, theme::text_color(), false);
 
                             let c4 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[4], row_rect.top()), Pos2::new(row_rect.left() + xs[5], row_rect.bottom()));
-                            render_cell_text(ui, c4, &fmt_thousands(p.recv_bps), true, theme::TEXT, false);
+                            render_cell_text(ui, c4, &fmt_thousands(p.recv_bps), true, theme::text_color(), false);
 
                             let c5 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[5], row_rect.top()), Pos2::new(row_rect.left() + xs[6], row_rect.bottom()));
-                            render_cell_text(ui, c5, &fmt_thousands(p.total_bps), true, theme::TEXT, true);
+                            render_cell_text(ui, c5, &fmt_thousands(p.total_bps), true, theme::text_color(), true);
 
                             render_resmon_proc_context_menu(
                                 &resp,
@@ -878,6 +909,7 @@ impl ResmonNetworkState {
                     .collect();
                 let mut open_props: Option<u32> = None;
                 let mut fw_block: Option<(String, String)> = None;
+                let mut close_tcp: Option<(String, u16, String, u16)> = None;
 
                 egui::ScrollArea::vertical()
                     .id_salt("resmon_net_tcp_vscroll")
@@ -888,7 +920,7 @@ impl ResmonNetworkState {
                             let c = tcp_view[idx];
                             let (row_rect, resp) = ui.allocate_exact_size(egui::vec2(table_w, 24.0), Sense::click());
                             let row_bg = if resp.hovered() {
-                                theme::NAV_HOVER
+                                theme::nav_hover()
                             } else if idx % 2 == 1 {
                                 Color32::from_rgba_unmultiplied(255, 255, 255, 4)
                             } else {
@@ -897,46 +929,63 @@ impl ResmonNetworkState {
                             ui.painter_at(row_rect).rect_filled(row_rect, 0.0, row_bg);
 
                             let c0 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[0], row_rect.top()), Pos2::new(row_rect.left() + xs[1], row_rect.bottom()));
-                            render_cell_text(ui, c0, &c.proc_name, false, theme::TEXT, true);
+                            render_cell_text(ui, c0, &c.proc_name, false, theme::text_color(), true);
 
                             let c1 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[1], row_rect.top()), Pos2::new(row_rect.left() + xs[2], row_rect.bottom()));
-                            render_cell_text(ui, c1, &c.pid.to_string(), true, theme::TEXT_DIM, false);
+                            render_cell_text(ui, c1, &c.pid.to_string(), true, theme::text_dim(), false);
 
                             let c2 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[2], row_rect.top()), Pos2::new(row_rect.left() + xs[3], row_rect.bottom()));
-                            render_cell_text(ui, c2, &c.local_addr, false, theme::TEXT_DIM, false);
+                            render_cell_text(ui, c2, &c.local_addr, false, theme::text_dim(), false);
 
                             let c3 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[3], row_rect.top()), Pos2::new(row_rect.left() + xs[4], row_rect.bottom()));
-                            render_cell_text(ui, c3, &c.local_port.to_string(), true, theme::TEXT, false);
+                            render_cell_text(ui, c3, &c.local_port.to_string(), true, theme::text_color(), false);
 
                             let c4 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[4], row_rect.top()), Pos2::new(row_rect.left() + xs[5], row_rect.bottom()));
-                            render_cell_text(ui, c4, &c.remote_addr, false, theme::TEXT, false);
+                            render_cell_text(ui, c4, &c.remote_addr, false, theme::text_color(), false);
 
                             let c5 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[5], row_rect.top()), Pos2::new(row_rect.left() + xs[6], row_rect.bottom()));
-                            render_cell_text(ui, c5, &c.remote_port.to_string(), true, theme::TEXT, false);
+                            render_cell_text(ui, c5, &c.remote_port.to_string(), true, theme::text_color(), false);
 
                             let c6 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[6], row_rect.top()), Pos2::new(row_rect.left() + xs[7], row_rect.bottom()));
-                            render_cell_text(ui, c6, c.protocol, false, theme::TEXT_DIM, false);
+                            render_cell_text(ui, c6, c.protocol, false, theme::text_dim(), false);
 
                             let state_col = if c.state == "Estabelecido" {
                                 Color32::from_rgb(0, 210, 110)
                             } else {
-                                theme::TEXT_DIM
+                                theme::text_dim()
                             };
                             let c7 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[7], row_rect.top()), Pos2::new(row_rect.left() + xs[8], row_rect.bottom()));
                             render_cell_text(ui, c7, c.state, false, state_col, c.state == "Estabelecido");
 
                             let c8 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[8], row_rect.top()), Pos2::new(row_rect.left() + xs[9], row_rect.bottom()));
                             let lat_str = if c.latency_ms > 0 { c.latency_ms.to_string() } else { "-".to_string() };
-                            render_cell_text(ui, c8, &lat_str, true, theme::TEXT_DIM, false);
+                            render_cell_text(ui, c8, &lat_str, true, theme::text_dim(), false);
 
                             let c_pid = c.pid;
                             let c_name = c.proc_name.clone();
+                            let c_local = c.local_addr.clone();
+                            let c_lport = c.local_port;
                             let c_remote = c.remote_addr.clone();
                             let c_rport = c.remote_port;
+                            let c_is_ipv4_tcp = c.protocol == "TCP";
                             let c_path = pid_paths.get(&c_pid).cloned().unwrap_or_default();
                             resp.context_menu(|ui| {
                                 if ui.button(crate::i18n::t("Propriedades do Processo")).clicked() {
                                     open_props = Some(c_pid);
+                                    ui.close();
+                                }
+                                if c_is_ipv4_tcp
+                                    && !c_remote.is_empty()
+                                    && c_remote != "0.0.0.0"
+                                    && ui
+                                        .button(crate::i18n::tr3(
+                                            "🔌 Encerrar Conexão TCP (TCPView)",
+                                            "🔌 Close TCP Connection (TCPView)",
+                                            "🔌 Cerrar Conexión TCP (TCPView)",
+                                        ))
+                                        .clicked()
+                                {
+                                    close_tcp = Some((c_local.clone(), c_lport, c_remote.clone(), c_rport));
                                     ui.close();
                                 }
                                 if !c_remote.is_empty() && c_remote != "0.0.0.0" && c_remote != "::" {
@@ -962,6 +1011,16 @@ impl ResmonNetworkState {
 
                 if let Some(pid) = open_props {
                     self.open_props_pid = Some(pid);
+                }
+                if let Some((la, lp, ra, rp)) = close_tcp {
+                    match close_tcp_connection_ipv4(&la, lp, &ra, rp) {
+                        Ok(()) => {
+                            *toast = Some(format!("Conexão TCP encerrada: {la}:{lp} → {ra}:{rp}"));
+                        }
+                        Err(e) => {
+                            *toast = Some(format!("Erro ao encerrar TCP: {e}"));
+                        }
+                    }
                 }
                 if let Some((exe_name, exe_path)) = fw_block {
                     match block_app_in_firewall(&exe_name, &exe_path) {
@@ -1065,7 +1124,7 @@ impl ResmonNetworkState {
                             let lp = listen_view[idx];
                             let (row_rect, resp) = ui.allocate_exact_size(egui::vec2(table_w, 24.0), Sense::click());
                             let row_bg = if resp.hovered() {
-                                theme::NAV_HOVER
+                                theme::nav_hover()
                             } else if idx % 2 == 1 {
                                 Color32::from_rgba_unmultiplied(255, 255, 255, 4)
                             } else {
@@ -1074,22 +1133,22 @@ impl ResmonNetworkState {
                             ui.painter_at(row_rect).rect_filled(row_rect, 0.0, row_bg);
 
                             let c0 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[0], row_rect.top()), Pos2::new(row_rect.left() + xs[1], row_rect.bottom()));
-                            render_cell_text(ui, c0, &lp.proc_name, false, theme::TEXT, true);
+                            render_cell_text(ui, c0, &lp.proc_name, false, theme::text_color(), true);
 
                             let c1 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[1], row_rect.top()), Pos2::new(row_rect.left() + xs[2], row_rect.bottom()));
-                            render_cell_text(ui, c1, &lp.pid.to_string(), true, theme::TEXT_DIM, false);
+                            render_cell_text(ui, c1, &lp.pid.to_string(), true, theme::text_dim(), false);
 
                             let c2 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[2], row_rect.top()), Pos2::new(row_rect.left() + xs[3], row_rect.bottom()));
-                            render_cell_text(ui, c2, lp.protocol, false, theme::ACCENT, false);
+                            render_cell_text(ui, c2, lp.protocol, false, theme::accent_color(), false);
 
                             let c3 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[3], row_rect.top()), Pos2::new(row_rect.left() + xs[4], row_rect.bottom()));
-                            render_cell_text(ui, c3, &lp.port.to_string(), true, theme::TEXT, true);
+                            render_cell_text(ui, c3, &lp.port.to_string(), true, theme::text_color(), true);
 
                             let c4 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[4], row_rect.top()), Pos2::new(row_rect.left() + xs[5], row_rect.bottom()));
-                            render_cell_text(ui, c4, &lp.address, false, theme::TEXT_DIM, false);
+                            render_cell_text(ui, c4, &lp.address, false, theme::text_dim(), false);
 
                             let c5 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[5], row_rect.top()), Pos2::new(row_rect.left() + xs[6], row_rect.bottom()));
-                            render_cell_text(ui, c5, lp.firewall_status, false, theme::TEXT_DIM, false);
+                            render_cell_text(ui, c5, lp.firewall_status, false, theme::text_dim(), false);
                         }
                     });
             });
@@ -1104,7 +1163,7 @@ impl ResmonNetworkState {
             .default_size([660.0, 420.0])
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("\u{E721}").color(theme::TEXT_DIM));
+                    ui.label(egui::RichText::new("\u{E721}").color(theme::text_dim()));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.hosts_filter)
                             .hint_text("Filtrar IP, domínio ou comentário...")
@@ -1120,7 +1179,7 @@ impl ResmonNetworkState {
                         ui.label(
                             egui::RichText::new(format!("{} mapeamentos ativos", self.hosts_entries.len()))
                                 .size(11.5)
-                                .color(theme::TEXT_DIM),
+                                .color(theme::text_dim()),
                         );
                     });
                 });
@@ -1146,7 +1205,7 @@ impl ResmonNetworkState {
                     ui.vertical_centered(|ui| {
                         ui.label(
                             egui::RichText::new("Nenhum mapeamento personalizado ativo encontrado no arquivo hosts (padrão limpo do Windows).")
-                                .color(theme::TEXT_DIM),
+                                .color(theme::text_dim()),
                         );
                     });
                 } else {
@@ -1169,7 +1228,7 @@ impl ResmonNetworkState {
                                 let h = filtered[idx];
                                 let (row_rect, resp) = ui.allocate_exact_size(egui::vec2(table_w, 24.0), Sense::hover());
                                 let row_bg = if resp.hovered() {
-                                    theme::NAV_HOVER
+                                    theme::nav_hover()
                                 } else if idx % 2 == 1 {
                                     Color32::from_rgba_unmultiplied(255, 255, 255, 4)
                                 } else {
@@ -1181,23 +1240,107 @@ impl ResmonNetworkState {
                                 let (st_txt, st_col) = if h.enabled {
                                     ("Ativo", Color32::from_rgb(0, 210, 110))
                                 } else {
-                                    ("Comentado", theme::TEXT_DIM)
+                                    ("Comentado", theme::text_dim())
                                 };
                                 render_cell_text(ui, c0, st_txt, false, st_col, h.enabled);
 
                                 let c1 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[1], row_rect.top()), Pos2::new(row_rect.left() + xs[2], row_rect.bottom()));
-                                render_cell_text(ui, c1, &h.ip, false, theme::ACCENT, false);
+                                render_cell_text(ui, c1, &h.ip, false, theme::accent_color(), false);
 
                                 let c2 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[2], row_rect.top()), Pos2::new(row_rect.left() + xs[3], row_rect.bottom()));
-                                render_cell_text(ui, c2, &h.host, false, theme::TEXT, true);
+                                render_cell_text(ui, c2, &h.host, false, theme::text_color(), true);
 
                                 let c3 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[3], row_rect.top()), Pos2::new(row_rect.left() + xs[4], row_rect.bottom()));
-                                render_cell_text(ui, c3, &h.comment, false, theme::TEXT_DIM, false);
+                                render_cell_text(ui, c3, &h.comment, false, theme::text_dim(), false);
                             }
                         });
                 }
             });
         self.show_hosts_modal = open;
+    }
+
+    fn ui_firewall_modal(&mut self, ctx: &egui::Context, toast: &mut Option<String>) {
+        let mut open = self.show_fw_modal;
+        let mut remove_rule: Option<String> = None;
+        let mut reload_rules = false;
+
+        egui::Window::new(crate::i18n::tr3(
+            "Regras do Firewall (TaskMgr Rs)",
+            "Firewall Rules (TaskMgr Rs)",
+            "Reglas del Firewall (TaskMgr Rs)",
+        ))
+        .open(&mut open)
+        .default_size([560.0, 360.0])
+        .resizable(true)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} {}",
+                        self.fw_rules.len(),
+                        crate::i18n::tr3("regras ativas criadas pelo TaskMgr Rs", "active rules created by TaskMgr Rs", "reglas activas creadas por TaskMgr Rs")
+                    ))
+                    .size(12.0)
+                    .color(theme::text_dim()),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::fluent_button(ui, "\u{E72C}", "Atualizar", true).clicked() {
+                        reload_rules = true;
+                    }
+                });
+            });
+            ui.separator();
+
+            if self.fw_rules.is_empty() {
+                ui.add_space(16.0);
+                ui.label(
+                    egui::RichText::new(crate::i18n::tr3(
+                        "Nenhum aplicativo bloqueado pelo TaskMgr Rs no Firewall do Windows.",
+                        "No applications blocked by TaskMgr Rs in Windows Firewall.",
+                        "No hay aplicaciones bloqueadas por TaskMgr Rs en el Firewall de Windows.",
+                    ))
+                    .color(theme::text_dim()),
+                );
+            } else {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for rule in &self.fw_rules {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(rule).monospace().size(12.0));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if theme::fluent_button_ex(
+                                    ui,
+                                    "\u{E74D}",
+                                    None,
+                                    crate::i18n::tr3("Desbloquear", "Unblock", "Desbloquear"),
+                                    true,
+                                    theme::BtnKind::Danger,
+                                )
+                                .clicked()
+                                {
+                                    remove_rule = Some(rule.clone());
+                                }
+                            });
+                        });
+                        ui.separator();
+                    }
+                });
+            }
+        });
+
+        if let Some(name) = remove_rule {
+            match delete_firewall_rule(&name) {
+                Ok(()) => {
+                    *toast = Some(format!("Regra removida do Firewall: {name}"));
+                    reload_rules = true;
+                }
+                Err(e) => *toast = Some(format!("Erro ao remover regra: {e}")),
+            }
+        }
+        if reload_rules {
+            self.fw_rules = list_taskmgr_firewall_rules();
+        }
+        self.show_fw_modal = open;
     }
 
     fn ui_sidebar(&mut self, ui: &mut egui::Ui, width: f32) {
@@ -1266,4 +1409,82 @@ fn block_app_in_firewall(exe_name: &str, exe_path: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Closes a single IPv4 TCP connection via `SetTcpEntry` (`MIB_TCP_STATE_DELETE_TCB = 12`).
+fn close_tcp_connection_ipv4(
+    local_addr: &str,
+    local_port: u16,
+    remote_addr: &str,
+    remote_port: u16,
+) -> Result<(), String> {
+    let la: std::net::Ipv4Addr = local_addr
+        .parse()
+        .map_err(|_| "Endereço IPv4 local inválido".to_string())?;
+    let ra: std::net::Ipv4Addr = remote_addr
+        .parse()
+        .map_err(|_| "Endereço IPv4 remoto inválido".to_string())?;
+
+    let row = MibTcpRow {
+        state: 12, // MIB_TCP_STATE_DELETE_TCB
+        local_addr: u32::from_ne_bytes(la.octets()),
+        local_port: local_port.to_be() as u32,
+        remote_addr: u32::from_ne_bytes(ra.octets()),
+        remote_port: remote_port.to_be() as u32,
+    };
+    let rc = unsafe { SetTcpEntry(&row) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(format!("SetTcpEntry retornou erro {rc} (execute como Administrador)."))
+    }
+}
+
+/// Lists all Windows Firewall rules created by TaskMgr Rs (`TaskMgrRs Block ...`).
+fn list_taskmgr_firewall_rules() -> Vec<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let ps = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+try {
+    Get-NetFirewallRule -DisplayName 'TaskMgrRs Block *' -ErrorAction SilentlyContinue |
+      Select-Object -ExpandProperty DisplayName | Sort-Object -Unique
+} catch {}
+"#;
+    let Ok(out) = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("TaskMgrRs Block "))
+        .map(str::to_string)
+        .collect()
+}
+
+fn delete_firewall_rule(rule_name: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let status = std::process::Command::new("netsh")
+        .args([
+            "advfirewall",
+            "firewall",
+            "delete",
+            "rule",
+            &format!("name={rule_name}"),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Execute como Administrador para remover regras do Firewall.".to_string())
+    }
 }

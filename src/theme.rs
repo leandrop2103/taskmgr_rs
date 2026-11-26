@@ -1,4 +1,145 @@
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Sense, Stroke};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+// Active resolved theme: 0 = Dark, 1 = Light, 2 = HighContrast
+static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
+
+pub fn is_light_theme() -> bool {
+    ACTIVE_THEME.load(Ordering::Acquire) == 1
+}
+
+pub fn title_bg() -> Color32 {
+    match ACTIVE_THEME.load(Ordering::Acquire) {
+        1 => Color32::from_rgb(0xea, 0xea, 0xea),
+        2 => Color32::BLACK,
+        _ => TITLE_BG,
+    }
+}
+
+pub fn content_bg() -> Color32 {
+    match ACTIVE_THEME.load(Ordering::Acquire) {
+        1 => Color32::from_rgb(0xf3, 0xf3, 0xf3),
+        2 => Color32::BLACK,
+        _ => CONTENT_BG,
+    }
+}
+
+pub fn panel_bg() -> Color32 {
+    match ACTIVE_THEME.load(Ordering::Acquire) {
+        1 => Color32::from_rgb(0xff, 0xff, 0xff),
+        2 => Color32::from_rgb(0x0c, 0x0c, 0x0c),
+        _ => PANEL_BG,
+    }
+}
+
+pub fn nav_selected() -> Color32 {
+    match ACTIVE_THEME.load(Ordering::Acquire) {
+        1 => Color32::from_rgb(0xdc, 0xe8, 0xf6),
+        2 => Color32::from_rgb(0x00, 0x4e, 0x9a),
+        _ => NAV_SELECTED,
+    }
+}
+
+pub fn nav_hover() -> Color32 {
+    match ACTIVE_THEME.load(Ordering::Acquire) {
+        1 => Color32::from_rgb(0xe2, 0xe2, 0xe2),
+        2 => Color32::from_rgb(0x1f, 0x1f, 0x1f),
+        _ => NAV_HOVER,
+    }
+}
+
+pub fn text_color() -> Color32 {
+    match ACTIVE_THEME.load(Ordering::Acquire) {
+        1 => Color32::from_rgb(0x1a, 0x1a, 0x1a),
+        _ => TEXT,
+    }
+}
+
+pub fn text_dim() -> Color32 {
+    match ACTIVE_THEME.load(Ordering::Acquire) {
+        1 => Color32::from_rgb(0x4a, 0x4a, 0x4a),
+        2 => Color32::from_rgb(0xe0, 0xe0, 0xe0),
+        _ => TEXT_DIM,
+    }
+}
+
+pub fn grid_line() -> Color32 {
+    match ACTIVE_THEME.load(Ordering::Acquire) {
+        1 => Color32::from_rgb(0xcc, 0xcc, 0xcc),
+        2 => Color32::from_rgb(0xff, 0xff, 0x00),
+        _ => GRID_LINE,
+    }
+}
+
+pub fn accent_color() -> Color32 {
+    match ACTIVE_THEME.load(Ordering::Acquire) {
+        1 => Color32::from_rgb(0x00, 0x5a, 0x9e),
+        2 => Color32::from_rgb(0x00, 0xff, 0xff),
+        _ => ACCENT,
+    }
+}
+
+pub fn danger_color() -> Color32 {
+    match ACTIVE_THEME.load(Ordering::Acquire) {
+        1 => Color32::from_rgb(0xc4, 0x2b, 0x1c),
+        2 => Color32::from_rgb(0xff, 0x55, 0x55),
+        _ => DANGER,
+    }
+}
+
+pub fn success_color() -> Color32 {
+    match ACTIVE_THEME.load(Ordering::Acquire) {
+        1 => Color32::from_rgb(0x10, 0x7c, 0x10),
+        2 => Color32::from_rgb(0x00, 0xff, 0x66),
+        _ => Color32::from_rgb(0x58, 0xd6, 0x8d),
+    }
+}
+
+pub fn warning_color() -> Color32 {
+    match ACTIVE_THEME.load(Ordering::Acquire) {
+        1 => Color32::from_rgb(0xb4, 0x53, 0x09),
+        2 => Color32::from_rgb(0xff, 0xff, 0x00),
+        _ => Color32::from_rgb(0xfc, 0xc4, 0x19),
+    }
+}
+
+pub fn heat_base() -> Color32 {
+    match ACTIVE_THEME.load(Ordering::Acquire) {
+        1 => Color32::from_rgb(0xdf, 0xee, 0xfc),
+        2 => Color32::from_rgb(0x00, 0x26, 0x54),
+        _ => HEAT_BASE,
+    }
+}
+
+pub fn heat_max() -> Color32 {
+    match ACTIVE_THEME.load(Ordering::Acquire) {
+        1 => Color32::from_rgb(0x90, 0xc8, 0xf6),
+        2 => Color32::from_rgb(0x00, 0x5a, 0x9e),
+        _ => HEAT_MAX,
+    }
+}
+
+pub fn sparkline_color(metric_idx: usize) -> Color32 {
+    if is_light_theme() {
+        match metric_idx {
+            0 => Color32::from_rgb(0x00, 0x5a, 0x9e), // CPU: Deep Blue
+            1 => Color32::from_rgb(0x7b, 0x2c, 0xbf), // Mem: Deep Purple
+            2 => Color32::from_rgb(0x00, 0x79, 0x6b), // Disk: Deep Teal
+            3 => Color32::from_rgb(0xd9, 0x77, 0x06), // Net: Deep Amber
+            4 => Color32::from_rgb(0xb4, 0x53, 0x09), // GPU: Burnt Gold
+            _ => accent_color(),
+        }
+    } else {
+        match metric_idx {
+            0 => accent_color(),
+            1 => Color32::from_rgb(0xbb, 0x86, 0xfc),
+            2 => Color32::from_rgb(0x20, 0xdb, 0xb8),
+            3 => Color32::from_rgb(0xff, 0xa5, 0x00),
+            4 => Color32::from_rgb(0xf5, 0xc5, 0x18),
+            _ => accent_color(),
+        }
+    }
+}
 
 pub const TITLE_BG: Color32 = Color32::from_rgb(0x1f, 0x1f, 0x1f);
 pub const CONTENT_BG: Color32 = Color32::from_rgb(0x19, 0x19, 0x19);
@@ -17,8 +158,6 @@ pub const MEM_COLOR: Color32 = Color32::from_rgb(0x8b, 0x12, 0xae);
 pub const DISK_COLOR: Color32 = Color32::from_rgb(0x4d, 0xa5, 0x00);
 pub const NET_COLOR: Color32 = Color32::from_rgb(0xa7, 0x4a, 0x6c);
 pub const GPU_COLOR: Color32 = Color32::from_rgb(0x60, 0xcd, 0xff);
-pub const SURFACE: Color32 = PANEL_BG;
-pub const BORDER: Color32 = GRID_LINE;
 pub const DANGER: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
 
 pub const ICON_FONT_DATA: &[u8] = include_bytes!("../assets/SegoeIcons.ttf");
@@ -45,14 +184,25 @@ pub fn apply_visuals(ctx: &egui::Context, mode: crate::config::ThemeMode) {
         }
         other => other,
     };
+    ACTIVE_THEME.store(
+        match resolved {
+            ThemeMode::Light => 1,
+            ThemeMode::HighContrast => 2,
+            ThemeMode::Dark | ThemeMode::Auto => 0,
+        },
+        Ordering::Release,
+    );
 
     let mut v = match resolved {
         ThemeMode::Light => {
             let mut l = egui::Visuals::light();
             l.panel_fill = Color32::from_rgb(0xf3, 0xf3, 0xf3);
-            l.window_fill = Color32::from_rgb(0xfc, 0xfc, 0xfc);
+            l.window_fill = Color32::from_rgb(0xff, 0xff, 0xff);
             l.extreme_bg_color = Color32::from_rgb(0xe8, 0xe8, 0xe8);
+            l.override_text_color = Some(Color32::from_rgb(0x1a, 0x1a, 0x1a));
+            l.hyperlink_color = Color32::from_rgb(0x00, 0x5a, 0x9e);
             l.selection.bg_fill = Color32::from_rgb(0x00, 0x67, 0xc0);
+            l.selection.stroke = Stroke::new(1.0, Color32::WHITE);
             l
         }
         ThemeMode::HighContrast => {
@@ -209,12 +359,21 @@ pub fn fluent_button_ex(
     }
 
     let p = ui.painter_at(rect);
+    let light = is_light_theme();
     let (bg, border, top_hi) = if !enabled {
-        (
-            Color32::from_rgba_unmultiplied(0x26, 0x26, 0x26, 140),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 10),
-            Color32::TRANSPARENT,
-        )
+        if light {
+            (
+                Color32::from_rgba_unmultiplied(0xe6, 0xe6, 0xe6, 180),
+                Color32::from_rgba_unmultiplied(0, 0, 0, 20),
+                Color32::TRANSPARENT,
+            )
+        } else {
+            (
+                Color32::from_rgba_unmultiplied(0x26, 0x26, 0x26, 140),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+                Color32::TRANSPARENT,
+            )
+        }
     } else if resp.is_pointer_button_down_on() {
         match kind {
             BtnKind::Primary | BtnKind::Accent => (
@@ -223,20 +382,22 @@ pub fn fluent_button_ex(
                 Color32::TRANSPARENT,
             ),
             BtnKind::Danger => (
-                Color32::from_rgb(0x48, 0x22, 0x24),
+                Color32::from_rgb(0x9e, 0x2a, 0x2b),
                 Color32::from_rgb(0xe8, 0x5d, 0x64),
                 Color32::TRANSPARENT,
             ),
             BtnKind::Eco => (
-                Color32::from_rgb(0x1e, 0x3b, 0x29),
+                Color32::from_rgb(0x1e, 0x5c, 0x35),
                 Color32::from_rgb(0x50, 0xc8, 0x78),
                 Color32::TRANSPARENT,
             ),
-            BtnKind::Normal | BtnKind::Default | BtnKind::Subtle => (
-                Color32::from_rgb(0x23, 0x23, 0x23),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-                Color32::TRANSPARENT,
-            ),
+            BtnKind::Normal | BtnKind::Default | BtnKind::Subtle => {
+                if light {
+                    (Color32::from_rgb(0xd8, 0xd8, 0xd8), Color32::from_rgba_unmultiplied(0, 0, 0, 40), Color32::TRANSPARENT)
+                } else {
+                    (Color32::from_rgb(0x23, 0x23, 0x23), Color32::from_rgba_unmultiplied(255, 255, 255, 20), Color32::TRANSPARENT)
+                }
+            }
         }
     } else if resp.hovered() {
         match kind {
@@ -246,20 +407,22 @@ pub fn fluent_button_ex(
                 Color32::from_rgba_unmultiplied(255, 255, 255, 55),
             ),
             BtnKind::Danger => (
-                Color32::from_rgb(0x3f, 0x24, 0x26),
+                Color32::from_rgb(0xb8, 0x32, 0x36),
                 Color32::from_rgb(0xff, 0x75, 0x7c),
                 Color32::from_rgba_unmultiplied(255, 180, 180, 45),
             ),
             BtnKind::Eco => (
-                Color32::from_rgb(0x24, 0x3e, 0x2d),
+                Color32::from_rgb(0x24, 0x6b, 0x3e),
                 Color32::from_rgb(0x58, 0xd6, 0x8d),
                 Color32::from_rgba_unmultiplied(180, 255, 200, 45),
             ),
-            BtnKind::Normal | BtnKind::Default | BtnKind::Subtle => (
-                Color32::from_rgb(0x36, 0x36, 0x36),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 36),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 48),
-            ),
+            BtnKind::Normal | BtnKind::Default | BtnKind::Subtle => {
+                if light {
+                    (Color32::from_rgb(0xe8, 0xe8, 0xe8), Color32::from_rgba_unmultiplied(0, 0, 0, 45), Color32::TRANSPARENT)
+                } else {
+                    (Color32::from_rgb(0x36, 0x36, 0x36), Color32::from_rgba_unmultiplied(255, 255, 255, 36), Color32::from_rgba_unmultiplied(255, 255, 255, 48))
+                }
+            }
         }
     } else {
         match kind {
@@ -269,20 +432,22 @@ pub fn fluent_button_ex(
                 Color32::from_rgba_unmultiplied(255, 255, 255, 40),
             ),
             BtnKind::Danger => (
-                Color32::from_rgb(0x2e, 0x26, 0x27),
+                if light { Color32::from_rgb(0xc8, 0x3c, 0x3e) } else { Color32::from_rgb(0x2e, 0x26, 0x27) },
                 Color32::from_rgba_unmultiplied(255, 110, 110, 40),
                 Color32::from_rgba_unmultiplied(255, 255, 255, 26),
             ),
             BtnKind::Eco => (
-                Color32::from_rgb(0x23, 0x30, 0x27),
+                if light { Color32::from_rgb(0x1f, 0x7a, 0x43) } else { Color32::from_rgb(0x23, 0x30, 0x27) },
                 Color32::from_rgba_unmultiplied(80, 200, 120, 45),
                 Color32::from_rgba_unmultiplied(255, 255, 255, 26),
             ),
-            BtnKind::Normal | BtnKind::Default | BtnKind::Subtle => (
-                Color32::from_rgb(0x2c, 0x2c, 0x2c),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 30),
-            ),
+            BtnKind::Normal | BtnKind::Default | BtnKind::Subtle => {
+                if light {
+                    (Color32::from_rgb(0xf4, 0xf4, 0xf4), Color32::from_rgba_unmultiplied(0, 0, 0, 32), Color32::TRANSPARENT)
+                } else {
+                    (Color32::from_rgb(0x2c, 0x2c, 0x2c), Color32::from_rgba_unmultiplied(255, 255, 255, 20), Color32::from_rgba_unmultiplied(255, 255, 255, 30))
+                }
+            }
         }
     };
 
@@ -295,8 +460,15 @@ pub fn fluent_button_ex(
         );
     }
 
+    let is_colored_btn = matches!(kind, BtnKind::Primary | BtnKind::Accent | BtnKind::Danger | BtnKind::Eco);
     let text_col = if enabled {
-        TEXT
+        if light && !is_colored_btn {
+            Color32::from_rgb(0x1a, 0x1a, 0x1a)
+        } else {
+            TEXT
+        }
+    } else if light {
+        Color32::from_rgba_unmultiplied(120, 120, 120, 150)
     } else {
         Color32::from_rgba_unmultiplied(180, 180, 180, 110)
     };

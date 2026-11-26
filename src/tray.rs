@@ -17,8 +17,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-    Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -135,6 +135,9 @@ pub fn set_autostart_enabled(enable: bool, start_minimized: bool) -> Result<(), 
 const WM_TRAYICON: u32 = WM_APP + 1;
 const WM_TRAY_UPDATE: u32 = WM_APP + 2;
 const WM_TRAY_SHUTDOWN: u32 = WM_APP + 3;
+const WM_TRAY_NOTIFY: u32 = WM_APP + 4;
+
+static TRAY_NOTIFY_BUF: OnceLock<std::sync::Mutex<Option<(String, String)>>> = OnceLock::new();
 
 const CMD_SHOW: usize = 1001;
 const CMD_MINI: usize = 1002;
@@ -205,6 +208,25 @@ impl TrayManager {
 
     pub fn poll_action(&self) -> Option<TrayAction> {
         self.rx.try_recv().ok()
+    }
+
+    /// Shows a native Windows tray balloon/toast notification (`NIF_INFO`).
+    pub fn notify(&self, title: &str, message: &str) {
+        let slot = TRAY_NOTIFY_BUF.get_or_init(|| std::sync::Mutex::new(None));
+        if let Ok(mut g) = slot.lock() {
+            *g = Some((title.to_string(), message.to_string()));
+        }
+        let hwnd_raw = TRAY_HWND.load(Ordering::Acquire);
+        if hwnd_raw != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut c_void)),
+                    WM_TRAY_NOTIFY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
     }
 
     pub fn shutdown(&self) {
@@ -426,6 +448,29 @@ unsafe extern "system" fn tray_wnd_proc(
                 if old != 0 {
                     let _ = DestroyIcon(HICON(old as *mut c_void));
                 }
+            }
+            LRESULT(0)
+        },
+        WM_TRAY_NOTIFY => unsafe {
+            if let Some(slot) = TRAY_NOTIFY_BUF.get()
+                && let Ok(mut g) = slot.lock()
+                && let Some((title, body)) = g.take()
+            {
+                let mut nid = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: hwnd,
+                    uID: 1,
+                    uFlags: NIF_INFO,
+                    dwInfoFlags: NIIF_WARNING,
+                    ..Default::default()
+                };
+                for (i, ch) in title.encode_utf16().take(63).enumerate() {
+                    nid.szInfoTitle[i] = ch;
+                }
+                for (i, ch) in body.encode_utf16().take(255).enumerate() {
+                    nid.szInfo[i] = ch;
+                }
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
             }
             LRESULT(0)
         },

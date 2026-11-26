@@ -881,7 +881,7 @@ impl ProcState {
             if theme::fluent_button_ex(
                 ui,
                 if self.tree_mode { "\u{E81E}" } else { "\u{F158}" },
-                if self.tree_mode { Some(theme::ACCENT) } else { None },
+                if self.tree_mode { Some(theme::accent_color()) } else { None },
                 tree_label,
                 true,
                 if self.tree_mode { BtnKind::Primary } else { BtnKind::Normal },
@@ -895,7 +895,7 @@ impl ProcState {
             if theme::fluent_button_ex(
                 ui,
                 "\u{E7C4}",
-                if mod_active { Some(theme::ACCENT) } else { None },
+                if mod_active { Some(theme::accent_color()) } else { None },
                 if mod_active { "Ocultar DLLs" } else { "Módulos [Ctrl+D]" },
                 true,
                 if mod_active { BtnKind::Primary } else { BtnKind::Normal },
@@ -915,7 +915,7 @@ impl ProcState {
             if theme::fluent_button_ex(
                 ui,
                 "\u{E8B7}",
-                if hnd_active { Some(theme::ACCENT) } else { None },
+                if hnd_active { Some(theme::accent_color()) } else { None },
                 if hnd_active { "Ocultar Handles" } else { "Handles [Ctrl+H]" },
                 true,
                 if hnd_active { BtnKind::Primary } else { BtnKind::Normal },
@@ -960,7 +960,7 @@ impl ProcState {
             if theme::fluent_button_ex(
                 ui,
                 "\u{EC42}",
-                Some(Color32::from_rgb(0x58, 0xd6, 0x8d)),
+                Some(theme::success_color()),
                 if eco_on { "Desativar eficiência" } else { "Modo de eficiência" },
                 has_sel,
                 if eco_on { BtnKind::Eco } else { BtnKind::Normal },
@@ -984,7 +984,7 @@ impl ProcState {
             if theme::fluent_button_ex(
                 ui,
                 "\u{E710}",
-                Some(theme::ACCENT),
+                Some(theme::accent_color()),
                 "Executar nova tarefa",
                 true,
                 BtnKind::Primary,
@@ -1056,7 +1056,7 @@ impl ProcState {
         // Header container (60px height gives generous separation between top value and bottom column label)
         let (hrect, _) = ui.allocate_exact_size(egui::vec2(avail_w, 60.0), Sense::hover());
         let p_hdr = ui.painter().with_clip_rect(hrect);
-        p_hdr.rect_filled(hrect, 0.0, theme::CONTENT_BG);
+        p_hdr.rect_filled(hrect, 0.0, theme::content_bg());
 
         // Column keys:
         // When vt.enabled: 0: Nome, 1: Exe, 2: PID, 3: Cmd, 4: VirusTotal, 5: CPU, 6: Mem, 7: Disk, 8: Net, 9: GPU
@@ -1165,10 +1165,10 @@ impl ProcState {
                         Pos2::new(btn_r.left() + 6.0, btn_r.bottom()),
                         Pos2::new(btn_r.right() - 6.0, btn_r.bottom()),
                     ],
-                    Stroke::new(2.0, theme::ACCENT),
+                    Stroke::new(2.0, theme::accent_color()),
                 );
             } else if sortable && resp.hovered() {
-                p_hdr.rect_filled(btn_r, 5.0, theme::NAV_HOVER);
+                p_hdr.rect_filled(btn_r, 5.0, theme::nav_hover());
             } else if is_metric {
                 // Subtle card tint for metric headers like Win11 Task Manager
                 p_hdr.rect_filled(btn_r, 5.0, Color32::from_rgba_unmultiplied(255, 255, 255, 5));
@@ -1256,7 +1256,7 @@ impl ProcState {
                     Align2::RIGHT_CENTER,
                     v_trunc,
                     font_hdr_val.clone(),
-                    theme::TEXT,
+                    theme::text_color(),
                 );
                 // Bottom line: Column name ("CPU", "Memória", "Disco", "Rede", "GPU") + sort arrow
                 p_cell.text(
@@ -1264,7 +1264,7 @@ impl ProcState {
                     Align2::RIGHT_CENTER,
                     l_trunc,
                     font_hdr_lbl.clone(),
-                    if is_sorted { theme::ACCENT } else { theme::TEXT_DIM },
+                    if is_sorted { theme::accent_color() } else { theme::text_dim() },
                 );
             } else {
                 let title_str = crate::i18n::t(match i {
@@ -1282,7 +1282,7 @@ impl ProcState {
                     Align2::LEFT_CENTER,
                     text,
                     font_hdr_lbl.clone(),
-                    if is_sorted { theme::ACCENT } else { theme::TEXT_DIM },
+                    if is_sorted { theme::accent_color() } else { theme::text_dim() },
                 );
             }
 
@@ -1316,7 +1316,7 @@ impl ProcState {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                 p_hdr.line_segment(
                     [Pos2::new(div_x, hrect.top()), Pos2::new(div_x, hrect.bottom())],
-                    Stroke::new(2.0, theme::ACCENT),
+                    Stroke::new(2.0, theme::accent_color()),
                 );
             }
 
@@ -1698,7 +1698,7 @@ impl ProcState {
                                 Align2::LEFT_CENTER,
                                 arrow,
                                 FontId::proportional(13.0),
-                                theme::TEXT_DIM,
+                                theme::text_dim(),
                             );
 
                             // Title
@@ -1712,7 +1712,7 @@ impl ProcState {
                                 Align2::LEFT_CENTER,
                                 format!("{sec_title} ({count})"),
                                 FontId::proportional(12.5),
-                                theme::TEXT,
+                                theme::text_color(),
                             );
 
                             // Display section aggregated values in right metric columns
@@ -1796,7 +1796,7 @@ impl ProcState {
                                     Align2::RIGHT_CENTER,
                                     text,
                                     FontId::proportional(11.5),
-                                    theme::TEXT_DIM,
+                                    theme::text_dim(),
                                 );
                             }
                         }
@@ -1962,14 +1962,14 @@ impl ProcState {
                     let selected = self.sel.as_ref() == Some(&sel_key);
                     let row_rect = rect.shrink2(egui::vec2(2.0, 1.0));
                     if selected {
-                        p.rect_filled(row_rect, 4.0, theme::NAV_SELECTED);
+                        p.rect_filled(row_rect, 4.0, theme::nav_selected());
                         let bar = Rect::from_min_size(
                             row_rect.left_center() - egui::vec2(0.0, 8.0),
                             egui::vec2(3.0, 16.0),
                         );
-                        p.rect_filled(bar, 1.5, theme::ACCENT);
+                        p.rect_filled(bar, 1.5, theme::accent_color());
                     } else if resp.hovered() {
-                        p.rect_filled(row_rect, 4.0, theme::NAV_HOVER);
+                        p.rect_filled(row_rect, 4.0, theme::nav_hover());
                         if let Some(bar_c) = cat_bar {
                             let bar = Rect::from_min_size(
                                 row_rect.left_center() - egui::vec2(0.0, 7.0),
@@ -2014,7 +2014,7 @@ impl ProcState {
                             Align2::LEFT_CENTER,
                             arrow,
                             FontId::proportional(11.0),
-                            theme::TEXT_DIM,
+                            theme::text_dim(),
                         );
                     }
                     let is_suspended = target_pid > 0 && self.suspended_pids.contains(&target_pid);
@@ -2063,7 +2063,7 @@ impl ProcState {
                             Align2::LEFT_CENTER,
                             truncated,
                             font_normal.clone(),
-                            theme::TEXT,
+                            theme::text_color(),
                         );
                         p.line_segment(
                             [
@@ -2076,9 +2076,9 @@ impl ProcState {
 
                     // Columns 1, 2, 3: Nome do processo, PID, Linha de comando
                     let info_cols: [(usize, &str, Color32); 3] = [
-                        (1, &exe, theme::TEXT),
-                        (2, &pid, theme::TEXT_DIM),
-                        (3, &cmd, theme::TEXT_DIM),
+                        (1, &exe, theme::text_color()),
+                        (2, &pid, theme::text_dim()),
+                        (3, &cmd, theme::text_dim()),
                     ];
                     for &(col_idx, t, color) in &info_cols {
                         let col_w = self.col_widths[col_idx];
@@ -2161,11 +2161,11 @@ impl ProcState {
                         let (vt_text, vt_color, vt_sha): (String, Color32, Option<String>) =
                             match vt.get_result(&path) {
                                 None | Some(crate::virustotal::VtScanResult::Queued) => {
-                                    ("Aguardando...".to_string(), theme::TEXT_DIM, None)
+                                    ("Aguardando...".to_string(), theme::text_dim(), None)
                                 }
                                 Some(crate::virustotal::VtScanResult::Scanning) => (
                                     "Analisando...".to_string(),
-                                    Color32::from_rgb(0xfc, 0xc4, 0x19),
+                                    theme::warning_color(),
                                     None,
                                 ),
                                 Some(crate::virustotal::VtScanResult::Clean {
@@ -2174,7 +2174,7 @@ impl ProcState {
                                     sha256,
                                 }) => (
                                     format!("{positives}/{total} Limpo"),
-                                    Color32::from_rgb(0x58, 0xd6, 0x8d),
+                                    theme::success_color(),
                                     Some(sha256),
                                 ),
                                 Some(crate::virustotal::VtScanResult::Detected {
@@ -2187,11 +2187,11 @@ impl ProcState {
                                     Some(sha256),
                                 ),
                                 Some(crate::virustotal::VtScanResult::NotFound { sha256 }) => {
-                                    ("Não listado".to_string(), theme::TEXT_DIM, Some(sha256))
+                                    ("Não listado".to_string(), theme::text_dim(), Some(sha256))
                                 }
                                 Some(crate::virustotal::VtScanResult::RateLimited) => (
                                     "Aguardando cota...".to_string(),
-                                    Color32::from_rgb(0xfc, 0xc4, 0x19),
+                                    theme::warning_color(),
                                     None,
                                 ),
                                 Some(crate::virustotal::VtScanResult::Error(_)) => (
@@ -2328,7 +2328,7 @@ impl ProcState {
                             Pos2::new(x0 + xs[col_idx + 1], rect.bottom()),
                         );
                         let col = if *heat > 0.03 {
-                            theme::lerp(theme::HEAT_BASE, theme::HEAT_MAX, *heat)
+                            theme::lerp(theme::heat_base(), theme::heat_max(), *heat)
                         } else {
                             Color32::TRANSPARENT
                         };
@@ -2348,14 +2348,14 @@ impl ProcState {
                                 self.group_histories.get(&g_exe).map(|arr| &arr[m])
                             };
                             if let Some(hist) = hist_opt {
-                                let (chart_color, min_max) = match m {
-                                    0 => (theme::ACCENT, 15.0f32),                        // CPU: Cyan/Blue
-                                    1 => (Color32::from_rgb(0xbb, 0x86, 0xfc), 50.0f32), // Mem: Purple/Violet
-                                    2 => (Color32::from_rgb(0x20, 0xdb, 0xb8), 1.0f32),  // Disk: Emerald Green
-                                    3 => (Color32::from_rgb(0xff, 0xa5, 0x00), 1.0f32),  // Net: Amber/Orange
-                                    4 => (Color32::from_rgb(0xf5, 0xc5, 0x18), 15.0f32), // GPU: Yellow/Gold
-                                    _ => (theme::ACCENT, 10.0f32),
+                                let min_max = match m {
+                                    0 => 15.0f32,
+                                    1 => 50.0f32,
+                                    2 | 3 => 1.0f32,
+                                    4 => 15.0f32,
+                                    _ => 10.0f32,
                                 };
+                                let chart_color = theme::sparkline_color(m);
                                 let spark_w = 26.0f32;
                                 let spark_h = 13.0f32;
                                 let spark_rect = Rect::from_min_size(
@@ -2377,7 +2377,7 @@ impl ProcState {
                             Align2::RIGHT_CENTER,
                             val_trunc,
                             font_normal.clone(),
-                            theme::TEXT,
+                            theme::text_color(),
                         );
                         p.line_segment(
                             [Pos2::new(cell.right(), rect.top()), Pos2::new(cell.right(), rect.bottom())],
@@ -2554,7 +2554,7 @@ impl ProcState {
                             ui.close();
                         }
                         ui.separator();
-                        ui.label(egui::RichText::new(format!("Integridade: {}", native::get_process_integrity_level(target_pid))).color(theme::TEXT_DIM).size(11.0));
+                        ui.label(egui::RichText::new(format!("Integridade: {}", native::get_process_integrity_level(target_pid))).color(theme::text_dim()).size(11.0));
                         ui.separator();
                         resource_values_menu(
                             ui,
@@ -2578,7 +2578,7 @@ impl ProcState {
             );
             if splitter_resp.hovered() || splitter_resp.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-                ui.painter().rect_filled(splitter_rect, 1.0, theme::ACCENT);
+                ui.painter().rect_filled(splitter_rect, 1.0, theme::accent_color());
             } else {
                 ui.painter().line_segment(
                     [
@@ -2653,7 +2653,7 @@ impl ProcState {
                 Align2::LEFT_CENTER,
                 title,
                 FontId::proportional(12.5),
-                theme::TEXT,
+                theme::text_color(),
             );
 
             // Tab Buttons in the Header (Modules vs Handles)
@@ -2714,8 +2714,8 @@ impl ProcState {
 
             let p_ui = ui.painter();
             if is_mod {
-                p_ui.rect_filled(tab_modules_rect, 4.0, theme::ACCENT.linear_multiply(0.25));
-                p_ui.rect_stroke(tab_modules_rect, 4.0, Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
+                p_ui.rect_filled(tab_modules_rect, 4.0, theme::accent_color().linear_multiply(0.25));
+                p_ui.rect_stroke(tab_modules_rect, 4.0, Stroke::new(1.0, theme::accent_color()), egui::StrokeKind::Inside);
             }
             let mod_label = if !filter_lower.is_empty() {
                 format!("\u{E7C4} DLLs ({}/{})", filtered_modules_indices.len(), self.selected_proc_modules.len())
@@ -2727,12 +2727,12 @@ impl ProcState {
                 Align2::CENTER_CENTER,
                 mod_label,
                 FontId::proportional(11.5),
-                if is_mod { theme::ACCENT } else { theme::TEXT_DIM },
+                if is_mod { theme::accent_color() } else { theme::text_dim() },
             );
 
             if is_hnd {
-                p_ui.rect_filled(tab_handles_rect, 4.0, theme::ACCENT.linear_multiply(0.25));
-                p_ui.rect_stroke(tab_handles_rect, 4.0, Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
+                p_ui.rect_filled(tab_handles_rect, 4.0, theme::accent_color().linear_multiply(0.25));
+                p_ui.rect_stroke(tab_handles_rect, 4.0, Stroke::new(1.0, theme::accent_color()), egui::StrokeKind::Inside);
             }
             let hnd_label = if !filter_lower.is_empty() {
                 format!("\u{E8B7} Handles ({}/{})", filtered_handles_indices.len(), self.selected_proc_handles.len())
@@ -2744,7 +2744,7 @@ impl ProcState {
                 Align2::CENTER_CENTER,
                 hnd_label,
                 FontId::proportional(11.5),
-                if is_hnd { theme::ACCENT } else { theme::TEXT_DIM },
+                if is_hnd { theme::accent_color() } else { theme::text_dim() },
             );
 
             // Filter TextEdit in Header
@@ -2773,7 +2773,7 @@ impl ProcState {
                 Align2::CENTER_CENTER,
                 "\u{E711}",
                 FontId::proportional(12.0),
-                theme::TEXT_DIM,
+                theme::text_dim(),
             );
             if close_resp.clicked() {
                 self.lower_pane_mode = LowerPaneMode::None;
@@ -2783,15 +2783,15 @@ impl ProcState {
             if sel_pid.is_none() {
                 ui.add_space(16.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(egui::RichText::new("Nenhum processo selecionado.").size(12.5).color(theme::TEXT_DIM));
-                    ui.label(egui::RichText::new("Clique em uma linha de processo acima para ver todos os seus módulos e handles abertos.").size(11.5).color(theme::TEXT_DIM));
+                    ui.label(egui::RichText::new("Nenhum processo selecionado.").size(12.5).color(theme::text_dim()));
+                    ui.label(egui::RichText::new("Clique em uma linha de processo acima para ver todos os seus módulos e handles abertos.").size(11.5).color(theme::text_dim()));
                 });
             } else if is_mod {
                 // RENDER MODULES TABLE
                 if self.selected_proc_modules.is_empty() {
                     ui.add_space(16.0);
                     ui.vertical_centered(|ui| {
-                        ui.label(egui::RichText::new("Nenhum módulo acessível para este processo (pode requerer privilégios de administrador ou ser um processo protegido).").size(12.0).color(theme::TEXT_DIM));
+                        ui.label(egui::RichText::new("Nenhum módulo acessível para este processo (pode requerer privilégios de administrador ou ser um processo protegido).").size(12.0).color(theme::text_dim()));
                     });
                 } else {
                     let col_w_name = 200.0f32;
@@ -2841,7 +2841,7 @@ impl ProcState {
                         } else {
                             title.to_string()
                         };
-                        let text_color = if self.module_sort_col == col_idx { theme::ACCENT } else { theme::TEXT_DIM };
+                        let text_color = if self.module_sort_col == col_idx { theme::accent_color() } else { theme::text_dim() };
                         p_chdr.text(Pos2::new(hx, cols_hdr_rect.center().y), Align2::LEFT_CENTER, title_text, FontId::proportional(11.5), text_color);
 
                         hx += w;
@@ -2891,7 +2891,7 @@ impl ProcState {
                                 let mod_color = if is_external {
                                     Color32::from_rgb(0xff, 0xc1, 0x07) // Amber/Yellow
                                 } else {
-                                    theme::TEXT
+                                    theme::text_color()
                                 };
 
                                 let clip1 = Rect::from_min_max(Pos2::new(rx, row_rect.top()), Pos2::new(rx + col_w_name - 12.0, row_rect.bottom()));
@@ -2900,20 +2900,20 @@ impl ProcState {
 
                                 // 2. VirusTotal
                                 let (vt_text, vt_color, vt_sha) = if !vt.is_active() {
-                                    ("Desativado".to_string(), theme::TEXT_DIM, None)
+                                    ("Desativado".to_string(), theme::text_dim(), None)
                                 } else if m.path.is_empty() {
-                                    ("-".to_string(), theme::TEXT_DIM, None)
+                                    ("-".to_string(), theme::text_dim(), None)
                                 } else {
                                     match vt.get_result(&m.path) {
                                         None | Some(crate::virustotal::VtScanResult::Queued) => {
-                                            ("Aguardando...".to_string(), theme::TEXT_DIM, None)
+                                            ("Aguardando...".to_string(), theme::text_dim(), None)
                                         }
                                         Some(crate::virustotal::VtScanResult::Scanning) => {
                                             ("Analisando...".to_string(), Color32::from_rgb(0xfc, 0xc4, 0x19), None)
                                         }
                                         Some(crate::virustotal::VtScanResult::Clean { positives, total, sha256 }) => (
                                             format!("{positives}/{total} Limpo"),
-                                            Color32::from_rgb(0x58, 0xd6, 0x8d),
+                                            theme::success_color(),
                                             Some(sha256),
                                         ),
                                         Some(crate::virustotal::VtScanResult::Detected { positives, total, sha256 }) => (
@@ -2922,7 +2922,7 @@ impl ProcState {
                                             Some(sha256),
                                         ),
                                         Some(crate::virustotal::VtScanResult::NotFound { sha256 }) => {
-                                            ("Não listado".to_string(), theme::TEXT_DIM, Some(sha256))
+                                            ("Não listado".to_string(), theme::text_dim(), Some(sha256))
                                         }
                                         Some(crate::virustotal::VtScanResult::RateLimited) => {
                                             ("Aguardando cota...".to_string(), Color32::from_rgb(0xfc, 0xc4, 0x19), None)
@@ -2939,19 +2939,19 @@ impl ProcState {
                                 // 3. Base Address
                                 let base_str = format!("0x{:016X}", m.base_addr);
                                 let clip2 = Rect::from_min_max(Pos2::new(rx, row_rect.top()), Pos2::new(rx + col_w_base - 12.0, row_rect.bottom()));
-                                ui.painter().with_clip_rect(clip2).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, base_str, font.clone(), theme::TEXT_DIM);
+                                ui.painter().with_clip_rect(clip2).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, base_str, font.clone(), theme::text_dim());
                                 rx += col_w_base;
 
                                 // 4. Size
                                 let kb = m.size_bytes as f32 / 1024.0;
                                 let size_str = if kb >= 1024.0 { format!("{:.1} MB", kb / 1024.0) } else { format!("{:.0} KB", kb) };
                                 let clip3 = Rect::from_min_max(Pos2::new(rx, row_rect.top()), Pos2::new(rx + col_w_size - 12.0, row_rect.bottom()));
-                                ui.painter().with_clip_rect(clip3).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, size_str, font.clone(), theme::TEXT);
+                                ui.painter().with_clip_rect(clip3).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, size_str, font.clone(), theme::text_color());
                                 rx += col_w_size;
 
                                 // 5. Full Path
                                 let clip4 = Rect::from_min_max(Pos2::new(rx, row_rect.top()), Pos2::new(row_rect.right() - 8.0, row_rect.bottom()));
-                                ui.painter().with_clip_rect(clip4).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, &m.path, font.clone(), theme::TEXT_DIM);
+                                ui.painter().with_clip_rect(clip4).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, &m.path, font.clone(), theme::text_dim());
 
                                 if row_resp.double_clicked() && !m.path.is_empty() {
                                     self.open_dll_props = Some(m.clone());
@@ -3021,7 +3021,7 @@ impl ProcState {
                 if self.selected_proc_handles.is_empty() {
                     ui.add_space(16.0);
                     ui.vertical_centered(|ui| {
-                        ui.label(egui::RichText::new("Nenhum handle acessível para este processo (pode requerer privilégios de administrador ou ser um processo protegido).").size(12.0).color(theme::TEXT_DIM));
+                        ui.label(egui::RichText::new("Nenhum handle acessível para este processo (pode requerer privilégios de administrador ou ser um processo protegido).").size(12.0).color(theme::text_dim()));
                     });
                 } else {
                     let col_w_type = 130.0f32;
@@ -3037,19 +3037,19 @@ impl ProcState {
                     );
 
                     let mut cx = cols_hdr_rect.left() + left_pad;
-                    p_chdr.text(Pos2::new(cx, cols_hdr_rect.center().y), Align2::LEFT_CENTER, "Tipo de Objeto", FontId::proportional(11.5), theme::TEXT_DIM);
+                    p_chdr.text(Pos2::new(cx, cols_hdr_rect.center().y), Align2::LEFT_CENTER, "Tipo de Objeto", FontId::proportional(11.5), theme::text_dim());
                     cx += col_w_type;
                     p_chdr.line_segment([Pos2::new(cx - 8.0, cols_hdr_rect.top() + 4.0), Pos2::new(cx - 8.0, cols_hdr_rect.bottom() - 4.0)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15)));
 
-                    p_chdr.text(Pos2::new(cx, cols_hdr_rect.center().y), Align2::LEFT_CENTER, "Acesso Concedido", FontId::proportional(11.5), theme::TEXT_DIM);
+                    p_chdr.text(Pos2::new(cx, cols_hdr_rect.center().y), Align2::LEFT_CENTER, "Acesso Concedido", FontId::proportional(11.5), theme::text_dim());
                     cx += col_w_access;
                     p_chdr.line_segment([Pos2::new(cx - 8.0, cols_hdr_rect.top() + 4.0), Pos2::new(cx - 8.0, cols_hdr_rect.bottom() - 4.0)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15)));
 
-                    p_chdr.text(Pos2::new(cx, cols_hdr_rect.center().y), Align2::LEFT_CENTER, "Handle", FontId::proportional(11.5), theme::TEXT_DIM);
+                    p_chdr.text(Pos2::new(cx, cols_hdr_rect.center().y), Align2::LEFT_CENTER, "Handle", FontId::proportional(11.5), theme::text_dim());
                     cx += col_w_hval;
                     p_chdr.line_segment([Pos2::new(cx - 8.0, cols_hdr_rect.top() + 4.0), Pos2::new(cx - 8.0, cols_hdr_rect.bottom() - 4.0)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15)));
 
-                    p_chdr.text(Pos2::new(cx, cols_hdr_rect.center().y), Align2::LEFT_CENTER, "Nome / Caminho do Objeto", FontId::proportional(11.5), theme::TEXT_DIM);
+                    p_chdr.text(Pos2::new(cx, cols_hdr_rect.center().y), Align2::LEFT_CENTER, "Nome / Caminho do Objeto", FontId::proportional(11.5), theme::text_dim());
 
                     let handles_scroll_h = (modules_pane_h - 30.0 - 26.0 - 10.0).max(60.0);
                     let mut close_handle_req: Option<usize> = None;
@@ -3082,7 +3082,7 @@ impl ProcState {
                                     "Mutant" => Color32::from_rgb(0xff, 0xa5, 0x00),
                                     "Event" => Color32::from_rgb(0xbb, 0x66, 0xff),
                                     "Section" => Color32::from_rgb(0x20, 0xdb, 0xb8),
-                                    _ => theme::TEXT_DIM,
+                                    _ => theme::text_dim(),
                                 };
                                 ui.painter().with_clip_rect(clip1).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, &h.type_name, font.clone(), type_color);
                                 rx += col_w_type;
@@ -3094,9 +3094,9 @@ impl ProcState {
                                 } else if h.access_str.contains("Gravação") {
                                     Color32::from_rgb(0xff, 0xa5, 0x00)
                                 } else if h.access_str.contains("Leitura") {
-                                    Color32::from_rgb(0x58, 0xd6, 0x8d)
+                                    theme::success_color()
                                 } else {
-                                    theme::TEXT_DIM
+                                    theme::text_dim()
                                 };
                                 ui.painter().with_clip_rect(clip_acc).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, &h.access_str, font.clone(), acc_color);
                                 let tip_acc = format!("Acesso: {} (Máscara: 0x{:08X})", h.access_str, h.granted_access);
@@ -3109,12 +3109,12 @@ impl ProcState {
                                 // Col 3: Handle
                                 let hval_str = format!("0x{:08X}", h.handle_val);
                                 let clip2 = Rect::from_min_max(Pos2::new(rx, row_rect.top()), Pos2::new(rx + col_w_hval - 12.0, row_rect.bottom()));
-                                ui.painter().with_clip_rect(clip2).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, hval_str, font.clone(), theme::TEXT_DIM);
+                                ui.painter().with_clip_rect(clip2).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, hval_str, font.clone(), theme::text_dim());
                                 rx += col_w_hval;
 
                                 // Col 4: Nome / Caminho
                                 let clip3 = Rect::from_min_max(Pos2::new(rx, row_rect.top()), Pos2::new(row_rect.right() - 8.0, row_rect.bottom()));
-                                ui.painter().with_clip_rect(clip3).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, &h.name, font.clone(), theme::TEXT);
+                                ui.painter().with_clip_rect(clip3).text(Pos2::new(rx, row_rect.center().y), Align2::LEFT_CENTER, &h.name, font.clone(), theme::text_color());
 
                                 if row_resp.double_clicked() && !h.name.is_empty() && std::path::Path::new(&h.name).exists() {
                                     native::open_file_properties(&h.name);
@@ -3204,7 +3204,7 @@ impl ProcState {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(format!("Resultados encontrados: {}", self.find_unified_results.len())).strong());
                         if !self.find_unified_results.is_empty() {
-                            ui.label(egui::RichText::new("• Clique com botão direito para Fechar Handle, Finalizar Processo ou Abrir Arquivo").size(11.0).color(theme::TEXT_DIM));
+                            ui.label(egui::RichText::new("• Clique com botão direito para Fechar Handle, Finalizar Processo ou Abrir Arquivo").size(11.0).color(theme::text_dim()));
                         }
                     });
                     ui.add_space(4.0);
@@ -3228,9 +3228,9 @@ impl ProcState {
                                 let type_color = match r.item_type.as_str() {
                                     "Bloqueio de Arquivo (Lock)" => Color32::from_rgb(0xff, 0x6b, 0x6b),
                                     "Módulo (DLL)" => Color32::from_rgb(0x40, 0xaa, 0xff),
-                                    "Arquivo" => Color32::from_rgb(0x58, 0xd6, 0x8d),
+                                    "Arquivo" => theme::success_color(),
                                     "Chave do Registro" => Color32::from_rgb(0xff, 0xa5, 0x00),
-                                    _ => theme::TEXT_DIM,
+                                    _ => theme::text_dim(),
                                 };
                                 ui.colored_label(type_color, &r.item_type);
 

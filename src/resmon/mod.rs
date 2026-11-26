@@ -87,13 +87,13 @@ impl ResmonOscilloscope {
                     egui::RichText::new(crate::i18n::t_dyn(&self.title).as_ref())
                         .size(11.5)
                         .strong()
-                        .color(theme::TEXT),
+                        .color(theme::text_color()),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         egui::RichText::new(&self.top_label)
                             .size(11.0)
-                            .color(theme::TEXT_DIM),
+                            .color(theme::text_dim()),
                     );
                 });
             });
@@ -188,13 +188,13 @@ impl ResmonOscilloscope {
                 ui.label(
                     egui::RichText::new(crate::i18n::t("60 Segundos"))
                         .size(10.0)
-                        .color(theme::TEXT_DIM),
+                        .color(theme::text_dim()),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         egui::RichText::new(&self.bottom_label)
                             .size(10.0)
-                            .color(theme::TEXT_DIM),
+                            .color(theme::text_dim()),
                     );
                 });
             });
@@ -236,7 +236,7 @@ pub(super) fn render_section_banner(
         Align2::LEFT_CENTER,
         chev,
         FontId::proportional(11.0),
-        theme::TEXT_DIM,
+        theme::text_dim(),
     );
 
     // Icon & Title
@@ -248,7 +248,7 @@ pub(super) fn render_section_banner(
         Align2::LEFT_CENTER,
         title_full,
         FontId::proportional(12.5),
-        theme::TEXT,
+        theme::text_color(),
     );
 
     // Right-aligned summary
@@ -340,10 +340,10 @@ pub(super) fn render_table_header(
                         Pos2::new(cell_r.left() + 4.0, cell_r.bottom() - 1.0),
                         Pos2::new(cell_r.right() - 4.0, cell_r.bottom() - 1.0),
                     ],
-                    Stroke::new(2.0, theme::ACCENT),
+                    Stroke::new(2.0, theme::accent_color()),
                 );
             } else if resp.hovered() {
-                painter.rect_filled(cell_r.shrink2(egui::vec2(1.0, 2.0)), 3.0, theme::NAV_HOVER);
+                painter.rect_filled(cell_r.shrink2(egui::vec2(1.0, 2.0)), 3.0, theme::nav_hover());
             }
 
             if resp.clicked() {
@@ -369,7 +369,7 @@ pub(super) fn render_table_header(
                 al,
                 title_with_arrow,
                 font_hdr.clone(),
-                if is_sorted { theme::ACCENT } else { theme::TEXT_DIM },
+                if is_sorted { theme::accent_color() } else { theme::text_dim() },
             );
         } else if !col.title.is_empty() {
             let p_clip = ui.painter().with_clip_rect(cell_r.shrink2(egui::vec2(4.0, 0.0)));
@@ -378,7 +378,7 @@ pub(super) fn render_table_header(
             } else {
                 (Pos2::new(cell_r.left() + 8.0, cell_r.center().y), Align2::LEFT_CENTER)
             };
-            p_clip.text(pos, al, crate::i18n::t(col.title), font_hdr.clone(), theme::TEXT_DIM);
+            p_clip.text(pos, al, crate::i18n::t(col.title), font_hdr.clone(), theme::text_dim());
         }
 
         // Column divider line
@@ -434,7 +434,7 @@ pub(super) fn render_cell_checkbox(
     let resp = ui.interact(cell_r, ui.id().with(("resmon_chk", pid)), Sense::click());
     let painter = ui.painter();
     if is_checked {
-        painter.rect_filled(chk_box, 2.5, theme::ACCENT);
+        painter.rect_filled(chk_box, 2.5, theme::accent_color());
         let p1 = Pos2::new(chk_box.left() + 3.0, chk_box.center().y);
         let p2 = Pos2::new(chk_box.center().x - 0.5, chk_box.bottom() - 3.5);
         let p3 = Pos2::new(chk_box.right() - 3.0, chk_box.top() + 3.5);
@@ -442,7 +442,7 @@ pub(super) fn render_cell_checkbox(
         painter.line_segment([p2, p3], Stroke::new(1.8, Color32::WHITE));
     } else {
         let border_col = if resp.hovered() {
-            theme::TEXT
+            theme::text_color()
         } else {
             Color32::from_rgba_unmultiplied(255, 255, 255, 90)
         };
@@ -472,7 +472,7 @@ pub(super) fn render_resmon_proc_context_menu(
             egui::RichText::new(format!("{} (PID {})", name, pid))
                 .strong()
                 .size(11.5)
-                .color(theme::ACCENT),
+                .color(theme::accent_color()),
         );
         ui.separator();
 
@@ -547,7 +547,7 @@ pub(super) fn render_resmon_proc_context_menu(
         if ui
             .button(
                 egui::RichText::new(format!("\u{E711}  {}", crate::i18n::t("Encerrar Processo")))
-                    .color(theme::DANGER),
+                    .color(theme::danger_color()),
             )
             .clicked()
         {
@@ -570,8 +570,8 @@ pub(super) fn render_swatch_card(ui: &mut egui::Ui, color: Color32, label: &str,
         let (swatch_r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
         ui.painter().rect_filled(swatch_r, 2.0, color);
         ui.vertical(|ui| {
-            ui.label(egui::RichText::new(crate::i18n::t_dyn(label).as_ref()).size(11.0).color(theme::TEXT_DIM));
-            ui.label(egui::RichText::new(value).size(12.0).strong().color(theme::TEXT));
+            ui.label(egui::RichText::new(crate::i18n::t_dyn(label).as_ref()).size(11.0).color(theme::text_dim()));
+            ui.label(egui::RichText::new(value).size(12.0).strong().color(theme::text_color()));
         });
         ui.add_space(10.0);
     });

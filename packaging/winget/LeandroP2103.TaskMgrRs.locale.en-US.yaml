@@ -1,14 +1,15 @@
 PackageIdentifier: LeandroP2103.TaskMgrRs
-PackageVersion: 1.2.0
+PackageVersion: 1.2.1
 PackageLocale: en-US
 Publisher: Leandro P.
 PublisherUrl: https://github.com/leandrop2103
 PublisherSupportUrl: https://github.com/leandrop2103/taskmgr_rs/issues
-PackageName: TaskMgr Rs
+PackageName: taskmgr_rs
 PackageUrl: https://github.com/leandrop2103/taskmgr_rs
 License: MIT
 LicenseUrl: https://github.com/leandrop2103/taskmgr_rs/blob/main/LICENSE
 ShortDescription: Modern, lightweight, high-performance Windows Task Manager and Resource Monitor written in Rust.
+Moniker: taskmgr_rs
 Description: >-
   TaskMgr Rs is an advanced Windows 10/11 Task Manager inspired by Process Explorer,
   Autoruns, Resource Monitor, and Process Lasso. Features ProBalance, SmartTrim,

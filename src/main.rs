@@ -114,6 +114,8 @@ pub struct App {
     pub rules_engine: lasso::ProcessRulesEngine,
     game_power: lasso::GamePowerManager,
     tray: tray::TrayManager,
+    last_ram_alert: Option<Instant>,
+    last_suspicious_alert: Option<Instant>,
     allow_quit: bool,
     applied_theme: config::ThemeMode,
     start_hidden_pending: bool,
@@ -201,6 +203,8 @@ impl App {
             rules_engine: lasso::ProcessRulesEngine::default(),
             game_power,
             tray,
+            last_ram_alert: None,
+            last_suspicious_alert: None,
             allow_quit: false,
             applied_theme: cfg.theme_mode,
             start_hidden_pending: start_minimized_arg || cfg.start_minimized,
@@ -318,7 +322,23 @@ impl App {
         if let Some(msg) = self.game_power.tick(&raw_procs, &self.rules_engine) {
             self.set_toast(Some(msg));
         }
-        self.events.update(&self.sys);
+        if let Some(suspicious_desc) = self.events.update(&self.sys) {
+            let can_notify = self
+                .last_suspicious_alert
+                .map(|t| t.elapsed() >= Duration::from_secs(120))
+                .unwrap_or(true);
+            if can_notify {
+                self.last_suspicious_alert = Some(Instant::now());
+                self.tray.notify(
+                    i18n::tr3(
+                        "TaskMgr Rs — Processo em Caminho Sensível",
+                        "TaskMgr Rs — Process in Sensitive Path",
+                        "TaskMgr Rs — Proceso en Ruta Sensible",
+                    ),
+                    &suspicious_desc,
+                );
+            }
+        }
 
         let cpu_pct = self.sys.global_cpu_usage();
         let ram_pct = if self.sys.total_memory() > 0 {
@@ -326,6 +346,31 @@ impl App {
         } else {
             0.0
         };
+        if ram_pct >= 90.0 {
+            let can_notify = self
+                .last_ram_alert
+                .map(|t| t.elapsed() >= Duration::from_secs(300))
+                .unwrap_or(true);
+            if can_notify {
+                self.last_ram_alert = Some(Instant::now());
+                self.tray.notify(
+                    i18n::tr3(
+                        "TaskMgr Rs — Alerta de Memória RAM",
+                        "TaskMgr Rs — High RAM Usage Alert",
+                        "TaskMgr Rs — Alerta de Memoria RAM",
+                    ),
+                    &format!(
+                        "{} {:.0}%.",
+                        i18n::tr3(
+                            "Uso de RAM elevado:",
+                            "High RAM usage:",
+                            "Uso elevado de RAM:"
+                        ),
+                        ram_pct
+                    ),
+                );
+            }
+        }
         self.tray.update_metrics(cpu_pct, ram_pct);
     }
 
@@ -365,7 +410,7 @@ impl App {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(theme::CONTENT_BG)
+                    .fill(theme::content_bg())
                     .inner_margin(egui::Margin::symmetric(12, 10)),
             )
             .show(ui, |ui| {
@@ -384,7 +429,7 @@ impl App {
                         egui::RichText::new(i18n::t("Mini-Monitor"))
                             .size(13.0)
                             .strong()
-                            .color(theme::TEXT),
+                            .color(theme::text_color()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if theme::action_button(ui, "\u{E740}", "Expandir", BtnKind::Accent, true)
@@ -465,11 +510,11 @@ impl App {
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(avail_w, 34.0), egui::Sense::hover());
                     let p = ui.painter_at(rect);
 
-                    p.rect_filled(rect, 5.0, theme::PANEL_BG);
+                    p.rect_filled(rect, 5.0, theme::panel_bg());
                     p.rect_stroke(
                         rect,
                         5.0,
-                        egui::Stroke::new(1.0, theme::BORDER),
+                        egui::Stroke::new(1.0, theme::grid_line()),
                         egui::StrokeKind::Inside,
                     );
 
@@ -486,7 +531,7 @@ impl App {
                         egui::Align2::LEFT_CENTER,
                         &val_str,
                         egui::FontId::proportional(12.0),
-                        theme::TEXT,
+                        theme::text_color(),
                     );
 
                     // Right sparkline or progress bar
@@ -510,7 +555,7 @@ impl App {
 
                 if let Some(t) = &self.toast {
                     ui.add_space(2.0);
-                    ui.label(egui::RichText::new(t).size(11.0).color(theme::ACCENT));
+                    ui.label(egui::RichText::new(t).size(11.0).color(theme::accent_color()));
                 }
             });
 
@@ -740,7 +785,7 @@ impl eframe::App for App {
             .exact_size(46.0)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::TITLE_BG)
+                    .fill(theme::title_bg())
                     .inner_margin(egui::Margin::symmetric(14, 7)),
             )
             .show(ui, |ui| {
@@ -759,12 +804,12 @@ impl eframe::App for App {
                         egui::RichText::new(i18n::t("Gerenciador de Tarefas"))
                             .size(13.0)
                             .strong()
-                            .color(theme::TEXT),
+                            .color(theme::text_color()),
                     );
                     ui.label(
                         egui::RichText::new(format!("v{}", APP_VERSION))
                             .size(11.0)
-                            .color(theme::ACCENT),
+                            .color(theme::accent_color()),
                     );
 
                     let avail = ui.available_width();
@@ -895,7 +940,7 @@ impl eframe::App for App {
                                 ui.label(
                                     egui::RichText::new(format!("⬇ Atualizando v{version}..."))
                                         .size(11.5)
-                                        .color(theme::ACCENT),
+                                        .color(theme::accent_color()),
                                 );
                             }
                             _ => {}
@@ -917,11 +962,11 @@ impl eframe::App for App {
                 .exact_size(28.0)
                 .frame(
                     egui::Frame::new()
-                        .fill(theme::PANEL_BG)
+                        .fill(theme::panel_bg())
                         .inner_margin(egui::Margin::symmetric(14, 5)),
                 )
                 .show(ui, |ui| {
-                    ui.label(egui::RichText::new(t).size(12.0).color(theme::ACCENT));
+                    ui.label(egui::RichText::new(t).size(12.0).color(theme::accent_color()));
                 });
         }
 
@@ -931,7 +976,7 @@ impl eframe::App for App {
         egui::Panel::left(nav_id)
             .exact_size(sidebar_w)
             .resizable(false)
-            .frame(egui::Frame::new().fill(theme::TITLE_BG).inner_margin(4.0))
+            .frame(egui::Frame::new().fill(theme::title_bg()).inner_margin(4.0))
             .show(ui, |ui| {
                 let menu_lbl = if self.sidebar_open {
                     ""
@@ -970,7 +1015,7 @@ impl eframe::App for App {
         let mut toast: Option<String> = None;
         let mut want_new_task = false;
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::CONTENT_BG))
+            .frame(egui::Frame::new().fill(theme::content_bg()))
             .show(ui, |ui| match self.tab {
                 Tab::Processes => {
                     want_new_task = self.procs.ui(ui, &self.search, &mut toast, &mut self.vt);
@@ -1177,9 +1222,9 @@ fn nav_button(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool, wide: 
     let pill_rect = rect.shrink2(egui::vec2(3.0, 2.0));
     if selected || resp.hovered() {
         let fill = if selected {
-            theme::NAV_SELECTED
+            theme::nav_selected()
         } else {
-            theme::NAV_HOVER
+            theme::nav_hover()
         };
         ui.painter().rect_filled(pill_rect, 6.0, fill);
     }
@@ -1188,14 +1233,14 @@ fn nav_button(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool, wide: 
             egui::pos2(pill_rect.left(), pill_rect.center().y - 10.0),
             egui::vec2(3.5, 20.0),
         );
-        ui.painter().rect_filled(bar, 2.0, theme::ACCENT);
+        ui.painter().rect_filled(bar, 2.0, theme::accent_color());
     }
     ui.painter().text(
         egui::pos2(pill_rect.left() + 20.0, pill_rect.center().y),
         egui::Align2::CENTER_CENTER,
         icon,
         egui::FontId::proportional(20.0),
-        if selected { theme::ACCENT } else { theme::TEXT },
+        if selected { theme::accent_color() } else { theme::text_color() },
     );
     if wide && !label.is_empty() {
         ui.painter().text(
@@ -1203,7 +1248,7 @@ fn nav_button(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool, wide: 
             egui::Align2::LEFT_CENTER,
             label,
             egui::FontId::proportional(13.5),
-            theme::TEXT,
+            theme::text_color(),
         );
     } else if !wide && resp.hovered() && !label.is_empty() {
         let font = egui::FontId::proportional(12.5);
@@ -1211,7 +1256,7 @@ fn nav_button(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool, wide: 
             egui::Order::Tooltip,
             egui::Id::new("nav_collapsed_tooltip"),
         ));
-        let galley = tip_painter.layout_no_wrap(label.to_owned(), font, theme::TEXT);
+        let galley = tip_painter.layout_no_wrap(label.to_owned(), font, theme::text_color());
         let pad_x = 10.0;
         let pad_y = 6.0;
         let tip_size = egui::vec2(galley.size().x + pad_x * 2.0, galley.size().y + pad_y * 2.0);
@@ -1222,18 +1267,18 @@ fn nav_button(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool, wide: 
         tip_painter.rect_filled(
             tip_rect.translate(egui::vec2(0.0, 2.0)),
             6.0,
-            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 100),
         );
-        tip_painter.rect_filled(tip_rect, 6.0, theme::PANEL_BG);
+        tip_painter.rect_filled(tip_rect, 6.0, theme::panel_bg());
         tip_painter.rect_stroke(
             tip_rect,
             6.0,
             egui::Stroke::new(
                 1.0,
                 if selected {
-                    theme::ACCENT
+                    theme::accent_color()
                 } else {
-                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 45)
+                    theme::grid_line()
                 },
             ),
             egui::StrokeKind::Inside,
@@ -1241,7 +1286,7 @@ fn nav_button(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool, wide: 
         tip_painter.galley(
             egui::pos2(tip_rect.left() + pad_x, tip_rect.top() + pad_y),
             galley,
-            theme::TEXT,
+            theme::text_color(),
         );
     }
     resp

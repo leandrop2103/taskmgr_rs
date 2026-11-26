@@ -85,7 +85,6 @@ pub struct PerfState {
     win_perf: native::WinPerfInfo,
     win_mem: native::WinGlobalMemory,
     physical_disks: Vec<native::PhysicalDiskInfo>,
-    power_plans: Vec<native::PowerPlanInfo>,
     last_extra: Option<std::time::Instant>,
     last_hw_check: Option<std::time::Instant>,
 }
@@ -110,7 +109,6 @@ impl Default for PerfState {
             win_perf: native::get_performance_info(),
             win_mem: native::get_global_memory_status(),
             physical_disks: native::query_physical_disks(),
-            power_plans: native::list_power_plans(),
             last_extra: None,
             last_hw_check: None,
         }
@@ -199,7 +197,6 @@ impl PerfState {
             if self.physical_disks.is_empty() {
                 self.physical_disks = native::query_physical_disks();
             }
-            self.power_plans = native::list_power_plans();
             self.last_hw_check = Some(std::time::Instant::now());
         }
 
@@ -362,7 +359,7 @@ impl PerfState {
             if theme::fluent_button_ex(
                 ui,
                 "\u{E710}",
-                Some(theme::ACCENT),
+                Some(theme::accent_color()),
                 "Executar nova tarefa",
                 true,
                 BtnKind::Primary,
@@ -469,20 +466,20 @@ impl PerfState {
                                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(214.0, 68.0), Sense::click());
                                 let card_rect = rect.shrink2(egui::vec2(4.0, 3.0));
                                 if it.sel == cur {
-                                    ui.painter().rect_filled(card_rect, 6.0, theme::PANEL_BG);
+                                    ui.painter().rect_filled(card_rect, 6.0, theme::panel_bg());
                                     ui.painter().rect_stroke(
                                         card_rect,
                                         6.0,
-                                        Stroke::new(1.0, Color32::from_rgb(0x3b, 0x3b, 0x3b)),
+                                        Stroke::new(1.0, theme::grid_line()),
                                         egui::StrokeKind::Inside,
                                     );
                                     let bar = Rect::from_min_size(
                                         card_rect.left_center() - egui::vec2(0.0, 11.0),
                                         egui::vec2(3.0, 22.0),
                                     );
-                                    ui.painter().rect_filled(bar, 1.5, theme::ACCENT);
+                                    ui.painter().rect_filled(bar, 1.5, theme::accent_color());
                                 } else if resp.hovered() {
-                                    ui.painter().rect_filled(card_rect, 6.0, theme::NAV_HOVER);
+                                    ui.painter().rect_filled(card_rect, 6.0, theme::nav_hover());
                                 }
                                 let spark = Rect::from_min_size(
                                     card_rect.min + egui::vec2(8.0, 8.0),
@@ -499,14 +496,14 @@ impl PerfState {
                                     Align2::LEFT_TOP,
                                     &it.title,
                                     FontId::proportional(14.0),
-                                    theme::TEXT,
+                                    theme::text_color(),
                                 );
                                 p_txt.text(
                                     card_rect.min + egui::vec2(78.0, 27.0),
                                     Align2::LEFT_TOP,
                                     &it.sub,
                                     FontId::proportional(11.5),
-                                    theme::TEXT_DIM,
+                                    theme::text_dim(),
                                 );
                                 if resp.clicked() {
                                     new_sel = it.sel;
@@ -560,7 +557,7 @@ impl PerfState {
             });
         });
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("% de utilização em 60 segundos").size(12.5).color(theme::TEXT_DIM));
+            ui.label(egui::RichText::new("% de utilização em 60 segundos").size(12.5).color(theme::text_dim()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
                 let btn_text = if self.cpu_logical_view {
@@ -571,7 +568,7 @@ impl PerfState {
                 if theme::fluent_button_ex(
                     ui,
                     if self.cpu_logical_view { "\u{E9D9}" } else { "\u{E7F4}" },
-                    if self.cpu_logical_view { Some(theme::ACCENT) } else { None },
+                    if self.cpu_logical_view { Some(theme::accent_color()) } else { None },
                     btn_text,
                     true,
                     if self.cpu_logical_view { theme::BtnKind::Primary } else { theme::BtnKind::Normal },
@@ -580,7 +577,7 @@ impl PerfState {
                 {
                     self.cpu_logical_view = !self.cpu_logical_view;
                 }
-                ui.label(egui::RichText::new("100%").size(12.5).color(theme::TEXT_DIM));
+                ui.label(egui::RichText::new("100%").size(12.5).color(theme::text_dim()));
             });
         });
 
@@ -589,7 +586,7 @@ impl PerfState {
 
         // Calculate available vertical space for the CPU graphs to ensure bottom stats and details stay visible
         let top_header_h = 70.0;
-        let bottom_stats_h = 205.0 + if self.power_plans.is_empty() { 0.0 } else { 48.0 };
+        let bottom_stats_h = 205.0;
         let spacing_h = 28.0;
         let max_graph_h = (right_h - top_header_h - bottom_stats_h - spacing_h).max(100.0);
 
@@ -672,7 +669,7 @@ impl PerfState {
                     Align2::LEFT_TOP,
                     title,
                     FontId::proportional(font_sz),
-                    theme::TEXT_DIM,
+                    theme::text_dim(),
                 );
 
                 if best_cw >= 44.0 && best_ch >= 32.0 {
@@ -681,7 +678,7 @@ impl PerfState {
                         Align2::RIGHT_TOP,
                         format!("{:.0}%", s.last()),
                         FontId::proportional(font_sz),
-                        theme::TEXT,
+                        theme::text_color(),
                     );
                 }
             }
@@ -791,55 +788,6 @@ impl PerfState {
                 },
             );
         });
-
-        // Seletor Rápido de Plano de Energia do Windows (powrprof.dll)
-        if !self.power_plans.is_empty() {
-            ui.add_space(6.0);
-            egui::Frame::NONE
-                .fill(theme::SURFACE)
-                .stroke(Stroke::new(1.0, theme::BORDER))
-                .corner_radius(egui::CornerRadius::same(6))
-                .inner_margin(egui::Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new("\u{E945}")
-                                .font(FontId::proportional(14.0))
-                                .color(theme::ACCENT),
-                        );
-                        ui.label(
-                            egui::RichText::new("Plano de Energia do Windows:")
-                                .size(12.5)
-                                .strong()
-                                .color(theme::TEXT),
-                        );
-                        ui.add_space(6.0);
-
-                        let mut clicked_guid = None;
-                        for plan in &self.power_plans {
-                            let icon = if plan.active { "\u{E73E}" } else { "\u{E945}" };
-                            let kind = if plan.active { BtnKind::Accent } else { BtnKind::Default };
-                            if theme::action_button(ui, icon, &plan.name, kind, true)
-                                .on_hover_text(if plan.active {
-                                    "Plano de energia atualmente ativo no Windows"
-                                } else {
-                                    "Clique para ativar este plano de energia imediatamente (PowerSetActiveScheme)"
-                                })
-                                .clicked()
-                                && !plan.active
-                            {
-                                clicked_guid = Some(plan.guid);
-                            }
-                        }
-
-                        if let Some(guid) = clicked_guid
-                            && native::set_active_power_plan(&guid)
-                        {
-                            self.power_plans = native::list_power_plans();
-                        }
-                    });
-                });
-        }
     }
 
     fn mem_detail(&self, ui: &mut egui::Ui, sys: &System) {
@@ -1179,10 +1127,10 @@ fn header(ui: &mut egui::Ui, title: &str, right: &str, caption: &str, top_right:
 
 fn header_sub(ui: &mut egui::Ui, caption: &str, top_right: &str) {
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(caption).size(12.5).color(theme::TEXT_DIM));
+        ui.label(egui::RichText::new(caption).size(12.5).color(theme::text_dim()));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(8.0);
-            ui.label(egui::RichText::new(top_right).size(12.5).color(theme::TEXT_DIM));
+            ui.label(egui::RichText::new(top_right).size(12.5).color(theme::text_dim()));
         });
     });
 }
@@ -1224,17 +1172,17 @@ fn draw_memory_composition_bar(
     p_bar.rect_filled(r_sb, 0.0, Color32::from_rgb(0x52, 0x6e, 0x94));
     p_bar.rect_filled(r_free, 0.0, Color32::from_rgb(0x27, 0x33, 0x44));
 
-    p.rect_stroke(rect, 6.0, Stroke::new(1.0, theme::GRID_LINE), egui::StrokeKind::Inside);
+    p.rect_stroke(rect, 6.0, Stroke::new(1.0, theme::grid_line()), egui::StrokeKind::Inside);
 
     ui.add_space(4.0);
-    ui.label(egui::RichText::new("Composição de memória").size(12.5).color(theme::TEXT_DIM));
+    ui.label(egui::RichText::new("Composição de memória").size(12.5).color(theme::text_dim()));
 }
 
 fn stat(ui: &mut egui::Ui, label: &str, value: &str) {
     ui.vertical(|ui| {
-        ui.label(egui::RichText::new(label).size(12.5).color(theme::TEXT_DIM));
+        ui.label(egui::RichText::new(label).size(12.5).color(theme::text_dim()));
         ui.add_space(2.0);
-        ui.label(egui::RichText::new(value).size(22.0).strong().color(theme::TEXT));
+        ui.label(egui::RichText::new(value).size(22.0).strong().color(theme::text_color()));
     });
 }
 
@@ -1244,17 +1192,22 @@ fn kv_fixed(ui: &mut egui::Ui, k: &str, v: &str, key_width: f32) {
             egui::vec2(key_width, 20.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                ui.label(egui::RichText::new(k).size(12.5).color(theme::TEXT_DIM));
+                ui.label(egui::RichText::new(k).size(12.5).color(theme::text_dim()));
             },
         );
-        ui.label(egui::RichText::new(v).size(12.5).color(theme::TEXT));
+        ui.label(egui::RichText::new(v).size(12.5).color(theme::text_color()));
     });
 }
 
 fn draw_graph(ui: &egui::Ui, rect: Rect, series: &[&Series], color: Color32, scale: f32, grid: bool) {
     let corner_r = if grid { (rect.height() * 0.1).clamp(2.0, 8.0) } else { 4.0 };
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, corner_r, Color32::from_rgb(0x18, 0x18, 0x18));
+    let bg = if theme::is_light_theme() {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(0x18, 0x18, 0x18)
+    };
+    p.rect_filled(rect, corner_r, bg);
     if grid {
         let (num_h_lines, num_v_lines) = if rect.height() < 38.0 || rect.width() < 55.0 {
             (1, 3)
@@ -1268,7 +1221,7 @@ fn draw_graph(ui: &egui::Ui, rect: Rect, series: &[&Series], color: Color32, sca
             let x = rect.left() + step * i as f32;
             p.line_segment(
                 [Pos2::new(x, rect.top() + 2.0), Pos2::new(x, rect.bottom() - 2.0)],
-                Stroke::new(1.0, theme::GRID_LINE),
+                Stroke::new(1.0, theme::grid_line()),
             );
         }
         let vstep = rect.height() / num_h_lines as f32;
@@ -1276,7 +1229,7 @@ fn draw_graph(ui: &egui::Ui, rect: Rect, series: &[&Series], color: Color32, sca
             let y = rect.top() + vstep * i as f32;
             p.line_segment(
                 [Pos2::new(rect.left() + 2.0, y), Pos2::new(rect.right() - 2.0, y)],
-                Stroke::new(1.0, theme::GRID_LINE),
+                Stroke::new(1.0, theme::grid_line()),
             );
         }
     }
@@ -1301,7 +1254,11 @@ fn draw_graph(ui: &egui::Ui, rect: Rect, series: &[&Series], color: Color32, sca
             color.gamma_multiply(0.7)
         };
         if idx == 0 {
-            let fill = color.gamma_multiply(0.20);
+            let fill = if theme::is_light_theme() {
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 42)
+            } else {
+                color.gamma_multiply(0.20)
+            };
             let mut mesh = egui::Mesh::default();
             for w in pts.windows(2) {
                 let (a, b) = (w[0], w[1]);
@@ -1321,7 +1278,7 @@ fn draw_graph(ui: &egui::Ui, rect: Rect, series: &[&Series], color: Color32, sca
     p.rect_stroke(
         rect,
         corner_r,
-        Stroke::new(1.0, Color32::from_rgb(0x38, 0x38, 0x38)),
+        Stroke::new(1.0, theme::grid_line()),
         egui::StrokeKind::Inside,
     );
 }

@@ -277,7 +277,7 @@ impl ResmonMemoryState {
                     ui.label(
                         egui::RichText::new(format!("{:.0}% de Memória Física Usada", pct_used))
                             .size(11.5)
-                            .color(theme::TEXT),
+                            .color(theme::text_color()),
                     );
                     let (prog_r, _) = ui.allocate_exact_size(egui::vec2(70.0, 10.0), Sense::hover());
                     ui.painter().rect_filled(prog_r, 2.0, Color32::from_rgb(40, 40, 40));
@@ -353,7 +353,7 @@ impl ResmonMemoryState {
                 ui.label(
                     egui::RichText::new(format!("({} filtrados)", self.checked_pids.len()))
                         .size(11.5)
-                        .color(theme::ACCENT),
+                        .color(theme::accent_color()),
                 );
             }
 
@@ -481,7 +481,7 @@ impl ResmonMemoryState {
                             let row_bg = if is_checked {
                                 Color32::from_rgba_unmultiplied(96, 205, 255, 26)
                             } else if is_hovered {
-                                theme::NAV_HOVER
+                                theme::nav_hover()
                             } else if idx % 2 == 1 {
                                 Color32::from_rgba_unmultiplied(255, 255, 255, 4)
                             } else {
@@ -497,31 +497,31 @@ impl ResmonMemoryState {
 
                             // Cell 1: Process Name
                             let c1 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[1], row_rect.top()), Pos2::new(row_rect.left() + xs[2], row_rect.bottom()));
-                            render_cell_text(ui, c1, &p.name, false, theme::TEXT, true);
+                            render_cell_text(ui, c1, &p.name, false, theme::text_color(), true);
 
                             // Cell 2: PID
                             let c2 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[2], row_rect.top()), Pos2::new(row_rect.left() + xs[3], row_rect.bottom()));
-                            render_cell_text(ui, c2, &p.pid.to_string(), true, theme::TEXT_DIM, false);
+                            render_cell_text(ui, c2, &p.pid.to_string(), true, theme::text_dim(), false);
 
                             // Cell 3: Falhas Graves/s
                             let c3 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[3], row_rect.top()), Pos2::new(row_rect.left() + xs[4], row_rect.bottom()));
-                            render_cell_text(ui, c3, &format!("{:.0}", p.hard_faults_per_sec), true, theme::TEXT, false);
+                            render_cell_text(ui, c3, &format!("{:.0}", p.hard_faults_per_sec), true, theme::text_color(), false);
 
                             // Cell 4: Confirmar (KB)
                             let c4 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[4], row_rect.top()), Pos2::new(row_rect.left() + xs[5], row_rect.bottom()));
-                            render_cell_text(ui, c4, &fmt_thousands(p.commit_kb), true, theme::TEXT, false);
+                            render_cell_text(ui, c4, &fmt_thousands(p.commit_kb), true, theme::text_color(), false);
 
                             // Cell 5: Conjunto de Trabalho (KB)
                             let c5 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[5], row_rect.top()), Pos2::new(row_rect.left() + xs[6], row_rect.bottom()));
-                            render_cell_text(ui, c5, &fmt_thousands(p.working_set_kb), true, theme::TEXT, true);
+                            render_cell_text(ui, c5, &fmt_thousands(p.working_set_kb), true, theme::text_color(), true);
 
                             // Cell 6: Compartilhável (KB)
                             let c6 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[6], row_rect.top()), Pos2::new(row_rect.left() + xs[7], row_rect.bottom()));
-                            render_cell_text(ui, c6, &fmt_thousands(p.shareable_kb), true, theme::TEXT_DIM, false);
+                            render_cell_text(ui, c6, &fmt_thousands(p.shareable_kb), true, theme::text_dim(), false);
 
                             // Cell 7: Privado (KB)
                             let c7 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[7], row_rect.top()), Pos2::new(row_rect.left() + xs[8], row_rect.bottom()));
-                            render_cell_text(ui, c7, &fmt_thousands(p.private_kb), true, theme::TEXT, false);
+                            render_cell_text(ui, c7, &fmt_thousands(p.private_kb), true, theme::text_color(), false);
 
                             render_resmon_proc_context_menu(
                                 &resp,
@@ -554,7 +554,7 @@ impl ResmonMemoryState {
 
         // Draw segmented bar background
         painter.rect_filled(bar_rect, 4.0, Color32::from_rgb(20, 20, 20));
-        painter.rect_stroke(bar_rect, 4.0, Stroke::new(1.0, theme::GRID_LINE), egui::StrokeKind::Inside);
+        painter.rect_stroke(bar_rect, 4.0, Stroke::new(1.0, theme::grid_line()), egui::StrokeKind::Inside);
 
         let total_val = self.phys_mem.installed_mb.max(self.phys_mem.total_mb).max(1) as f32;
         let hw_w = (self.phys_mem.hardware_reserved_mb as f32 / total_val) * bar_rect.width();
@@ -658,7 +658,7 @@ impl ResmonMemoryState {
                     ui.label(
                         egui::RichText::new(format!("{} drivers carregados", self.kernel_drivers.len()))
                             .size(11.5)
-                            .color(theme::TEXT_DIM),
+                            .color(theme::text_dim()),
                     );
                 });
                 ui.add_space(4.0);
@@ -694,7 +694,7 @@ impl ResmonMemoryState {
                             let d = filtered[idx];
                             let (row_rect, resp) = ui.allocate_exact_size(egui::vec2(table_w, 24.0), Sense::click());
                             let row_bg = if resp.hovered() {
-                                theme::NAV_HOVER
+                                theme::nav_hover()
                             } else if idx % 2 == 1 {
                                 Color32::from_rgba_unmultiplied(255, 255, 255, 4)
                             } else {
@@ -703,13 +703,13 @@ impl ResmonMemoryState {
                             ui.painter_at(row_rect).rect_filled(row_rect, 0.0, row_bg);
 
                             let c0 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[0], row_rect.top()), Pos2::new(row_rect.left() + xs[1], row_rect.bottom()));
-                            render_cell_text(ui, c0, &d.name, false, theme::TEXT, true);
+                            render_cell_text(ui, c0, &d.name, false, theme::text_color(), true);
 
                             let c1 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[1], row_rect.top()), Pos2::new(row_rect.left() + xs[2], row_rect.bottom()));
-                            render_cell_text(ui, c1, &format!("0x{:016X}", d.base_addr), false, theme::ACCENT, false);
+                            render_cell_text(ui, c1, &format!("0x{:016X}", d.base_addr), false, theme::accent_color(), false);
 
                             let c2 = Rect::from_min_max(Pos2::new(row_rect.left() + xs[2], row_rect.top()), Pos2::new(row_rect.left() + xs[3], row_rect.bottom()));
-                            render_cell_text(ui, c2, &d.path, false, theme::TEXT_DIM, false);
+                            render_cell_text(ui, c2, &d.path, false, theme::text_dim(), false);
 
                             resp.context_menu(|ui| {
                                 if !d.path.is_empty() && ui.button("\u{E8DA}  Abrir Local do Arquivo").clicked() {
