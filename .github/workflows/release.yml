@@ -63,10 +63,12 @@ jobs:
           }
 
           # Generate SHA256SUMS.txt for all release artifacts
-          Get-ChildItem dist -File | ForEach-Object {
-            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
-            "$hash  $($_.Name)"
-          } | Out-File -Encoding ascii "dist\SHA256SUMS.txt"
+          $files = @(Get-ChildItem dist -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" })
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($f.Name)"
+          }
+          $lines | Out-File -Encoding ascii "dist\SHA256SUMS.txt"
 
           Get-Content "dist\SHA256SUMS.txt"
 
